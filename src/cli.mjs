@@ -31,7 +31,7 @@ function getMultiFlag(args, name) {
 }
 
 function printHelp() {
-  console.log(`agent-governor v1.0.0 — Watt's Deterministic Governor for Autonomous Coding Agents
+  console.log(`agent-governor v1.1.0 — Watt's Deterministic Governor for Autonomous Coding Agents
 Zero Dependencies · Apache-2.0 · 100% Local-First (127.0.0.1)
 
 Usage:
@@ -56,7 +56,7 @@ async function main() {
   }
 
   if (sub === "--version" || sub === "-v") {
-    console.log("1.0.0");
+    console.log("1.1.0");
     process.exit(0);
   }
 

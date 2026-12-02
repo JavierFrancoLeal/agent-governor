@@ -1,6 +1,6 @@
 {
   "name": "@franco/agent-governor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "1-Command Deterministic Governor Layer for Autonomous Coding Agents: unifies Red-First Oracle Gate, Dual-Brain Cross-Audit, Casebook Memory Ceiling, Forensic Blast-Radius Cages, Governed Browser Brake, WCAG Contrast Math, and 127.0.0.1 Local Telemetry HUD (Zero Dependencies, CLI + MCP + Hooks).",
   "type": "module",
   "main": "./src/index.mjs",

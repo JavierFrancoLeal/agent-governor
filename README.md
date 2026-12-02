@@ -4,8 +4,8 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-success.svg)](./package.json)
 [![Local-First](https://img.shields.io/badge/Telemetry-0%20%28127.0.0.1%20Only%29-0f172a.svg)](./GOVERNANCE_AND_GUARDRAILS.md)
 
-**Watt's Deterministic Governor for Autonomous Coding Agents — 1-command symbiotic guardrail layer for Claude Code, OpenAI Codex CLI, Google Antigravity, Gemini CLI, Cursor, and Git.**  
-*By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto inc.**) · `v1.0.0` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
+**Watt's Deterministic Governor for Autonomous Coding Agents — 1-command symbiotic guardrail layer for Claude Code, Claude Cowork / Desktop, OpenAI Codex CLI, DeepSeek Harness (DSH), Google Antigravity, Gemini CLI, Cursor, Windsurf, VS Code / GitHub Copilot, Cline / Roo Code, and Git.**  
+*By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto**) · `v1.1.0` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
 
 ---
 
@@ -30,10 +30,12 @@ npx --yes github:JavierFrancoLeal/agent-governor init --repo .
 ```
 Idempotently scaffolds (never overwriting existing files unless `--force` is passed):
 - `.githooks/pre-commit` (POSIX Stratum-0 pre-commit gate)
-- `.agent-governor/adapters/claude-code.hooks.json`
-- `.agent-governor/adapters/codex.hooks.json`
-- `.agent-governor/adapters/gemini-cli.hooks.json`
-- `.agent-governor/adapters/cursor.mcp.json`
+- `.agent-governor/adapters/claude-code.hooks.json` & `claude-cowork.mcp.json` (Claude Code + Claude Cowork / Desktop)
+- `.agent-governor/adapters/codex.hooks.json` & `codex.config.toml` (OpenAI Codex CLI)
+- `.agent-governor/adapters/dsh.mcp.json` (DeepSeek Harness)
+- `.agent-governor/adapters/antigravity.mcp.json` (plus native root `plugin.json` for Google Antigravity)
+- `.agent-governor/adapters/gemini-cli.hooks.json` (Gemini CLI)
+- `.agent-governor/adapters/cursor.mcp.json`, `windsurf.mcp.json`, `vscode-copilot.mcp.json`, and `cline-roo.mcp.json`
 
 ### 2. Run the Unified Stratum-0 Deterministic Sweep (`< 100ms`, `0` LLM Tokens)
 ```bash
@@ -79,9 +81,9 @@ Strictly bound to `127.0.0.1` (`NON_LOOPBACK_FORBIDDEN` on `0.0.0.0` or LAN IPs)
 
 Read the full specification in [**`GOVERNANCE_AND_GUARDRAILS.md`**](./GOVERNANCE_AND_GUARDRAILS.md) — every technical promise below is enforced by automated tests in [`test/agent-governor.test.mjs`](./test/agent-governor.test.mjs):
 
-1. **Permanent `Apache-2.0` + Written No-Rug-Pull Pledge:** Local gates, CLI, MCP server, and `127.0.0.1` Cockpit are `Apache-2.0` forever (`DCO 1.1`, zero asymmetric CLA, zero `BSL` bait-and-switch). `Trasunto` and `Fanal` trademarks remain protected under `Apache-2.0` Section 6 ([`NOTICE`](./NOTICE)).
-2. **`100% Local-First` (`127.0.0.1` Only, Zero Telemetry):** Zero phone-home, zero analytics, zero external CDNs. Attempting to bind the Cockpit to `0.0.0.0` throws `NON_LOOPBACK_FORBIDDEN`.
-3. **Clean Build-Harness vs. Business-Runtime Boundary:** Open-source software-engineering gates live here; Trasunto inc.'s turnkey regulated business applications remain strictly separate.
+1. **Permanent `Apache-2.0` + Written No-Rug-Pull Pledge:** Local gates, CLI, MCP server, and `127.0.0.1` Cockpit are `Apache-2.0` forever (`DCO 1.1`, zero asymmetric CLA, zero `BSL` bait-and-switch). All current and future **Trasunto** brands and product marks remain reserved under `Apache-2.0` Section 6 ([`NOTICE`](./NOTICE)).
+2. **`100% Local-First` (`127.0.0.1` Only, Zero Telemetry):** Zero phone-home, zero analytics, zero external CDNs. Attempting to bind the Cockpit to `0.0.0.0`, Unix pipes, or raw file descriptors throws `NON_LOOPBACK_FORBIDDEN`.
+3. **Clean Build-Harness vs. Business-Runtime Boundary:** Open-source software-engineering gates live here; all proprietary commercial applications and vertical runtimes of the Trasunto portfolio remain strictly separate.
 4. **Unlocked Individual Gates Forever:** Zero login walls, zero nagware, and standard SHA-256 JSONL verdict envelopes ([`schemas/verdict-envelope.v1.json`](./schemas/verdict-envelope.v1.json)).
 5. **Stable Host Protocols Only:** Connects strictly through POSIX Git hooks, declarative `hooks.json`, `MCP stdio`, and Antigravity `plugin.json` — zero fragile editor forking.
 

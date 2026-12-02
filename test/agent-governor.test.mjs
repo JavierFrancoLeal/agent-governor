@@ -121,21 +121,32 @@ export function add(a, b) {
   }
 });
 
-test("Symbiotic 1-Command Installer: initGovernorRepo writes stable host adapters idempotently without clobbering", () => {
+test("Symbiotic 1-Command Installer: initGovernorRepo writes all 11 stable host adapters idempotently without clobbering", () => {
   const tmp = makeTempRepo("gov-init-");
   try {
     const first = initGovernorRepo({ repoRoot: tmp });
-    assert.ok(first.created.length >= 5);
-    assert.ok(fs.existsSync(path.join(tmp, ".agent-governor", "config.json")));
-    assert.ok(fs.existsSync(path.join(tmp, ".githooks", "pre-commit")));
-    assert.ok(fs.existsSync(path.join(tmp, ".agent-governor", "adapters", "claude-code.hooks.json")));
-    assert.ok(fs.existsSync(path.join(tmp, ".agent-governor", "adapters", "codex.hooks.json")));
-    assert.ok(fs.existsSync(path.join(tmp, ".agent-governor", "adapters", "gemini-cli.hooks.json")));
-    assert.ok(fs.existsSync(path.join(tmp, ".agent-governor", "adapters", "cursor.mcp.json")));
+    assert.ok(first.created.length >= 13);
+    for (const rel of [
+      ".agent-governor/config.json",
+      ".githooks/pre-commit",
+      ".agent-governor/adapters/claude-code.hooks.json",
+      ".agent-governor/adapters/claude-cowork.mcp.json",
+      ".agent-governor/adapters/codex.hooks.json",
+      ".agent-governor/adapters/codex.config.toml",
+      ".agent-governor/adapters/dsh.mcp.json",
+      ".agent-governor/adapters/gemini-cli.hooks.json",
+      ".agent-governor/adapters/antigravity.mcp.json",
+      ".agent-governor/adapters/cursor.mcp.json",
+      ".agent-governor/adapters/windsurf.mcp.json",
+      ".agent-governor/adapters/cline-roo.mcp.json",
+      ".agent-governor/adapters/vscode-copilot.mcp.json",
+    ]) {
+      assert.ok(fs.existsSync(path.join(tmp, rel)), `Missing adapter: ${rel}`);
+    }
 
     const second = initGovernorRepo({ repoRoot: tmp });
     assert.equal(second.created.length, 0);
-    assert.ok(second.skipped.length >= 5);
+    assert.ok(second.skipped.length >= 13);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -218,10 +229,20 @@ test("Guardrails #1, #3, #4, #5 Self-Audit: Apache-2.0, DCO, Pledge, Zero-Deps, 
   assert.match(contributing, /Signed-off-by:/);
 
   const guardrails = fs.readFileSync(path.join(REPO_ROOT, "GOVERNANCE_AND_GUARDRAILS.md"), "utf8");
+  const notice = fs.readFileSync(path.join(REPO_ROOT, "NOTICE"), "utf8");
+  const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
   assert.match(guardrails, /Apache-2\.0/);
   assert.match(guardrails, /No-Rug-Pull Pledge/i);
   assert.match(guardrails, /127\.0\.0\.1/);
   assert.match(guardrails, /Trasunto/);
+  // Pre-incorporation legal guard: never claim "Trasunto inc." publicly before formal incorporation
+  for (const [label, doc] of [
+    ["GOVERNANCE_AND_GUARDRAILS.md", guardrails],
+    ["NOTICE", notice],
+    ["README.md", readme],
+  ]) {
+    assert.doesNotMatch(doc, /\bTrasunto\s+inc\.?/i, `Premature corporate suffix found in ${label}`);
+  }
 
   // Guardrail #3: mechanically verify zero proprietary Fanal / Quebec vertical runtime identifiers leak into src/
   const forbiddenProprietary = [

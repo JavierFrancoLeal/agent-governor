@@ -1,14 +1,20 @@
 Agent Governor (@franco/agent-governor)
-Copyright 2026 Javier Franco Leal / Trasunto inc. (Quebec, Canada)
+Copyright 2026 Javier Franco Leal (founder of the Trasunto project, Quebec, Canada)
+and any legal entity subsequently incorporated to hold Trasunto rights.
 
 This product includes software developed by Javier Franco Leal (https://github.com/JavierFrancoLeal)
 and open-source contributors under the Apache License, Version 2.0.
 
 TRADEMARK NOTICE (Apache-2.0 Section 6):
-"Trasunto", "Fanal", "Fanal Studio", "Hub Fiduciaire", and "Pont LSQ", along with
-their associated logos and trade dress, are trademarks of Trasunto inc.
+All current and future brand names, product names, logos, and trade dress associated
+with the Trasunto ecosystem — including without limitation "Trasunto", "Fanal",
+"Fanal Studio", "Hub Fiduciaire", "Pont LSQ", and any other software, service, or
+product released under the Trasunto umbrella — are reserved trademarks and proprietary
+brand identifiers of Javier Franco Leal (and any successor legal entity holding
+Trasunto rights).
+
 While the Apache License 2.0 grants broad copyright and patent permissions to use,
 modify, and redistribute the source code in this repository, it does NOT grant
-permission to use Trasunto inc. trademarks to endorse, certify, or market derivative
-works as official Trasunto builds or compliance attestations without prior written
-permission.
+permission to use any Trasunto brand name, logo, or product mark to endorse, certify,
+or market derivative works as official builds or compliance attestations without
+prior written permission.

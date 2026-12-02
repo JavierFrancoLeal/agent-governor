@@ -1,7 +1,7 @@
 {
   "name": "agent-governor",
   "displayName": "Agent Governor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "1-command deterministic governor layer for AI coding agents: unifies Red-First non-vacuous tests, Dual-Brain cross-audit, Casebook memory ceiling, Forensic blast-radius cages, Browser commit-click brake, and WCAG contrast checks at zero LLM tokens.",
   "logo": "assets/logo.svg",
   "author": {

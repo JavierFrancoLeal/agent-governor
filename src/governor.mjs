@@ -318,6 +318,11 @@ fi
     0o755
   );
 
+  const stdMcpServer = {
+    command: "npx",
+    args: ["--yes", "github:JavierFrancoLeal/agent-governor", "mcp"],
+  };
+
   writeIdempotent(
     ".agent-governor/adapters/claude-code.hooks.json",
     JSON.stringify(
@@ -334,6 +339,19 @@ fi
               ],
             },
           ],
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/claude-cowork.mcp.json",
+    JSON.stringify(
+      {
+        mcpServers: {
+          "agent-governor": stdMcpServer,
         },
       },
       null,
@@ -360,6 +378,28 @@ fi
   );
 
   writeIdempotent(
+    ".agent-governor/adapters/codex.config.toml",
+    `# Add to ~/.codex/config.toml or .codex/config.toml
+[mcp_servers.agent-governor]
+command = "npx"
+args = ["--yes", "github:JavierFrancoLeal/agent-governor", "mcp"]
+`
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/dsh.mcp.json",
+    JSON.stringify(
+      {
+        mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
     ".agent-governor/adapters/gemini-cli.hooks.json",
     JSON.stringify(
       {
@@ -376,6 +416,22 @@ fi
             },
           ],
         },
+        mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/antigravity.mcp.json",
+    JSON.stringify(
+      {
+        mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
       },
       null,
       2
@@ -387,9 +443,48 @@ fi
     JSON.stringify(
       {
         mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/windsurf.mcp.json",
+    JSON.stringify(
+      {
+        mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/cline-roo.mcp.json",
+    JSON.stringify(
+      {
+        mcpServers: {
+          "agent-governor": stdMcpServer,
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  writeIdempotent(
+    ".agent-governor/adapters/vscode-copilot.mcp.json",
+    JSON.stringify(
+      {
+        servers: {
           "agent-governor": {
-            command: "npx",
-            args: ["--yes", "github:JavierFrancoLeal/agent-governor", "mcp"],
+            type: "stdio",
+            ...stdMcpServer,
           },
         },
       },
