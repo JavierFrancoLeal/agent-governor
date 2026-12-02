@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+.dsh/
+.agent-governor/state.json
+.agent-governor/verdicts.jsonl
+coverage/
+*.log

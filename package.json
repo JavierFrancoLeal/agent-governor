@@ -1,0 +1,42 @@
+{
+  "name": "@franco/agent-governor",
+  "version": "1.0.0",
+  "description": "1-Command Deterministic Governor Layer for Autonomous Coding Agents: unifies Red-First Oracle Gate, Dual-Brain Cross-Audit, Casebook Memory Ceiling, Forensic Blast-Radius Cages, Governed Browser Brake, WCAG Contrast Math, and 127.0.0.1 Local Telemetry HUD (Zero Dependencies, CLI + MCP + Hooks).",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "agent-governor": "./src/cli.mjs",
+    "trasunto-governor": "./src/cli.mjs",
+    "agent-governor-mcp": "./src/mcp-server.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node ./src/cli.mjs check --repo .",
+    "verify-provenance": "node ./tools/sync-engines.mjs --check"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-governance",
+    "deterministic-verification",
+    "red-first",
+    "dual-brain",
+    "mcp-server",
+    "claude-code-hooks",
+    "codex",
+    "antigravity-plugin",
+    "vibe-coding-guardrails"
+  ],
+  "author": "Javier Franco Leal <https://github.com/JavierFrancoLeal>",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JavierFrancoLeal/agent-governor.git"
+  },
+  "homepage": "https://github.com/JavierFrancoLeal/agent-governor"
+}
