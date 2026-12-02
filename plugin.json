@@ -1,0 +1,18 @@
+{
+  "name": "agent-governor",
+  "displayName": "Agent Governor",
+  "version": "1.0.0",
+  "description": "1-command deterministic governor layer for AI coding agents: unifies Red-First non-vacuous tests, Dual-Brain cross-audit, Casebook memory ceiling, Forensic blast-radius cages, Browser commit-click brake, and WCAG contrast checks at zero LLM tokens.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Javier Franco Leal",
+    "url": "https://github.com/JavierFrancoLeal"
+  },
+  "homepage": "https://github.com/JavierFrancoLeal/agent-governor",
+  "repository": "https://github.com/JavierFrancoLeal/agent-governor",
+  "suggestedPrompts": [
+    "Run Agent Governor Stratum-0 deterministic check on this repository",
+    "Verify my new test fails RED on baseline before editing production code",
+    "Initialize Agent Governor git pre-commit and MCP adapters in this workspace"
+  ]
+}

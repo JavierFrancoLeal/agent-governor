@@ -1,0 +1,63 @@
+{
+  "schemaVersion": "1.0.0",
+  "suite": "@franco/agent-governor",
+  "license": "Apache-2.0",
+  "engines": [
+    {
+      "id": "red-first-gate",
+      "localPath": "src/engines/red-first-gate.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/red-first-gate",
+      "mode": "verbatim-core",
+      "sha256": "8d7b72d03114f8a1e66e8f18ba02784c08aabbb39b5f3c2b208738585128911f",
+      "bytes": 15235
+    },
+    {
+      "id": "dual-brain-guard",
+      "localPath": "src/engines/dual-brain-guard.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/dual-brain-guard",
+      "mode": "verbatim-core",
+      "sha256": "e304728ed3d7c31a8e6d70ccf7b704606ea4ed97fe6acc21a5757c8b5660647b",
+      "bytes": 12090
+    },
+    {
+      "id": "casebook",
+      "localPath": "src/engines/casebook.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/casebook",
+      "mode": "hardened-pure-module-CASE-001",
+      "sha256": "c752e5357589bedae80c83d81d4d1bda2ccab0c26defe18704d319afc0ca82b6",
+      "bytes": 5617
+    },
+    {
+      "id": "forensic-contracts",
+      "localPath": "src/engines/forensic-contracts.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/forensic-contracts",
+      "mode": "verbatim-core",
+      "sha256": "72d991a3be4c96e463a152e7b24042fdc7d57844805f50d96ba8c5857ef7d3fa",
+      "bytes": 20424
+    },
+    {
+      "id": "governed-browser",
+      "localPath": "src/engines/governed-browser.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/governed-browser",
+      "mode": "verbatim-core",
+      "sha256": "15ba56668dcfe270f9f7d46c7ff353bd9544869a86aeee476dfad6f5f4539bed",
+      "bytes": 13194
+    },
+    {
+      "id": "contrast-guard",
+      "localPath": "src/engines/contrast-guard.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/contrast-guard",
+      "mode": "pure-math-node18-subset",
+      "sha256": "af6b1f36a9ed514340cba0e2ac0aaf4fba838c29591ae8c42d84dae8a249225c",
+      "bytes": 5805
+    },
+    {
+      "id": "autonomy-ladder",
+      "localPath": "src/engines/autonomy-ladder.mjs",
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/autonomy-ladder",
+      "mode": "verbatim-core",
+      "sha256": "10c8c1b316eeae2fb29fc4c46f9638a91c70872541ffdbc8bcde5a07490eba43",
+      "bytes": 8079
+    }
+  ]
+}

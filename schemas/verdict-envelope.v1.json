@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/JavierFrancoLeal/agent-governor/schemas/verdict-envelope.v1.json",
+  "title": "AgentGovernorVerdictEnvelopeV1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "oracle",
+    "verdict",
+    "stratum",
+    "tokensUsed",
+    "timestamp",
+    "summary",
+    "findings",
+    "metrics",
+    "sha256"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "oracle": { "type": "string", "minLength": 1 },
+    "verdict": { "enum": ["PASS", "WARN", "BLOCK"] },
+    "stratum": { "type": "integer", "minimum": 0 },
+    "tokensUsed": { "type": "integer", "minimum": 0 },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "summary": { "type": "string" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["oracle", "severity", "message"],
+        "properties": {
+          "oracle": { "type": "string" },
+          "severity": { "enum": ["WARN", "BLOCK"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer" },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "metrics": { "type": "object" },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  },
+  "additionalProperties": false
+}

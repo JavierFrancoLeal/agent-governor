@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18, 20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run non-vacuous test suite
+        run: node --test test/*.test.mjs
+      - name: Run self-dogfooding Stratum-0 Governor check
+        run: node ./src/cli.mjs check --repo .
+      - name: Verify SHA-256 provenance of all 7 deterministic engines
+        run: node ./tools/sync-engines.mjs --check

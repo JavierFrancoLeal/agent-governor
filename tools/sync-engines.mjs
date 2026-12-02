@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+/**
+ * Provenance & SHA-256 Sync Verifier for Agent Governor's 7 Deterministic Engines.
+ * Generates or verifies UPSTREAM_MANIFEST.json so vendored zero-dependency engines
+ * never silently drift from their standalone upstream repositories.
+ */
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const MANIFEST_PATH = path.join(REPO_ROOT, "UPSTREAM_MANIFEST.json");
+
+const ENGINES = [
+  {
+    id: "red-first-gate",
+    localPath: "src/engines/red-first-gate.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/red-first-gate",
+    mode: "verbatim-core",
+  },
+  {
+    id: "dual-brain-guard",
+    localPath: "src/engines/dual-brain-guard.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/dual-brain-guard",
+    mode: "verbatim-core",
+  },
+  {
+    id: "casebook",
+    localPath: "src/engines/casebook.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/casebook",
+    mode: "hardened-pure-module-CASE-001",
+  },
+  {
+    id: "forensic-contracts",
+    localPath: "src/engines/forensic-contracts.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/forensic-contracts",
+    mode: "verbatim-core",
+  },
+  {
+    id: "governed-browser",
+    localPath: "src/engines/governed-browser.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/governed-browser",
+    mode: "verbatim-core",
+  },
+  {
+    id: "contrast-guard",
+    localPath: "src/engines/contrast-guard.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/contrast-guard",
+    mode: "pure-math-node18-subset",
+  },
+  {
+    id: "autonomy-ladder",
+    localPath: "src/engines/autonomy-ladder.mjs",
+    upstreamRepo: "https://github.com/JavierFrancoLeal/autonomy-ladder",
+    mode: "verbatim-core",
+  },
+];
+
+function sha256File(absPath) {
+  return createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
+}
+
+const checkMode = process.argv.includes("--check");
+
+const computed = ENGINES.map((eng) => {
+  const abs = path.join(REPO_ROOT, eng.localPath);
+  if (!fs.existsSync(abs)) {
+    throw new Error(`Missing engine file: ${eng.localPath}`);
+  }
+  return {
+    ...eng,
+    sha256: sha256File(abs),
+    bytes: fs.statSync(abs).size,
+  };
+});
+
+if (checkMode) {
+  if (!fs.existsSync(MANIFEST_PATH)) {
+    console.error("UPSTREAM_MANIFEST.json missing.");
+    process.exit(2);
+  }
+  const saved = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
+  for (const item of computed) {
+    const match = (saved.engines || []).find((e) => e.id === item.id);
+    if (!match || match.sha256 !== item.sha256) {
+      console.error(`SHA-256 mismatch for ${item.id}: expected ${match?.sha256}, got ${item.sha256}`);
+      process.exit(2);
+    }
+  }
+  console.log(`PROVENANCE CHECK PASSED: ${computed.length}/7 deterministic engines match SHA-256 pins.`);
+  process.exit(0);
+}
+
+const manifest = {
+  schemaVersion: "1.0.0",
+  suite: "@franco/agent-governor",
+  license: "Apache-2.0",
+  engines: computed,
+};
+
+fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+console.log(`Wrote UPSTREAM_MANIFEST.json (${computed.length} engines pinned).`);

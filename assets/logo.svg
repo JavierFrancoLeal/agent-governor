@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Agent Governor Logo">
+  <defs>
+    <linearGradient id="agShield" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e40af" />
+      <stop offset="100%" stop-color="#4f46e5" />
+    </linearGradient>
+  </defs>
+  <!-- High-contrast outer medallion (>=12% margin baked in for both light & dark themes) -->
+  <rect x="32" y="32" width="192" height="192" rx="44" fill="#ffffff" stroke="#1e3a8a" stroke-width="8" />
+  <rect x="44" y="44" width="168" height="168" rx="34" fill="url(#agShield)" />
+  <!-- Watt Centrifugal Flyball Governor spindle & arms -->
+  <line x1="128" y1="68" x2="128" y2="188" stroke="#ffffff" stroke-width="10" stroke-linecap="round" />
+  <line x1="128" y1="84" x2="82" y2="136" stroke="#93c5fd" stroke-width="8" stroke-linecap="round" />
+  <line x1="128" y1="84" x2="174" y2="136" stroke="#93c5fd" stroke-width="8" stroke-linecap="round" />
+  <line x1="82" y1="136" x2="128" y2="164" stroke="#ffffff" stroke-width="7" stroke-linecap="round" />
+  <line x1="174" y1="136" x2="128" y2="164" stroke="#ffffff" stroke-width="7" stroke-linecap="round" />
+  <!-- Flyballs -->
+  <circle cx="80" cy="136" r="16" fill="#34d399" stroke="#ffffff" stroke-width="5" />
+  <circle cx="176" cy="136" r="16" fill="#34d399" stroke="#ffffff" stroke-width="5" />
+  <!-- Top crown & bottom collar -->
+  <circle cx="128" cy="76" r="9" fill="#ffffff" />
+  <rect x="108" y="180" width="40" height="12" rx="6" fill="#ffffff" />
+</svg>
