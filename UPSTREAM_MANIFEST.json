@@ -16,8 +16,8 @@
       "localPath": "src/engines/dual-brain-guard.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/dual-brain-guard",
       "mode": "verbatim-core",
-      "sha256": "e304728ed3d7c31a8e6d70ccf7b704606ea4ed97fe6acc21a5757c8b5660647b",
-      "bytes": 12090
+      "sha256": "999736880ff01c073a207c6f3f23c3761927deb575e3b5d4b4df13e9c8fa9408",
+      "bytes": 12108
     },
     {
       "id": "casebook",

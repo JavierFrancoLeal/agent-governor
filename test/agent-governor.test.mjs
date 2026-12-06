@@ -13,6 +13,9 @@ import {
   runGovernorCheck,
   initGovernorRepo,
   createCockpitServer,
+  createInitialState,
+  classifyToolOutcome,
+  evaluateCommitGate,
 } from "../src/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -343,4 +346,10 @@ test("Forensic strict mode: requireContracts=true blocks undocumented exported f
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("DSH v0.2.3 forward-compat: vendored dual-brain-guard tracks subagent_oar delegation", () => {
+  const state = createInitialState();
+  classifyToolOutcome({ name: "subagent_oar", arguments: { cli: "codex" } }, { isError: false }, state);
+  assert.equal(evaluateCommitGate(state, "bash", { command: "git commit -m x" }).decision, "block");
 });

@@ -30,6 +30,7 @@ export const STR_REPLACE_TOOLS = new Set([
 export const DELEGATION_TOOLS = new Set([
   "subagent",
   "subagent_fork",
+  "subagent_oar",
   "invoke_subagent",
   "workflow",
   "run_workflow",
