@@ -8,16 +8,16 @@
       "localPath": "src/engines/red-first-gate.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/red-first-gate",
       "mode": "verbatim-core",
-      "sha256": "8d7b72d03114f8a1e66e8f18ba02784c08aabbb39b5f3c2b208738585128911f",
-      "bytes": 15235
+      "sha256": "2f9312c583e1f9884b33564ac37b084573ae0e1c275f6d72ac8d41f309f1f124",
+      "bytes": 15601
     },
     {
       "id": "dual-brain-guard",
       "localPath": "src/engines/dual-brain-guard.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/dual-brain-guard",
       "mode": "verbatim-core",
-      "sha256": "999736880ff01c073a207c6f3f23c3761927deb575e3b5d4b4df13e9c8fa9408",
-      "bytes": 12108
+      "sha256": "83721154c1533d907986bf136034a014d03abde19901100a2d72f375bb1f307e",
+      "bytes": 12873
     },
     {
       "id": "casebook",

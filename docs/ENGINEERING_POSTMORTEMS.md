@@ -5,6 +5,8 @@ tags:
   - contrast-node18
   - loopback-guard
   - mcp-confinement
+  - provenance-manifest
+  - ci-drift
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -25,6 +27,11 @@ tags:
   - **Root Cause:** Adversarial Dual-Brain review (`DSH Pro`) caught three boundary leaks: (1) `server.listen({ port })` options-object overload lacked default `host: safeHost` injection, permitting wildcard bind; (2) MCP `agent_governor_source_pin` lacked workspace-root realpath confinement; (3) MCP `agent_governor_red_first` accepted arbitrary `oracleCmd` shell strings, and Cockpit CSP used `script-src 'unsafe-inline'` without scan caching.
   - **Permanent Fix:** Forced `safeHost` across all `server.listen` object/numeric overloads in `src/cockpit.mjs`, moved Cockpit JS to `/app.js` under `script-src 'self'` with TTL scan caching, confined all MCP paths via `resolveWorkspaceBoundedPath` (`fs.realpathSync`), and locked MCP `red-first` to `buildSafeMcpOracleCmd` (`node --test <safeRelPath>`).
   - **Executable Oracle:** `test/agent-governor.test.mjs` (`Guardrail #2` & `Stdio MCP Server` security confinement tests).
+
+- **CASE-004** `[provenance-manifest, ci-drift]` · `2026-12-06` · `status: compiled`
+  - **Root Cause:** Updating vendored `src/engines/red-first-gate.mjs` directly without re-running `node ./tools/sync-engines.mjs` passed local `npm test` (which did not invoke `--check`), causing GitHub Actions CI (`Verify SHA-256 provenance of all 7 deterministic engines`) to fail with exit `2` on SHA-256 mismatch.
+  - **Permanent Fix:** Synced verbatim upstream cores (`red-first-gate.mjs`, `dual-brain-guard.mjs`), regenerated `UPSTREAM_MANIFEST.json` via `tools/sync-engines.mjs`, and compiled `tools/sync-engines.mjs --check` directly into `test/agent-governor.test.mjs` so local `npm test` fails immediately on any manifest drift.
+  - **Executable Oracle:** `test/agent-governor.test.mjs` (`Provenance Manifest Gate (CASE-004)`).
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->

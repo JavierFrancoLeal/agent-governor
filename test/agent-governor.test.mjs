@@ -394,3 +394,11 @@ test("Cross-model Sprint A: config.json auto-loads, empty logs emit NO_EVIDENCE,
   const blocked = handleMcpToolCall("agent_governor_dual_brain_gate", { command: "git commit -m nope", hasUnauditedMutations: true });
   assert.equal(blocked.decision, "block");
 });
+
+test("Provenance Manifest Gate (CASE-004): all 7 vendored engines match UPSTREAM_MANIFEST.json SHA-256 pins", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const out = execFileSync(process.execPath, [path.join(REPO_ROOT, "tools", "sync-engines.mjs"), "--check"], {
+    encoding: "utf8",
+  });
+  assert.match(out, /PROVENANCE CHECK PASSED: 7\/7/);
+});

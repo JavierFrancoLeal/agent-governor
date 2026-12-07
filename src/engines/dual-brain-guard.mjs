@@ -123,7 +123,17 @@ export function isRealAuditCliCommand(cmd, customAuditRe = null) {
   if (bin === "dsh") {
     return /(?:^|\s)--profile(?:=|\s+)headless\b/.test(args);
   }
-  if (bin === "claude" || bin === "gemini" || bin === "codex" || bin === "qwen" || bin === "opencode") {
+  if (bin === "codex") {
+    if (/--approve-for-me|--dangerously-bypass-approvals-and-sandbox|workspace-write|danger-full-access/i.test(args)) {
+      return false;
+    }
+    if (/(?:^|\s)review\b/.test(args)) return true;
+    if (/(?:^|\s)(?:exec|run)\b/.test(args)) {
+      return /(?:^|\s)(?:-s|--sandbox)(?:=|\s+)read-only(?:\s|$)/.test(args);
+    }
+    return false;
+  }
+  if (bin === "claude" || bin === "gemini" || bin === "qwen" || bin === "opencode") {
     return /(?:^|\s)(?:-p|--print|--prompt|exec|run)\b/.test(args);
   }
   if (bin === "aider") {
@@ -153,9 +163,13 @@ export function extractShellCommand(toolName, args) {
 }
 
 export function beginTurn(state, turn, userText = "") {
-  const t = Number(turn);
-  if (Number.isFinite(t) && t !== state.lastTurnSeen) {
-    state.lastTurnSeen = t;
+  const hasTurn =
+    (typeof turn === "number" && Number.isFinite(turn)) ||
+    (typeof turn === "string" && turn.trim().length > 0);
+  const normalizedTurn = hasTurn ? String(turn).trim() : null;
+  const prevTurn = state.lastTurnSeen === -1 || state.lastTurnSeen == null ? null : String(state.lastTurnSeen).trim();
+  if (normalizedTurn !== null && normalizedTurn !== prevTurn) {
+    state.lastTurnSeen = typeof turn === "number" ? turn : normalizedTurn;
     state.forcedCountInTurn = 0;
     state.bypassRequested = BYPASS_RE.test(String(userText || ""));
   } else if (userText && BYPASS_RE.test(String(userText))) {
@@ -197,9 +211,12 @@ export function classifyToolOutcome(exec, result, state, options = {}) {
   const toolName = String(exec?.name || "").toLowerCase();
   const args = exec?.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
   const isError = isToolResultFailed(result);
-  const text = typeof result?.text === "string"
-    ? result.text
-    : String(result?.stdout ?? result?.output ?? result?.value?.text ?? result?.value ?? "");
+  const text =
+    typeof result === "string"
+      ? result
+      : typeof result?.text === "string"
+        ? result.text
+        : String(result?.stdout ?? result?.output ?? result?.value?.text ?? result?.value ?? "");
 
   // 1. Explicit cross-audit tool (e.g., dual_brain_record_audit, antigravity)
   if (toolName === "antigravity" || toolName === "dual_brain_record_audit") {
