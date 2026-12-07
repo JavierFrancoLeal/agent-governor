@@ -1,20 +1,20 @@
 Agent Governor (@franco/agent-governor)
-Copyright 2026 Javier Franco Leal (founder of the Trasunto project, Quebec, Canada)
-and any legal entity subsequently incorporated to hold Trasunto rights.
+Copyright (c) 2026 Javier Franco Leal (Quebec, Canada).
 
-This product includes software developed by Javier Franco Leal (https://github.com/JavierFrancoLeal)
-and open-source contributors under the Apache License, Version 2.0.
+Licensor is Javier Franco Leal personally (founder of the Trasunto project).
+Any future assignment of copyright or trademark rights to a subsequently
+incorporated legal entity will be recorded by formal written assignment and
+reflected in an updated notice.
 
-TRADEMARK NOTICE (Apache-2.0 Section 6):
-All current and future brand names, product names, logos, and trade dress associated
-with the Trasunto ecosystem — including without limitation "Trasunto", "Fanal",
-"Fanal Studio", "Hub Fiduciaire", "Pont LSQ", and any other software, service, or
-product released under the Trasunto umbrella — are reserved trademarks and proprietary
-brand identifiers of Javier Franco Leal (and any successor legal entity holding
-Trasunto rights).
+TRADEMARK NOTICE (No Trademark License Granted):
+All current and future brand names, product names, logos, and trade dress
+associated with the Trasunto ecosystem — including without limitation
+"Trasunto", "Fanal", "Fanal Studio", "Hub Fiduciaire", and "Pont LSQ" — are
+reserved trademarks and proprietary brand identifiers of Javier Franco Leal
+(and any successor legal entity upon formal assignment).
 
-While the Apache License 2.0 grants broad copyright and patent permissions to use,
-modify, and redistribute the source code in this repository, it does NOT grant
-permission to use any Trasunto brand name, logo, or product mark to endorse, certify,
-or market derivative works as official builds or compliance attestations without
-prior written permission.
+The open-source license in this repository grants permissions solely with
+respect to the source code herein. It does NOT grant any right or license to
+use any Trasunto trademark, product name, logo, or brand identifier to
+endorse, certify, or market derivative works as official builds or compliance
+attestations without prior written permission.
