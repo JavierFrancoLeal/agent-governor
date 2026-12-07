@@ -70,8 +70,9 @@ async function main() {
 
   if (sub === "check" || sub === "doctor") {
     const repoRoot = getFlag(args, "--repo", process.cwd());
-    const maxTier0Tokens = Number(getFlag(args, "--max-tier0", 900));
-    const requireContracts = args.includes("--require-contracts");
+    const rawMaxTier0 = getFlag(args, "--max-tier0", null);
+    const maxTier0Tokens = rawMaxTier0 !== null ? Number(rawMaxTier0) : undefined;
+    const requireContracts = args.includes("--require-contracts") ? true : undefined;
     const persistLedger = args.includes("--persist");
     const asJson = args.includes("--json");
 
@@ -89,6 +90,13 @@ async function main() {
           console.log(`  [${f.severity}] (${f.oracle}) ${f.message}`);
         }
       }
+    }
+    if (res.verdict === "BLOCK") {
+      const reasons = res.envelope.findings
+        .filter((f) => f.severity === "BLOCK")
+        .map((f) => `[${f.oracle}] ${f.message}`)
+        .join("; ");
+      process.stderr.write(`[Agent Governor BLOCK] ${reasons || res.envelope.summary}\n`);
     }
     process.exit(res.verdict === "BLOCK" ? 2 : 0);
   }

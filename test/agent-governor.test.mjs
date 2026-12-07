@@ -353,3 +353,44 @@ test("DSH v0.2.3 forward-compat: vendored dual-brain-guard tracks subagent_oar d
   classifyToolOutcome({ name: "subagent_oar", arguments: { cli: "codex" } }, { isError: false }, state);
   assert.equal(evaluateCommitGate(state, "bash", { command: "git commit -m x" }).decision, "block");
 });
+
+test("Cross-model Sprint A: config.json auto-loads, empty logs emit NO_EVIDENCE, codex.hooks.json uses Bash+hooks, and MCP dual-brain allows audited state", async () => {
+  const { handleMcpToolCall } = await import("../src/mcp-server.mjs");
+  const { classifyBaselineRun } = await import("../src/engines/red-first-gate.mjs");
+
+  // 1. EPERM never earns PASS_RED_FIRST
+  const eperm = classifyBaselineRun({ status: 1, stderr: "Error: listen EPERM: operation not permitted 127.0.0.1" });
+  assert.equal(eperm.ok, false);
+  assert.equal(eperm.verdict, "REJECT_BROKEN_HARNESS");
+
+  // 2. Auto-load .agent-governor/config.json requireForensicContracts + NO_EVIDENCE on missing logs
+  const tmp = makeTempRepo("gov-sprint-a-");
+  try {
+    fs.mkdirSync(path.join(tmp, ".agent-governor"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, ".agent-governor", "config.json"), JSON.stringify({ requireForensicContracts: true, maxTier0Tokens: 900 }), "utf8");
+    fs.writeFileSync(path.join(tmp, "AGENTS.md"), "# Concise\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "src", "undoc.mjs"), "export function f() { return 1; }\n", "utf8");
+
+    const res = runGovernorCheck({ repoRoot: tmp });
+    assert.equal(res.verdict, "BLOCK", "config.json requireForensicContracts=true must enforce without explicit flag");
+    assert.equal(res.effectivePolicy.requireContracts, true);
+    assert.equal(res.gates["governed-browser"].verdict, "NO_EVIDENCE");
+    assert.equal(res.gates["autonomy-ladder"].verdict, "NO_EVIDENCE");
+
+    // 3. Generated codex.hooks.json uses native Bash matcher + hooks array + local binary
+    initGovernorRepo({ repoRoot: tmp, force: true });
+    const codexHooks = JSON.parse(fs.readFileSync(path.join(tmp, ".agent-governor", "adapters", "codex.hooks.json"), "utf8"));
+    assert.equal(codexHooks.hooks.PreToolUse[0].matcher, "Bash");
+    assert.equal(codexHooks.hooks.PreToolUse[0].hooks[0].type, "command");
+    assert.doesNotMatch(codexHooks.hooks.PreToolUse[0].hooks[0].command, /npx\s+--yes/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 4. MCP dual-brain tool allows git commit when hasUnauditedMutations === false
+  const allowed = handleMcpToolCall("agent_governor_dual_brain_gate", { command: "git commit -m ok", hasUnauditedMutations: false });
+  assert.equal(allowed.decision, "allow");
+  const blocked = handleMcpToolCall("agent_governor_dual_brain_gate", { command: "git commit -m nope", hasUnauditedMutations: true });
+  assert.equal(blocked.decision, "block");
+});

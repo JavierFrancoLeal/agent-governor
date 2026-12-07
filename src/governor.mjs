@@ -75,19 +75,55 @@ export function computeThermodynamicSavings({
  * @blast-radius zero-network, local-fs-write, no-shell
  * @golden-test runGovernorCheck({ repoRoot: "." }).verdict -> "PASS"
  */
+function readRepoGovernorConfig(resolvedRoot) {
+  const cfgPath = path.join(resolvedRoot, ".agent-governor", "config.json");
+  if (!fs.existsSync(cfgPath)) return { exists: false, corrupt: false, config: null, error: null };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { exists: true, corrupt: true, config: null, error: "config.json must be a JSON object" };
+    }
+    return { exists: true, corrupt: false, config: parsed, error: null };
+  } catch (err) {
+    return { exists: true, corrupt: true, config: null, error: String(err?.message || err) };
+  }
+}
+
 export function runGovernorCheck({
   repoRoot = process.cwd(),
-  maxTier0Tokens = 900,
-  requireContracts = false,
+  maxTier0Tokens,
+  requireContracts,
   persistLedger = false,
 } = {}) {
   const startedAt = Date.now();
   const resolvedRoot = path.resolve(repoRoot);
+  const cfgLoad = readRepoGovernorConfig(resolvedRoot);
+  const repoCfg = cfgLoad.config;
+  const effMaxTier0 =
+    maxTier0Tokens !== undefined && Number.isFinite(Number(maxTier0Tokens))
+      ? Number(maxTier0Tokens)
+      : Number(repoCfg?.maxTier0Tokens || 900);
+  const effRequireContracts =
+    requireContracts !== undefined
+      ? Boolean(requireContracts)
+      : Boolean(repoCfg?.requireForensicContracts);
   const gates = {};
   const allFindings = [];
 
+  if (cfgLoad.corrupt) {
+    gates["governor-config"] = {
+      verdict: "BLOCK",
+      error: cfgLoad.error,
+    };
+    allFindings.push({
+      oracle: "governor-config",
+      severity: "BLOCK",
+      message: `Corrupt .agent-governor/config.json (fail-closed): ${cfgLoad.error}`,
+    });
+  }
+
   // 1. Casebook 4-Tier Memory Gate
-  const cb = evaluateCasebook(resolvedRoot, { maxTier0Tokens });
+  const cb = evaluateCasebook(resolvedRoot, { maxTier0Tokens: effMaxTier0 });
   const cbVerdict = cb.status === "BLOCK" ? "BLOCK" : cb.warnings.length > 0 ? "WARN" : "PASS";
   gates.casebook = {
     verdict: cbVerdict,
@@ -109,7 +145,7 @@ export function runGovernorCheck({
   const srcCandidate = path.join(resolvedRoot, "src");
   const scanTarget = fs.existsSync(srcCandidate) ? srcCandidate : resolvedRoot;
   const forensic = fs.existsSync(scanTarget)
-    ? runForensicCodebaseAudit(scanTarget, { requireContracts })
+    ? runForensicCodebaseAudit(scanTarget, { requireContracts: effRequireContracts })
     : { totalFilesScanned: 0, documentedForensicContractsCount: 0, criticalCount: 0, warningCount: 0, findings: [] };
 
   const forensicBlocked =
@@ -119,7 +155,7 @@ export function runGovernorCheck({
         (f) =>
           f.severity === "CRITICAL_BLOCKER" ||
           f.severity === "ERROR" ||
-          (requireContracts && f.ruleId === "FORENSIC-CONTRACT-MISSING")
+          (effRequireContracts && f.ruleId === "FORENSIC-CONTRACT-MISSING")
       ));
   gates["forensic-contracts"] = {
     verdict: forensicBlocked ? "BLOCK" : "PASS",
@@ -131,7 +167,7 @@ export function runGovernorCheck({
     if (
       f.severity === "CRITICAL_BLOCKER" ||
       f.severity === "ERROR" ||
-      (requireContracts && f.ruleId === "FORENSIC-CONTRACT-MISSING")
+      (effRequireContracts && f.ruleId === "FORENSIC-CONTRACT-MISSING")
     ) {
       allFindings.push({
         oracle: "forensic-contracts",
@@ -166,9 +202,10 @@ export function runGovernorCheck({
     }
   } else {
     gates["governed-browser"] = {
-      verdict: "PASS",
+      verdict: "NO_EVIDENCE",
       entriesChecked: 0,
-      note: "No browser audit log present yet; RED commit-click brake ready.",
+      searchedPaths: auditCandidates.map((p) => path.relative(resolvedRoot, p)),
+      note: "No browser audit log found at searched paths; RED commit-click brake ready.",
     };
   }
 
@@ -211,9 +248,10 @@ export function runGovernorCheck({
     }
   } else {
     gates["autonomy-ladder"] = {
-      verdict: "PASS",
+      verdict: "NO_EVIDENCE",
       eventsAnalyzed: 0,
-      note: "Standby (ready to score JSONL/Markdown supervision logs).",
+      searchedPaths: supervisionCandidates.map((p) => path.relative(resolvedRoot, p)),
+      note: "No supervision log found at searched paths (standby).",
     };
   }
 
@@ -253,6 +291,11 @@ export function runGovernorCheck({
     verdict: overallVerdict,
     durationMs,
     repoRoot: resolvedRoot,
+    effectivePolicy: {
+      maxTier0Tokens: effMaxTier0,
+      requireContracts: effRequireContracts,
+      configLoaded: Boolean(repoCfg),
+    },
     gates,
     thermodynamics,
     envelope,
@@ -334,7 +377,7 @@ fi
               hooks: [
                 {
                   type: "command",
-                  command: "npx --yes github:JavierFrancoLeal/agent-governor check --repo .",
+                  command: "agent-governor check --repo .",
                 },
               ],
             },
@@ -366,8 +409,13 @@ fi
         hooks: {
           PreToolUse: [
             {
-              matcher: "shell|exec_command",
-              command: "npx --yes github:JavierFrancoLeal/agent-governor check --repo .",
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: "agent-governor check --repo .",
+                },
+              ],
             },
           ],
         },
@@ -379,10 +427,10 @@ fi
 
   writeIdempotent(
     ".agent-governor/adapters/codex.config.toml",
-    `# Add to ~/.codex/config.toml or .codex/config.toml
+    `# Add to ~/.codex/config.toml or .codex/config.toml (requires local agent-governor binary on PATH)
 [mcp_servers.agent-governor]
-command = "npx"
-args = ["--yes", "github:JavierFrancoLeal/agent-governor", "mcp"]
+command = "agent-governor"
+args = ["mcp"]
 `
   );
 
@@ -410,7 +458,7 @@ args = ["--yes", "github:JavierFrancoLeal/agent-governor", "mcp"]
               hooks: [
                 {
                   type: "command",
-                  command: "npx --yes github:JavierFrancoLeal/agent-governor check --repo .",
+                  command: "agent-governor check --repo .",
                 },
               ],
             },

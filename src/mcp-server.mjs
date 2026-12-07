@@ -169,8 +169,8 @@ export function handleMcpToolCall(name, args = {}) {
       const safeRepo = resolveWorkspaceBoundedPath(args.repoRoot || ".");
       return runGovernorCheck({
         repoRoot: safeRepo,
-        maxTier0Tokens: args.maxTier0Tokens ?? 900,
-        requireContracts: Boolean(args.requireContracts),
+        maxTier0Tokens: args.maxTier0Tokens !== undefined ? Number(args.maxTier0Tokens) : undefined,
+        requireContracts: args.requireContracts !== undefined ? Boolean(args.requireContracts) : undefined,
         persistLedger: Boolean(args.persistLedger),
       });
     }
@@ -190,7 +190,10 @@ export function handleMcpToolCall(name, args = {}) {
 
     case "agent_governor_dual_brain_gate": {
       const state = createInitialState();
-      if (args.hasUnauditedMutations !== false) {
+      if (args.hasUnauditedMutations === false) {
+        state.lastMutationSeq = 0;
+        state.lastAuditSeq = 1;
+      } else {
         state.lastMutationSeq = 1;
         state.lastAuditSeq = 0;
       }

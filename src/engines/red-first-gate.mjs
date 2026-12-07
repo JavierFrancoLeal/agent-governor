@@ -23,6 +23,10 @@ const HARNESS_CRASH_PATTERNS = [
   { code: "SYNTAX_ERROR", re: /(?:^|\n)\s*SyntaxError\s*:/ },
   { code: "MODULE_NOT_FOUND", re: /\bERR_MODULE_NOT_FOUND\b|(?:^|\n)Error:\s*Cannot find module\b/ },
   { code: "TS_COMPILE_HARNESS_ERROR", re: /\berror TS\d+\s*:/ },
+  {
+    code: "SANDBOX_INFRA_ERROR",
+    re: /(?:Error:\s*(?:listen|bind|connect|mkdtemp|open|mkdir)\s+(?:EPERM|EACCES|EROFS|EADDRINUSE)|code:\s*['"](?:EPERM|EACCES|EROFS|EADDRINUSE)['"]|syscall:\s*['"](?:listen|bind|mkdtemp)['"][\s\S]{0,80}(?:EPERM|EACCES|EADDRINUSE)|(?:^|\n)[^\n]*:\s*(?:Operation not permitted|Permission denied|Read-only file system)\b)/i,
+  },
 ];
 
 function stripComments(source) {
