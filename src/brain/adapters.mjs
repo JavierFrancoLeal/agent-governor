@@ -223,7 +223,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     const perm = mode === 'execute' ? 'workspace-write' : 'read-only';
     const args = ['--profile', 'headless'];
     if (overlay) args.push('--patch', overlay);
-    args.push('--permission-mode', perm, '--add-dir', root, '-');
+    args.push('--permission-mode', perm, '--approval-policy', 'never', '--add-dir', root, '-');
     return runSubprocess(bin, args, {
       cwd: root,
       input: prompt,
