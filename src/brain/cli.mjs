@@ -3,6 +3,7 @@ import {
   acquireWriter,
   finishHandoff,
   handoff,
+  transferLedgerOwner,
   lockStatus,
   parseDiskLock,
   project,
@@ -520,6 +521,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         (id, spec) => {
           const nextOwner = spec.ledgerOwner || id.toUpperCase();
           if (nextOwner !== currentOwner) {
+            if (context.dialogue && parseDiskLock(context.dialogue) === currentOwner && !transferLedgerOwner(context, currentOwner, nextOwner)) {
+              throw new Error(`Ledger changed or could not transfer DISK_LOCK from ${currentOwner} to ${nextOwner}`);
+            }
             releaseWriterOnce();
             release = acquireWriter(root, nextOwner, undefined, { app: id });
             lockReleased = false;

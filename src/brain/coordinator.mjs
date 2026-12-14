@@ -347,6 +347,35 @@ export function acceptHandoff(context, targetOwner = 'DEEPSEEK') {
   return true;
 }
 
+export function transferLedgerOwner(context, fromOwner, toOwner) {
+  if (!context?.dialogue || !fromOwner || !toOwner || fromOwner === toOwner) return false;
+  const path = join(context.root, '.dsh', 'dialogue.md');
+  if (!existsSync(path) || readFileSync(path, 'utf8') !== context.dialogue) return false;
+  const statusRe = /^##[ \t]+Status[ \t]*\r?$\n[\s\S]*?(?=^##[ \t]|(?![\s\S]))/mi;
+  let updated = null;
+  if (statusRe.test(context.dialogue)) {
+    updated = context.dialogue.replace(statusRe, block =>
+      block
+        .replace(new RegExp(`^(-[ \\t]+DISK_LOCK:[ \\t]*)${fromOwner}\\b`, 'm'), `$1${toOwner}`)
+        .replace(new RegExp(`^(-[ \\t]+NEXT:[ \\t]*)${fromOwner}\\b`, 'm'), `$1${toOwner}`),
+    );
+  } else {
+    const turnLines = [...context.dialogue.matchAll(/^#\d+[ \t]*\|[^\r\n]*/gm)];
+    if (turnLines.length === 0) return false;
+    const last = turnLines[turnLines.length - 1];
+    const replacedLast = last[0]
+      .replace(new RegExp(`(\\bDISK_LOCK:[ \\t]*)${fromOwner}\\b`), `$1${toOwner}`)
+      .replace(new RegExp(`(\\bNEXT:[ \\t]*)${fromOwner}\\b`), `$1${toOwner}`);
+    updated = context.dialogue.slice(0, last.index) + replacedLast + context.dialogue.slice(last.index + last[0].length);
+  }
+  if (!updated || parseDiskLock(updated) !== toOwner) return false;
+  const tmp = path + '.' + randomUUID();
+  writeFileSync(tmp, updated, { flag: 'wx', mode: 0o600 });
+  renameSync(tmp, path);
+  context.dialogue = updated;
+  return true;
+}
+
 export function revision(cwd) {
   const hash = createHash('sha256');
   const add = value => {
