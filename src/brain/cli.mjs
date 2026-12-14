@@ -183,21 +183,23 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const cleanRoom = mkdtempSync(join(tmpdir(), 'brain-blind-council-'));
     try {
       const seenFamilies = new Set();
-      const results = [];
-      for (const id of requested) {
+      const ordered = new Array(requested.length);
+      const pending = [];
+      for (let idx = 0; idx < requested.length; idx += 1) {
+        const id = requested[idx];
         const elig = isAdapterEligible(policy, id, { isAvailable: isAdapterAvailable });
         if (!elig.ok) {
-          results.push({ adapter: id, status: 'ineligible', reason: elig.reason });
+          ordered[idx] = { adapter: id, status: 'ineligible', reason: elig.reason };
           continue;
         }
         if (isCircuitOpen(health, id)) {
-          results.push({ adapter: id, status: 'circuit-open', until: health.adapters[id].circuitOpenUntil });
+          ordered[idx] = { adapter: id, status: 'circuit-open', until: health.adapters[id].circuitOpenUntil };
           continue;
         }
         const spec = elig.spec;
         const effectiveFamily = inferFamilyFromModel(resolveModelForAdapter(spec, 'frontier').model, spec.family);
         if (seenFamilies.has(effectiveFamily)) {
-          results.push({ adapter: id, status: 'skipped-same-family', family: effectiveFamily });
+          ordered[idx] = { adapter: id, status: 'skipped-same-family', family: effectiveFamily };
           continue;
         }
         seenFamilies.add(effectiveFamily);
@@ -205,16 +207,20 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           'BLIND COUNCIL (CLEAN ROOM — DO NOT READ EXISTING REPO FILES OR PRIOR CONVERSATIONS).\n' +
           'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
           question;
-        try {
-          const output = await invokeAdapter(id, spec, { mode: 'audit', root: cleanRoom, prompt, tier: 'frontier' });
-          recordSuccess(id);
-          results.push({ adapter: id, family: effectiveFamily, status: 'ok', output });
-        } catch (error) {
-          recordFailure(id, error.message, { errorClass: error.errorClass });
-          results.push({ adapter: id, family: effectiveFamily, status: 'failed', error: error.message });
-        }
+        pending.push(
+          invokeAdapter(id, spec, { mode: 'audit', root: cleanRoom, prompt, tier: 'frontier' })
+            .then(output => {
+              recordSuccess(id);
+              ordered[idx] = { adapter: id, family: effectiveFamily, status: 'ok', output };
+            })
+            .catch(error => {
+              recordFailure(id, error.message, { errorClass: error.errorClass });
+              ordered[idx] = { adapter: id, family: effectiveFamily, status: 'failed', error: error.message };
+            }),
+        );
       }
-      console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', cleanRoom, results, health: summarizeHealth() }, null, 2));
+      await Promise.allSettled(pending);
+      console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom, results: ordered, health: summarizeHealth() }, null, 2));
     } finally {
       try { rmSync(cleanRoom, { recursive: true, force: true }); } catch {}
     }
@@ -469,6 +475,13 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
   let currentOwner = initialRoles.executor.spec.ledgerOwner || 'DEEPSEEK';
   let release = acquireWriter(root, currentOwner, undefined, { app: initialRoles.executor.id });
+  let lockReleased = false;
+  const releaseWriterOnce = () => {
+    if (!lockReleased) {
+      lockReleased = true;
+      release();
+    }
+  };
 
   try {
     const context = handoff(root);
@@ -507,8 +520,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         (id, spec) => {
           const nextOwner = spec.ledgerOwner || id.toUpperCase();
           if (nextOwner !== currentOwner) {
-            release();
+            releaseWriterOnce();
             release = acquireWriter(root, nextOwner, undefined, { app: id });
+            lockReleased = false;
             currentOwner = nextOwner;
           }
           return invokeAdapter(id, spec, {
@@ -535,6 +549,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       });
     }
 
+    // Release exclusive writer lock before read-only audit (revision check guards against concurrent writes).
+    releaseWriterOnce();
+
     // Clean-Room Silo audit: pass ONLY objective + revision + changes (NO executor report/narrative!).
     const auditedRevision = revision(root);
     const resumeCp = existsSync(join(dir, 'handoff.json')) ? JSON.parse(readFileSync(join(dir, 'handoff.json'), 'utf8')) : null;
@@ -559,22 +576,32 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         }),
     );
 
-    if (revision(root) !== auditedRevision) {
-      throw Error('Worktree changed during review; audit is invalid');
+    // Briefly re-acquire writer.lock atomically (<5ms) to eliminate TOCTOU when persisting review-returned + finishHandoff.
+    const finalizeRelease = acquireWriter(root, currentOwner, undefined, { app: activeExecutor, phase: 'finalize-review' });
+    try {
+      if (revision(root) !== auditedRevision) {
+        throw Error('Worktree changed during review; audit is invalid');
+      }
+      const latestCp = existsSync(join(dir, 'handoff.json')) ? JSON.parse(readFileSync(join(dir, 'handoff.json'), 'utf8')) : null;
+      if (latestCp && (latestCp.task !== task || latestCp.objective !== objective || latestCp.revision !== auditedRevision)) {
+        throw Error('Checkpoint changed during review; refusing to overwrite newer resume state');
+      }
+      saveCheckpoint(root, {
+        ...checkpoint,
+        transferred: false,
+        executor: activeExecutor,
+        executorFamily: resumeExecFamily || undefined,
+        auditor: auditRes.id,
+        auditorFamily: auditRes.spec.effectiveFamily || auditRes.spec.family,
+        phase: 'review-returned',
+        revision: auditedRevision,
+        report,
+        audit: auditRes.output,
+      });
+      if (transferred) finishHandoff(context, currentOwner);
+    } finally {
+      finalizeRelease();
     }
-    saveCheckpoint(root, {
-      ...checkpoint,
-      transferred: false,
-      executor: activeExecutor,
-      executorFamily: resumeExecFamily || undefined,
-      auditor: auditRes.id,
-      auditorFamily: auditRes.spec.effectiveFamily || auditRes.spec.family,
-      phase: 'review-returned',
-      revision: auditedRevision,
-      report,
-      audit: auditRes.output,
-    });
-    if (transferred) finishHandoff(context, currentOwner);
     console.log(
       JSON.stringify(
         {
@@ -591,7 +618,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       ),
     );
   } finally {
-    release();
+    releaseWriterOnce();
   }
 }
 

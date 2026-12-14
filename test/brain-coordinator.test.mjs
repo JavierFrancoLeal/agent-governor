@@ -278,3 +278,26 @@ test("Legacy pipe-delimited dialogue.md DISK_LOCK and budget.mjs DSH/malformed M
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("Async runSubprocess executes concurrently without blocking and classifies TIMEOUT", async () => {
+  const { runSubprocess } = await import("../src/brain/adapters.mjs");
+  const t0 = Date.now();
+  const [a, b] = await Promise.all([
+    runSubprocess(process.execPath, ["-e", "setTimeout(() => console.log('A'), 160)"]),
+    runSubprocess(process.execPath, ["-e", "setTimeout(() => console.log('B'), 160)"]),
+  ]);
+  const elapsed = Date.now() - t0;
+  assert.equal(a, "A");
+  assert.equal(b, "B");
+  assert.ok(elapsed < 310, `Expected concurrent execution < 310ms, got ${elapsed}ms`);
+
+  let timedOutErr = null;
+  try {
+    await runSubprocess(process.execPath, ["-e", "setTimeout(() => console.log('late'), 2000)"], { timeoutMs: 80 });
+  } catch (err) {
+    timedOutErr = err;
+  }
+  assert.ok(timedOutErr, "Expected timeout error");
+  assert.equal(timedOutErr.errorClass, "TIMEOUT");
+  assert.equal(timedOutErr.failoverEligible, true);
+});

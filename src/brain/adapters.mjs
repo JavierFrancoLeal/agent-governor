@@ -1,7 +1,7 @@
 // Pluggable execution adapters for Brain Coordinator.
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -24,33 +24,122 @@ function resolveDshOverlay(filename) {
   return candidates.find(p => existsSync(p)) || '';
 }
 
-function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
-  const res = spawnSync(bin, args, {
-    cwd,
-    input,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, ...env },
+export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const MAX_BUFFER = 16 * 1024 * 1024;
+    const child = spawn(bin, args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...env },
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let overflowed = false;
+    let killTimer = null;
+    let exitFlushTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (exitFlushTimer) clearTimeout(exitFlushTimer);
+    };
+
+    const terminateChild = () => {
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, 2000);
+        killTimer.unref?.();
+      }
+    };
+
+    const fail = (msg, forcedClass = '') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = new Error(msg);
+      err.errorClass = forcedClass || classifyAdapterError(msg);
+      err.quotaExhausted = err.errorClass === 'QUOTA_EXHAUSTED';
+      err.modelUnavailable = err.errorClass === 'MODEL_DEPRECATED';
+      err.failoverEligible = ['QUOTA_EXHAUSTED', 'OUTAGE_5XX', 'TIMEOUT', 'AUTH_ERROR', 'CORRUPT_OUTPUT'].includes(err.errorClass);
+      reject(err);
+    };
+
+    const finish = (code, signal) => {
+      if (settled) return;
+      cleanup();
+      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
+      if (timedOut) {
+        fail(`Adapter process timed out after ${timeoutMs}ms`, 'TIMEOUT');
+        return;
+      }
+      if (overflowed) {
+        fail(`Adapter stdout exceeded maxBuffer (${MAX_BUFFER} bytes)`, 'CORRUPT_OUTPUT');
+        return;
+      }
+      if (code !== 0) {
+        const msg = stderr || stdout || `Adapter process exited with code ${code ?? signal}`;
+        fail(msg);
+        return;
+      }
+      if (!stdout) {
+        fail('Empty adapter response', 'CORRUPT_OUTPUT');
+        return;
+      }
+      settled = true;
+      resolve(stdout);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on('data', chunk => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_BUFFER) {
+        overflowed = true;
+        terminateChild();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on('data', chunk => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= MAX_BUFFER) stderrChunks.push(chunk);
+    });
+
+    child.on('error', err => fail(err.message));
+
+    // Guard against orphaned grandchildren holding stdout/stderr pipes open after child exits.
+    child.on('exit', (code, signal) => {
+      if (settled) return;
+      exitFlushTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish(code, signal);
+      }, 250);
+      exitFlushTimer.unref?.();
+    });
+
+    child.on('close', (code, signal) => finish(code, signal));
+
+    child.stdin.on('error', () => {});
+    if (input !== undefined && input !== null) {
+      child.stdin.end(String(input), 'utf8');
+    } else {
+      child.stdin.end();
+    }
   });
-  const stderr = (res.stderr || '').trim();
-  const stdout = (res.stdout || '').trim();
-  if (res.error || res.status !== 0) {
-    const msg = res.error?.message || stderr || stdout || `Adapter process exited with code ${res.status}`;
-    const err = new Error(msg);
-    err.errorClass = classifyAdapterError(msg);
-    err.quotaExhausted = err.errorClass === 'QUOTA_EXHAUSTED';
-    err.modelUnavailable = err.errorClass === 'MODEL_DEPRECATED';
-    err.failoverEligible = ['QUOTA_EXHAUSTED', 'OUTAGE_5XX', 'TIMEOUT', 'AUTH_ERROR', 'CORRUPT_OUTPUT'].includes(err.errorClass);
-    throw err;
-  }
-  if (!stdout) {
-    const err = new Error('Empty adapter response');
-    err.errorClass = 'CORRUPT_OUTPUT';
-    err.failoverEligible = true;
-    throw err;
-  }
-  return stdout;
 }
 
 export function isAdapterAvailable(adapterId, spec) {
@@ -107,11 +196,11 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       },
     };
     try {
-      return runSubprocess(bin, buildArgs(resolved.model), execOpts);
+      return await runSubprocess(bin, buildArgs(resolved.model), execOpts);
     } catch (err) {
       // Model-level fallback: if a cached slug became invalid/deprecated, retry using account default (omit -m).
       if (err.modelUnavailable && resolved.model) {
-        return runSubprocess(bin, buildArgs(null), execOpts);
+        return await runSubprocess(bin, buildArgs(null), execOpts);
       }
       throw err;
     }
