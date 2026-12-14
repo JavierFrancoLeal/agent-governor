@@ -48,6 +48,8 @@ export {
 } from "../brain/health.mjs";
 
 export { buildCapsule } from "../brain/capsule.mjs";
+export { checkBackpackBudget, DEFAULT_BUDGET } from "../brain/budget.mjs";
+export { runCapabilityRadar, collectLocalCapabilitySnapshot, diffCapabilitySnapshots } from "../brain/radar.mjs";
 
 // Absorbed battle-tested guards from legacy dual-brain-guard v1:
 // 1) evasive git mutation detection, 2) anti-spoofing audit detection,

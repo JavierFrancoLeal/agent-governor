@@ -13,13 +13,15 @@ import {
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GLOBAL_POLICY_PATH, isAdapterEligible, loadPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { GLOBAL_POLICY_PATH, isAdapterEligible, isAdapterEnabled, loadPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
+import { checkBackpackBudget } from './budget.mjs';
+import { runCapabilityRadar } from './radar.mjs';
 
-const BOOLEAN_FLAGS = new Set(['blind', 'writers-stopped']);
+const BOOLEAN_FLAGS = new Set(['blind', 'writers-stopped', 'save']);
 
 function parseFlags(argv) {
   const flags = {};
@@ -104,6 +106,29 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
   if (action === 'models') {
     console.log(JSON.stringify(listResolvedModels(loadPolicy()), null, 2));
+    return;
+  }
+
+  if (action === 'budget') {
+    const res = checkBackpackBudget({
+      transcriptPath: typeof flags.transcript === 'string' ? flags.transcript : '',
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (res.verdict === 'FAIL') process.exitCode = 2;
+    return;
+  }
+
+  if (action === 'radar') {
+    const policy = loadPolicy();
+    const candidates = Array.isArray(policy.activeAdapters)
+      ? policy.activeAdapters
+      : ['antigravity', 'codex', 'dsh'];
+    const activeEcosystems = candidates.filter((id) => isAdapterEnabled(policy, id));
+    const res = runCapabilityRadar({
+      activeEcosystems,
+      save: Boolean(flags.save),
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 

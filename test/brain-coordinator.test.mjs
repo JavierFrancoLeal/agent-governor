@@ -20,6 +20,8 @@ import {
 } from "../src/engines/brain-coordinator.mjs";
 import { saveCheckpoint } from "../src/brain/coordinator.mjs";
 import { loadPolicy } from "../src/brain/policy.mjs";
+import { checkBackpackBudget } from "../src/brain/budget.mjs";
+import { runCapabilityRadar } from "../src/brain/radar.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -161,4 +163,81 @@ test("Unified CLI (agent-governor brain) and Unified MCP (agent_governor_brain_c
   const cap = JSON.parse(lines[2].result.content[0].text);
   assert.equal(cap.isolation, "silo");
   assert.equal("continuity" in cap, false);
+});
+
+test("Backpack Budget Gate (Stratum 0) catches heavy newly-enabled plugin (+3507 tok) and session bloat", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "ag-budget-"));
+  try {
+    const cfgDir = path.join(tmpHome, ".gemini", "config");
+    const heavyRules = path.join(cfgDir, "plugins", "google-cloud-developer", "rules");
+    const leanRules = path.join(cfgDir, "plugins", "agent-governor", "rules");
+    fs.mkdirSync(heavyRules, { recursive: true });
+    fs.mkdirSync(leanRules, { recursive: true });
+    fs.writeFileSync(path.join(heavyRules, "gcp.md"), "x".repeat(14028));
+    fs.writeFileSync(path.join(leanRules, "AGENTS.md"), "y".repeat(900));
+    fs.writeFileSync(path.join(cfgDir, "config.json"), JSON.stringify({ plugins: {} }));
+
+    // Red case: newly-enabled heavy plugin MUST fail budget gate
+    const failRes = checkBackpackBudget({ homeDir: tmpHome });
+    assert.equal(failRes.verdict, "FAIL");
+    assert.ok(failRes.offendingPlugins.some((p) => p.name === "google-cloud-developer"));
+    assert.ok(failRes.recommendations.some((r) => r.includes("agy plugin disable google-cloud-developer")));
+
+    // Green case: disabling heavy plugin restores PASS
+    fs.writeFileSync(
+      path.join(cfgDir, "config.json"),
+      JSON.stringify({ plugins: { "google-cloud-developer": { enabled: false } } }),
+    );
+    const passRes = checkBackpackBudget({ homeDir: tmpHome });
+    assert.equal(passRes.verdict, "PASS");
+
+    // Session bloat case: oversized transcript triggers WARN with /compact nudge
+    const bigTr = path.join(tmpHome, "transcript.jsonl");
+    fs.writeFileSync(bigTr, "z".repeat(360_000));
+    const warnRes = checkBackpackBudget({ homeDir: tmpHome, transcriptPath: bigTr });
+    assert.equal(warnRes.verdict, "WARN");
+    assert.ok(warnRes.violations.some((v) => v.code === "SESSION_TRANSCRIPT_BLOAT"));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("Capability Radar (Stratum 0) deduplicates baselines, detects model deltas, and enforces maxCandidates cap", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "ag-radar-"));
+  try {
+    fs.mkdirSync(path.join(tmpHome, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, ".codex", "models_cache.json"),
+      JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }] }),
+    );
+
+    const base = runCapabilityRadar({ homeDir: tmpHome, save: true, probeCli: false });
+    assert.equal(base.status, "BASELINE_INITIALIZED");
+
+    const same = runCapabilityRadar({ homeDir: tmpHome, save: false, probeCli: false });
+    assert.equal(same.status, "NO_CHANGES");
+    assert.equal(same.cappedDeltas.length, 0);
+
+    // Inject 5 new models -> radar detects deltas and enforces hard ceiling of 3
+    fs.writeFileSync(
+      path.join(tmpHome, ".codex", "models_cache.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6.2-sol" },
+          { slug: "gpt-6.3-a" },
+          { slug: "gpt-6.3-b" },
+          { slug: "gpt-6.3-c" },
+          { slug: "gpt-6.3-d" },
+          { slug: "gpt-6.3-e" },
+        ],
+      }),
+    );
+    const delta = runCapabilityRadar({ homeDir: tmpHome, save: false, probeCli: false, maxCandidates: 3 });
+    assert.equal(delta.status, "DELTAS_DETECTED");
+    assert.equal(delta.totalDeltaCount, 5);
+    assert.equal(delta.cappedDeltas.length, 3);
+    assert.equal(delta.droppedByBudgetCount, 2);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });
