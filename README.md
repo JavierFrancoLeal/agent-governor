@@ -4,7 +4,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-success.svg)](./package.json)
 [![Local-First](https://img.shields.io/badge/Telemetry-0%20%28127.0.0.1%20Only%29-0f172a.svg)](./GOVERNANCE_AND_GUARDRAILS.md)
 
-**Watt's Deterministic Governor for Autonomous Coding Agents — 1-command symbiotic guardrail layer for Claude Code, Claude Cowork / Desktop, OpenAI Codex CLI, DeepSeek Harness (DSH), Google Antigravity, Gemini CLI, Cursor, Windsurf, VS Code / GitHub Copilot, Cline / Roo Code, and Git.**  
+**Watt's Deterministic Governor & Multi-Brain Coordinator for AI Coding Agents — field-verified daily on Google Antigravity (Gemini), OpenAI Codex CLI, and DeepSeek Harness (DSH), with experimental adapter scaffolds for other MCP/hook hosts.**  
 *By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto**) · `v1.1.0` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
 
 ---
@@ -52,11 +52,59 @@ npx --yes github:JavierFrancoLeal/agent-governor red-first \
   --symbol myTargetFunction
 ```
 
-### 4. Open the Optional `127.0.0.1` Local Telemetry Cockpit (Zero Phone-Home)
+### 4. Coordinate Multiple Independent Brains & Enforce Token Budgets (`brain`)
+```bash
+# Check active cross-family status, worktree lock, and provider health
+npx --yes github:JavierFrancoLeal/agent-governor brain status
+
+# Enforce Stratum-0 Backpack Budget Gate (plugin rule bytes, MCP count, transcript hygiene)
+npx --yes github:JavierFrancoLeal/agent-governor brain budget
+
+# Run a clean-room cross-family silo audit against the current repo diff
+npx --yes github:JavierFrancoLeal/agent-governor brain audit
+```
+
+### 5. Open the Optional `127.0.0.1` Local Telemetry Cockpit (Zero Phone-Home)
 ```bash
 npx --yes github:JavierFrancoLeal/agent-governor cockpit --repo . --port 4787
 ```
 Strictly bound to `127.0.0.1` (`NON_LOOPBACK_FORBIDDEN` on `0.0.0.0` or LAN IPs) with a locked-down `Content-Security-Policy` and zero external URLs.
+
+---
+
+## Support Matrix (Field-Verified Only)
+
+We separate platforms we run in daily production from adapter scaffolds that only pass schema/unit tests:
+
+| Environment / Adapter | Verification Tier | Notes |
+| :--- | :--- | :--- |
+| **Google Antigravity (Gemini)** | **Battle-Tested in Daily Production** | Native `plugin.json`, `hooks.json`, `MCP stdio`, and `brain budget` / session hygiene hooks. |
+| **OpenAI Codex CLI** | **Battle-Tested in Daily Production** | Headless read-only `codex exec` cross-family audits, `MCP stdio`, and dynamic capability tiers. |
+| **DeepSeek Harness (DSH)** | **Battle-Tested in Daily Production** | `dsh --profile headless --permission-mode read-only`, `MCP stdio`, failover & arbiter workflows. |
+| **Node.js `>= 18` CLI & POSIX Git Hooks** | **Battle-Tested in Daily Production** | Zero external dependencies; verified on macOS and GitHub Actions CI. |
+| **Claude Code / Cowork, Gemini CLI, Cursor, Windsurf, VS Code Copilot, Cline / Roo, Ember (OpenRouter)** | **Experimental / Untested in Live Production** | Adapter scaffolds and schemas are generated and unit-tested, but the maintainer does not run these hosts daily. Community field reports and PRs are welcome. |
+
+---
+
+## Field Evidence (Real Bugs Caught & Measured Savings)
+
+All numbers below come from reproducible local commands, unit tests, and [`docs/ENGINEERING_POSTMORTEMS.md`](./docs/ENGINEERING_POSTMORTEMS.md) — zero synthetic benchmarks:
+
+| Date / Precedent | What Failed in Practice | Deterministic Fix & Measured Outcome | Reproducible Command |
+| :--- | :--- | :--- | :--- |
+| **2026-12-13** (`brain budget`) | Newly enabled vendor plugins silently bloated always-loaded Antigravity rules to `16,135` bytes (approx. `4,034` tok/turn). | `src/brain/budget.mjs` enforces a `3,000`-byte total / `1,500`-byte per-plugin ceiling at `0` LLM tokens; disabling 2 unused packs cut always-loaded rules to `2,108` bytes (**87% reduction**). | `node src/cli.mjs brain budget` |
+| **`CASE-001`** (`2026-12-01`) | Legacy `verify-casebook.mjs` exited `0` when `docs/ENGINEERING_POSTMORTEMS.md` was absent, letting bloated `AGENTS.md > 900` tok files pass CI. | `evaluateCasebook()` now returns hard `BLOCK` whenever Tier-0 exceeds `900` tokens regardless of postmortem presence. | `npm test` (`Casebook Hard Gate`) |
+| **`CASE-003`** (`2026-12-01`) | Cross-family adversarial review caught 3 security boundary leaks before release: `server.listen({ port })` wildcard bind bypass, un-confined MCP `source_pin` realpath traversal, and arbitrary shell strings in MCP `red-first`. | Locked `safeHost` across all `listen` overloads, enforced `fs.realpathSync` workspace confinement, and restricted MCP `red-first` to `node --test <safeRelPath>`. | `npm test` (`Guardrail #2` & `Stdio MCP Server`) |
+| **`CASE-004`** (`2026-12-06`) | Editing a vendored engine without refreshing `UPSTREAM_MANIFEST.json` passed local tests but broke CI on SHA-256 mismatch. | Compiled `tools/sync-engines.mjs --check` directly into `npm test` (`8/8` engines SHA-256 pinned). | `node tools/sync-engines.mjs --check` |
+| **Multi-Brain v3** (`2026-12-13`) | Per-plugin lockfiles allowed split-brain write interpretations across apps when switching from one agent host to another. | Unified single atomic `.git/brain-coordinator/writer.lock` lease, clean-room `silo` capsules, historical cross-family independence tracking, and circuit-breaker failover (`15/15` tests PASS in `< 1s`). | `npm test` |
+
+---
+
+## When to Use This Tool
+
+- **Use `agent-governor`** when you want **all 8 deterministic Stratum-0 gates + the 3-brain coordinator (`agent-governor brain`)** behind one zero-dependency CLI and one stdio MCP server, especially if you work across **Antigravity, Codex, and DSH**.
+- **Use [`dual-brain-guard`](https://github.com/JavierFrancoLeal/dual-brain-guard) instead** if you only pair **two models** (`Antigravity + DSH` or `Antigravity + Codex`) and want a smaller, standalone mechanical cross-audit guard without the full multi-engine governor.
+- **Use a standalone pillar** (`casebook`, `red-first-gate`, `forensic-contracts`, `governed-browser`) if you only need one isolated gate in a lightweight repository.
 
 ---
 
