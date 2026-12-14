@@ -232,11 +232,48 @@ test("Capability Radar (Stratum 0) deduplicates baselines, detects model deltas,
         ],
       }),
     );
-    const delta = runCapabilityRadar({ homeDir: tmpHome, save: false, probeCli: false, maxCandidates: 3 });
+    const delta = runCapabilityRadar({ homeDir: tmpHome, save: true, probeCli: false, maxCandidates: 3 });
     assert.equal(delta.status, "DELTAS_DETECTED");
     assert.equal(delta.totalDeltaCount, 5);
     assert.equal(delta.cappedDeltas.length, 3);
     assert.equal(delta.droppedByBudgetCount, 2);
+
+    // Second run in the same 7-day window MUST enforce cumulative weekly cap (0 remaining) without losing queued overflow
+    const sameWeek = runCapabilityRadar({ homeDir: tmpHome, save: true, probeCli: false, maxCandidates: 3 });
+    assert.equal(sameWeek.cappedDeltas.length, 0);
+    assert.equal(sameWeek.totalDeltaCount, 2);
+    assert.equal(sameWeek.droppedByBudgetCount, 2);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("Legacy pipe-delimited dialogue.md DISK_LOCK and budget.mjs DSH/malformed MCP + missing transcript", async () => {
+  const { parseDiskLock } = await import("../src/brain/coordinator.mjs");
+  const legacyDialogue = [
+    "# Dual Brain Guard audit-result validation",
+    "LAST_TURN: #4",
+    "#1 | 2026-12-09 | DE: HUMANO | PARA: CODEX | RE: #0 | NEXT: CODEX | DISK_LOCK: CODEX",
+    "#4 | 2026-12-09 | DE: CODEX | PARA: HUMANO | RE: #3 | NEXT: HUMANO | DISK_LOCK: NONE",
+  ].join("\n");
+  assert.equal(parseDiskLock(legacyDialogue), "NONE");
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "ag-budget-dsh-"));
+  try {
+    fs.mkdirSync(path.join(tmpHome, ".dsh"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, ".dsh", "mcp.json"),
+      JSON.stringify({ mcpServers: { s1: {}, s2: {}, s3: {}, s4: {} } }),
+    );
+    const res = checkBackpackBudget({
+      homeDir: tmpHome,
+      transcriptPath: path.join(tmpHome, "does-not-exist.jsonl"),
+      maxActiveMcpServers: 3,
+    });
+    assert.equal(res.verdict, "WARN");
+    assert.equal(res.metrics.activeMcpServerCount, 4);
+    assert.ok(res.violations.some((v) => v.code === "BACKPACK_MCP_CEILING_EXCEEDED"));
+    assert.ok(res.violations.some((v) => v.code === "SESSION_TRANSCRIPT_MISSING"));
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

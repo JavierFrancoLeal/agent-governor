@@ -467,12 +467,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   if (!initialRoles.executor.id || !initialRoles.executor.spec) {
     throw new Error('No eligible write-capable executor available for resume');
   }
-  const ledgerOwner = initialRoles.executor.spec.ledgerOwner || 'DEEPSEEK';
-  const release = acquireWriter(root, ledgerOwner, undefined, { app: initialRoles.executor.id });
+  let currentOwner = initialRoles.executor.spec.ledgerOwner || 'DEEPSEEK';
+  let release = acquireWriter(root, currentOwner, undefined, { app: initialRoles.executor.id });
 
   try {
     const context = handoff(root);
-    const transferred = acceptHandoff(context, ledgerOwner) || context.checkpoint?.transferred === true;
+    const transferred = acceptHandoff(context, currentOwner) || context.checkpoint?.transferred === true;
     const task = positional.join(' ') || 'Continue the pending task in this worktree.';
     const prior = context.checkpoint;
     const objective = context.native?.objective || prior?.objective || task;
@@ -504,8 +504,14 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         policy,
         'executor',
         { executorOverride, auditorOverride, rev: context.revision },
-        (id, spec) =>
-          invokeAdapter(id, spec, {
+        (id, spec) => {
+          const nextOwner = spec.ledgerOwner || id.toUpperCase();
+          if (nextOwner !== currentOwner) {
+            release();
+            release = acquireWriter(root, nextOwner, undefined, { app: id });
+            currentOwner = nextOwner;
+          }
+          return invokeAdapter(id, spec, {
             mode: 'execute',
             root,
             tier: 'frontier',
@@ -513,7 +519,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             prompt:
               'Continue the supplied task from the local ledger and current working tree. Preserve existing edits. Run targeted tests. Leave commits and irreversible actions to the human. An independent cross-family auditor reviews after this turn in clean-room silo mode.\n' +
               JSON.stringify(packet),
-          }),
+          });
+        },
       );
       report = execRes.output;
       activeExecutor = execRes.id;
@@ -567,7 +574,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       report,
       audit: auditRes.output,
     });
-    if (transferred) finishHandoff(context, ledgerOwner);
+    if (transferred) finishHandoff(context, currentOwner);
     console.log(
       JSON.stringify(
         {

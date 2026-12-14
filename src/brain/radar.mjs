@@ -124,24 +124,57 @@ export function runCapabilityRadar({
 
   const isBaseline = !prevState || !prevState.snapshot;
   const deltas = isBaseline ? [] : diffCapabilitySnapshots(prevState.snapshot, snapshot);
-  const cappedDeltas = deltas.slice(0, maxCandidates);
-  const updatedAt = new Date().toISOString();
+  const nowMs = Date.now();
+  const WEEK_MS = 7 * 86400 * 1000;
+  const prevWindowMs = prevState?.weeklyWindowStart ? Date.parse(prevState.weeklyWindowStart) : 0;
+  const sameWeek = Number.isFinite(prevWindowMs) && prevWindowMs > 0 && nowMs - prevWindowMs < WEEK_MS;
+  const weeklyWindowStart = sameWeek ? prevState.weeklyWindowStart : new Date(nowMs).toISOString();
+  const prevWeeklyCount = sameWeek ? Number(prevState?.weeklySurfacedCount || 0) : 0;
+  const remainingWeeklyBudget = Math.max(0, maxCandidates - prevWeeklyCount);
+  const cappedDeltas = deltas.slice(0, remainingWeeklyBudget);
+  const weeklySurfacedCount = prevWeeklyCount + cappedDeltas.length;
+  const updatedAt = new Date(nowMs).toISOString();
 
   if (save) {
-    // Preserve previous catalog for any ecosystem whose cache was transiently unreadable
-    const mergedSnapshot = {};
-    for (const [eco, curr] of Object.entries(snapshot)) {
-      const prevEco = prevState?.snapshot?.[eco];
-      mergedSnapshot[eco] = {
-        cliVersion: curr.cliVersion || prevEco?.cliVersion || '',
-        models: curr.readable === false && Array.isArray(prevEco?.models) ? prevEco.models : curr.models,
-      };
+    // Preserve disabled ecosystems' snapshots and only advance surfaced deltas so overflow stays queued
+    const mergedSnapshot = { ...(prevState?.snapshot || {}) };
+    if (isBaseline) {
+      for (const [eco, curr] of Object.entries(snapshot)) {
+        mergedSnapshot[eco] = {
+          cliVersion: curr.cliVersion || '',
+          models: Array.isArray(curr.models) ? curr.models : [],
+        };
+      }
+    } else {
+      for (const [eco, curr] of Object.entries(snapshot)) {
+        const prevEco = prevState?.snapshot?.[eco];
+        const prevModels = new Set(Array.isArray(prevEco?.models) ? prevEco.models : []);
+        let cliVersion = prevEco?.cliVersion || '';
+        for (const d of cappedDeltas) {
+          if (d.ecosystem !== eco) continue;
+          if (d.kind === 'cli-version') cliVersion = d.current;
+          if (d.kind === 'new-model') prevModels.add(d.current);
+        }
+        mergedSnapshot[eco] = { cliVersion, models: [...prevModels].sort() };
+      }
     }
     mkdirSync(dirname(resolvedStatePath), { recursive: true, mode: 0o700 });
     const tmp = `${resolvedStatePath}.${randomUUID()}`;
     writeFileSync(
       tmp,
-      JSON.stringify({ version: 1, activeEcosystems, maxCandidates, updatedAt, snapshot: mergedSnapshot }, null, 2) + '\n',
+      JSON.stringify(
+        {
+          version: 1,
+          activeEcosystems,
+          maxCandidates,
+          weeklyWindowStart,
+          weeklySurfacedCount,
+          updatedAt,
+          snapshot: mergedSnapshot,
+        },
+        null,
+        2,
+      ) + '\n',
       { mode: 0o600, flag: 'wx' },
     );
     renameSync(tmp, resolvedStatePath);
@@ -151,6 +184,8 @@ export function runCapabilityRadar({
     status: isBaseline ? 'BASELINE_INITIALIZED' : cappedDeltas.length > 0 ? 'DELTAS_DETECTED' : 'NO_CHANGES',
     activeEcosystems,
     maxCandidates,
+    weeklyWindowStart,
+    weeklySurfacedCount,
     totalDeltaCount: deltas.length,
     cappedDeltas,
     droppedByBudgetCount: Math.max(0, deltas.length - cappedDeltas.length),

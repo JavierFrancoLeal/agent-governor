@@ -94,9 +94,19 @@ function assertNoLegacyWriterLock(gitDir) {
 export function parseDiskLock(text) {
   if (typeof text !== 'string') return null;
   const statuses = [...text.matchAll(/^##[ \t]+Status[ \t]*\r?$\n([\s\S]*?)(?=^##[ \t]|(?![\s\S]))/gmi)];
-  if (statuses.length !== 1) return null;
-  const owners = [...statuses[0][1].matchAll(/^-\s*DISK_LOCK:[ \t]*(\S+)[ \t]*\r?$/gm)];
-  return owners.length === 1 ? owners[0][1] : null;
+  if (statuses.length > 1) return null;
+  if (statuses.length === 1) {
+    const owners = [...statuses[0][1].matchAll(/^-\s*DISK_LOCK:[ \t]*(\S+)[ \t]*\r?$/gm)];
+    return owners.length === 1 ? owners[0][1] : null;
+  }
+  // Legacy pipe-delimited dialogue.md format: inspect ONLY the last `#N | ...` turn line (strict single DISK_LOCK field)
+  const turnLines = [...text.matchAll(/^#\d+[ \t]*\|[^\r\n]*/gm)];
+  if (turnLines.length === 0) return null;
+  const lastLine = turnLines[turnLines.length - 1][0];
+  const lockSegments = lastLine.split('|').map(s => s.trim()).filter(s => /\bDISK_LOCK:/i.test(s));
+  if (lockSegments.length !== 1) return null;
+  const exact = /^DISK_LOCK:[ \t]*(\S+)[ \t]*$/.exec(lockSegments[0]);
+  return exact ? exact[1] : null;
 }
 
 export function sessionTokenFor(owner, sessionId) {

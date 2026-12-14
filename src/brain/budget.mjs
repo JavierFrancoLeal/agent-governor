@@ -39,7 +39,6 @@ export function checkBackpackBudget({
   const geminiCfgRoot = join(homeDir, '.gemini', 'config');
   const pDir = pluginsDir || join(geminiCfgRoot, 'plugins');
   const cfgFile = configPath || join(geminiCfgRoot, 'config.json');
-  const mcpFile = mcpConfigPath || join(geminiCfgRoot, 'mcp_config.json');
 
   const cfg = readJsonSafe(cfgFile);
   const pluginState = cfg?.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {};
@@ -73,20 +72,53 @@ export function checkBackpackBudget({
     }
   }
 
-  const mcpCfg = readJsonSafe(mcpFile);
-  const activeMcpServers = Object.keys(mcpCfg?.mcpServers || {}).filter(
-    (k) => mcpCfg.mcpServers[k]?.disabled !== true,
-  );
+  const mcpFiles = mcpConfigPath
+    ? [mcpConfigPath]
+    : [join(geminiCfgRoot, 'mcp_config.json'), join(homeDir, '.dsh', 'mcp.json')];
+  const activeMcpSet = new Set();
+  const malformedMcpFiles = [];
+  for (const mf of mcpFiles) {
+    if (!mf || !existsSync(mf)) continue;
+    const parsedMcp = readJsonSafe(mf);
+    if (!parsedMcp) {
+      malformedMcpFiles.push(mf);
+      continue;
+    }
+    for (const [k, v] of Object.entries(parsedMcp.mcpServers || {})) {
+      if (v?.disabled !== true) activeMcpSet.add(k);
+    }
+  }
+  const activeMcpServers = [...activeMcpSet];
 
   let transcriptBytes = 0;
-  if (transcriptPath && existsSync(transcriptPath)) {
-    try {
-      transcriptBytes = statSync(transcriptPath).size;
-    } catch {}
+  let missingTranscript = false;
+  if (transcriptPath) {
+    if (existsSync(transcriptPath)) {
+      try {
+        transcriptBytes = statSync(transcriptPath).size;
+      } catch {}
+    } else {
+      missingTranscript = true;
+    }
   }
 
   const violations = [];
   const recommendations = [];
+
+  for (const mf of malformedMcpFiles) {
+    violations.push({
+      code: 'BACKPACK_MCP_CONFIG_MALFORMED',
+      severity: 'WARN',
+      message: `Malformed MCP JSON config: ${mf}`,
+    });
+  }
+  if (missingTranscript) {
+    violations.push({
+      code: 'SESSION_TRANSCRIPT_MISSING',
+      severity: 'WARN',
+      message: `Transcript path not found: ${transcriptPath}`,
+    });
+  }
 
   if (totalEnabledRuleBytes > maxEnabledPluginRuleBytes) {
     violations.push({
