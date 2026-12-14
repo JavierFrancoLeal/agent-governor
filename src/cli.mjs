@@ -10,6 +10,7 @@ import { evaluateRedFirst, evaluateRedToGreen } from "./engines/red-first-gate.m
 import { verifySourcePin } from "./engines/forensic-contracts.mjs";
 import { evaluateClickGate } from "./engines/governed-browser.mjs";
 import { auditColorPair } from "./engines/contrast-guard.mjs";
+import { runBrainCli } from "./brain/cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -43,6 +44,7 @@ Usage:
   agent-governor browser-click --selector <css> --label "<button text>"
   agent-governor contrast --fg "<#hex>" --bg "<#hex|gradient>" [--large]
   agent-governor cockpit [--repo <dir>] [--port 4787]
+  agent-governor brain <status|capsule|models|health|policy|context|audit|council|resume|arbitrate|lock-status|recover>
   agent-governor mcp`);
 }
 
@@ -172,6 +174,11 @@ async function main() {
       const actualPort = server.address().port;
       console.log(`Agent Governor Cockpit listening strictly on http://${safeHost}:${actualPort} (local-only, zero telemetry)`);
     });
+    return;
+  }
+
+  if (sub === "brain") {
+    await runBrainCli(args.slice(1));
     return;
   }
 

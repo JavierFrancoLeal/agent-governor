@@ -24,7 +24,7 @@ const ENGINES = [
     id: "dual-brain-guard",
     localPath: "src/engines/dual-brain-guard.mjs",
     upstreamRepo: "https://github.com/JavierFrancoLeal/dual-brain-guard",
-    mode: "verbatim-core",
+    mode: "extended-brain-coordinator-v2",
   },
   {
     id: "casebook",
@@ -56,23 +56,55 @@ const ENGINES = [
     upstreamRepo: "https://github.com/JavierFrancoLeal/autonomy-ladder",
     mode: "verbatim-core",
   },
+  {
+    id: "brain-coordinator",
+    localPath: "src/engines/brain-coordinator.mjs",
+    extraPaths: [
+      "src/brain/coordinator.mjs",
+      "src/brain/health.mjs",
+      "src/brain/models.mjs",
+      "src/brain/policy.mjs",
+      "src/brain/capsule.mjs",
+      "src/brain/adapters.mjs",
+      "src/brain/cli.mjs",
+    ],
+    upstreamRepo: "https://github.com/JavierFrancoLeal/agent-governor",
+    mode: "native-unified-v3",
+  },
 ];
 
 function sha256File(absPath) {
   return createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
 }
 
+function sha256Engine(eng) {
+  const paths = [eng.localPath, ...(eng.extraPaths || [])];
+  if (paths.length === 1) {
+    const abs = path.join(REPO_ROOT, paths[0]);
+    if (!fs.existsSync(abs)) throw new Error(`Missing engine file: ${paths[0]}`);
+    return { sha256: sha256File(abs), bytes: fs.statSync(abs).size };
+  }
+  const h = createHash("sha256");
+  let totalBytes = 0;
+  for (const rel of paths) {
+    const abs = path.join(REPO_ROOT, rel);
+    if (!fs.existsSync(abs)) throw new Error(`Missing engine file: ${rel}`);
+    const buf = fs.readFileSync(abs);
+    totalBytes += buf.length;
+    h.update(rel + "\0");
+    h.update(buf);
+  }
+  return { sha256: h.digest("hex"), bytes: totalBytes };
+}
+
 const checkMode = process.argv.includes("--check");
 
 const computed = ENGINES.map((eng) => {
-  const abs = path.join(REPO_ROOT, eng.localPath);
-  if (!fs.existsSync(abs)) {
-    throw new Error(`Missing engine file: ${eng.localPath}`);
-  }
+  const { sha256, bytes } = sha256Engine(eng);
   return {
     ...eng,
-    sha256: sha256File(abs),
-    bytes: fs.statSync(abs).size,
+    sha256,
+    bytes,
   };
 });
 
@@ -89,7 +121,7 @@ if (checkMode) {
       process.exit(2);
     }
   }
-  console.log(`PROVENANCE CHECK PASSED: ${computed.length}/7 deterministic engines match SHA-256 pins.`);
+  console.log(`PROVENANCE CHECK PASSED: ${computed.length}/${ENGINES.length} deterministic engines match SHA-256 pins.`);
   process.exit(0);
 }
 

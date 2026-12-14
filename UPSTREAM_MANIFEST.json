@@ -15,9 +15,9 @@
       "id": "dual-brain-guard",
       "localPath": "src/engines/dual-brain-guard.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/dual-brain-guard",
-      "mode": "verbatim-core",
-      "sha256": "83721154c1533d907986bf136034a014d03abde19901100a2d72f375bb1f307e",
-      "bytes": 12873
+      "mode": "extended-brain-coordinator-v2",
+      "sha256": "cb4abac6ff5c14abc801371b003dc97e2cbfc2e582101c11f327c184fdd1dbf9",
+      "bytes": 13087
     },
     {
       "id": "casebook",
@@ -58,6 +58,23 @@
       "mode": "verbatim-core",
       "sha256": "10c8c1b316eeae2fb29fc4c46f9638a91c70872541ffdbc8bcde5a07490eba43",
       "bytes": 8079
+    },
+    {
+      "id": "brain-coordinator",
+      "localPath": "src/engines/brain-coordinator.mjs",
+      "extraPaths": [
+        "src/brain/coordinator.mjs",
+        "src/brain/health.mjs",
+        "src/brain/models.mjs",
+        "src/brain/policy.mjs",
+        "src/brain/capsule.mjs",
+        "src/brain/adapters.mjs",
+        "src/brain/cli.mjs"
+      ],
+      "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
+      "mode": "native-unified-v3",
+      "sha256": "6e0934505340acb2cc2acd7ce33496e3cb4acb8fa65cf3e655ff49540da595fb",
+      "bytes": 67952
     }
   ]
 }

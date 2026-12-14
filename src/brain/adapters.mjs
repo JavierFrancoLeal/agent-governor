@@ -1,0 +1,219 @@
+// Pluggable execution adapters for Brain Coordinator.
+// Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
+// and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { resolveModelForAdapter } from './models.mjs';
+import { classifyAdapterError } from './health.mjs';
+
+function localBin(name) {
+  const local = join(homedir(), '.local', 'bin', name);
+  if (existsSync(local)) return local;
+  const res = spawnSync('which', [name], { encoding: 'utf8' });
+  return res.status === 0 ? res.stdout.trim() : '';
+}
+
+function resolveDshOverlay(filename) {
+  const candidates = [
+    join(process.env.BRAIN_COORDINATOR_HOME || join(homedir(), '.brain-coordinator'), 'overlays', filename),
+    join(homedir(), '.dsh', 'overlays', filename),
+    join(homedir(), '.gemini/config/skills/dsh-supervisor/overlays', filename),
+  ];
+  return candidates.find(p => existsSync(p)) || '';
+}
+
+function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
+  const res = spawnSync(bin, args, {
+    cwd,
+    input,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, ...env },
+  });
+  const stderr = (res.stderr || '').trim();
+  const stdout = (res.stdout || '').trim();
+  if (res.error || res.status !== 0) {
+    const msg = res.error?.message || stderr || stdout || `Adapter process exited with code ${res.status}`;
+    const err = new Error(msg);
+    err.errorClass = classifyAdapterError(msg);
+    err.quotaExhausted = err.errorClass === 'QUOTA_EXHAUSTED';
+    err.modelUnavailable = err.errorClass === 'MODEL_DEPRECATED';
+    err.failoverEligible = ['QUOTA_EXHAUSTED', 'OUTAGE_5XX', 'TIMEOUT', 'AUTH_ERROR', 'CORRUPT_OUTPUT'].includes(err.errorClass);
+    throw err;
+  }
+  if (!stdout) {
+    const err = new Error('Empty adapter response');
+    err.errorClass = 'CORRUPT_OUTPUT';
+    err.failoverEligible = true;
+    throw err;
+  }
+  return stdout;
+}
+
+export function isAdapterAvailable(adapterId, spec) {
+  if (!spec) return false;
+  switch (spec.app) {
+    case 'codex':
+      return Boolean(localBin('codex'));
+    case 'dsh':
+      return Boolean(localBin('dsh'));
+    case 'antigravity':
+      return Boolean(localBin('agy'));
+    case 'claude':
+      return Boolean(localBin('claude'));
+    case 'ember':
+      return Boolean(process.env.OPENROUTER_API_KEY || process.env.EMBER_API_KEY);
+    default:
+      return false;
+  }
+}
+
+export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
+  if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
+  if (mode === 'execute' && !spec.capabilities?.write) {
+    throw new Error(`Adapter ${adapterId} is read-only and cannot execute writes`);
+  }
+
+  const resolved = resolveModelForAdapter(spec, tier);
+
+  if (spec.app === 'codex') {
+    const bin = localBin('codex');
+    if (!bin) throw new Error('codex binary not found');
+    const effort = resolved.tier === 'reflex' ? 'low' : 'high';
+    const sandbox = mode === 'execute' ? 'workspace-write' : 'read-only';
+    const buildArgs = model => [
+      'exec',
+      '--ignore-user-config',
+      '--skip-git-repo-check',
+      '-s',
+      sandbox,
+      '--ephemeral',
+      ...(model ? ['-m', model] : []),
+      '-c',
+      `model_reasoning_effort=${effort}`,
+      '-C',
+      root,
+      '-',
+    ];
+    const execOpts = {
+      cwd: root,
+      input: prompt,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    };
+    try {
+      return runSubprocess(bin, buildArgs(resolved.model), execOpts);
+    } catch (err) {
+      // Model-level fallback: if a cached slug became invalid/deprecated, retry using account default (omit -m).
+      if (err.modelUnavailable && resolved.model) {
+        return runSubprocess(bin, buildArgs(null), execOpts);
+      }
+      throw err;
+    }
+  }
+
+  if (spec.app === 'dsh') {
+    const bin = localBin('dsh');
+    if (!bin) throw new Error('dsh binary not found');
+    const explicitPin = Boolean(resolved.source === 'explicit-policy' && resolved.model && String(resolved.model).endsWith('.yml'));
+    const overlayName =
+      resolved.model && String(resolved.model).endsWith('.yml')
+        ? String(resolved.model)
+        : resolved.tier === 'reflex'
+          ? 'flash.yml'
+          : 'pro.yml';
+    const overlay = resolveDshOverlay(overlayName);
+    if (explicitPin && !overlay) {
+      throw new Error(`Pinned DSH overlay not found: ${overlayName}`);
+    }
+    const perm = mode === 'execute' ? 'workspace-write' : 'read-only';
+    const args = ['--profile', 'headless'];
+    if (overlay) args.push('--patch', overlay);
+    args.push('--permission-mode', perm, '--add-dir', root, '-');
+    return runSubprocess(bin, args, {
+      cwd: root,
+      input: prompt,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    });
+  }
+
+  if (spec.app === 'antigravity') {
+    const bin = localBin('agy');
+    if (!bin) throw new Error('agy binary not found');
+    const agyMode = mode === 'execute' ? 'accept-edits' : 'plan';
+    const args = ['-p', prompt, '--mode', agyMode];
+    if (resolved.model) args.push('--model', resolved.model);
+    return runSubprocess(bin, args, {
+      cwd: root,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'dsh',
+        BRAIN_AGY_MODE: agyMode,
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    });
+  }
+
+  if (spec.app === 'claude') {
+    const bin = localBin('claude');
+    if (!bin) throw new Error('claude binary not found');
+    const args = mode === 'audit' ? ['--permission-mode', 'plan', '-p', prompt] : ['-p', prompt];
+    if (resolved.model) args.push('--model', resolved.model);
+    return runSubprocess(bin, args, {
+      cwd: root,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    });
+  }
+
+  if (spec.app === 'ember') {
+    const apiKey = process.env.OPENROUTER_API_KEY || process.env.EMBER_API_KEY;
+    if (!apiKey) throw new Error('Missing OPENROUTER_API_KEY or EMBER_API_KEY for Ember adapter');
+    const endpoint = process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1/chat/completions';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: resolved.model || 'meta-llama/ember',
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (res.status === 429) {
+      const err = new Error('Ember/OpenRouter rate limited (429)');
+      err.errorClass = 'QUOTA_EXHAUSTED';
+      err.quotaExhausted = true;
+      err.failoverEligible = true;
+      throw err;
+    }
+    if (!res.ok) {
+      const body = await res.text();
+      const err = new Error(`Ember HTTP ${res.status}: ${body}`);
+      err.errorClass = res.status >= 500 ? 'OUTAGE_5XX' : classifyAdapterError(err.message);
+      err.failoverEligible = ['OUTAGE_5XX', 'QUOTA_EXHAUSTED', 'AUTH_ERROR', 'TIMEOUT'].includes(err.errorClass);
+      throw err;
+    }
+    const data = await res.json();
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) {
+      const err = new Error('Empty Ember response');
+      err.errorClass = 'CORRUPT_OUTPUT';
+      err.failoverEligible = true;
+      throw err;
+    }
+    return content;
+  }
+
+  throw new Error(`Unsupported adapter app: ${spec.app}`);
+}

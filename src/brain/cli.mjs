@@ -1,0 +1,519 @@
+import {
+  acceptHandoff,
+  acquireWriter,
+  finishHandoff,
+  handoff,
+  lockStatus,
+  parseDiskLock,
+  project,
+  releaseWriter,
+  revision,
+  saveCheckpoint,
+} from './coordinator.mjs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { GLOBAL_POLICY_PATH, isAdapterEligible, loadPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { invokeAdapter, isAdapterAvailable } from './adapters.mjs';
+import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
+import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
+import { buildCapsule } from './capsule.mjs';
+
+const BOOLEAN_FLAGS = new Set(['blind', 'writers-stopped']);
+
+function parseFlags(argv) {
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
+        flags[key] = next;
+        i += 1;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { flags, positional };
+}
+
+async function runWithFallback(
+  policy,
+  roleName,
+  { exclude = [], executorOverride = '', auditorOverride = '', arbiterOverride = '', tier = 'frontier', rev = '' },
+  runner,
+) {
+  const tried = [...exclude];
+  const failures = [];
+  while (true) {
+    const health = loadHealth();
+    const roles = resolveRoles(policy, {
+      executorOverride,
+      auditorOverride,
+      arbiterOverride,
+      tier,
+      health,
+      exclude: tried,
+      isAvailable: isAdapterAvailable,
+    });
+    const chosen = roles[roleName];
+    if (!chosen?.id || !chosen.spec) {
+      const err = new Error(`No eligible ${roleName} available (tried: ${tried.join(', ') || 'none'})`);
+      err.all4RUnavailable = true;
+      err.failures = failures;
+      throw err;
+    }
+    try {
+      const output = await runner(chosen.id, chosen.spec, roles);
+      recordSuccess(chosen.id);
+      return { id: chosen.id, spec: chosen.spec, output, roles };
+    } catch (error) {
+      const recorded = recordFailure(chosen.id, error.message, {
+        errorClass: error.errorClass,
+        revision: rev,
+      });
+      failures.push({ adapter: chosen.id, errorClass: recorded.errorClass, promoteTo3R: recorded.promoteTo3R });
+      if (error.quotaExhausted || error.failoverEligible) {
+        tried.push(chosen.id);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+export async function runBrainCli(argv = process.argv.slice(2)) {
+  const [action, ...rest] = argv;
+  const { flags, positional } = parseFlags(rest);
+
+  if (action === 'models') {
+    console.log(JSON.stringify(listResolvedModels(loadPolicy()), null, 2));
+    return;
+  }
+
+  if (action === 'health') {
+    const sub = positional[0] || 'show';
+    if (sub === 'reset') {
+      const target = positional[1] || 'all';
+      console.log(JSON.stringify({ reset: target, health: resetAdapterHealth(target) }, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(summarizeHealth(), null, 2));
+    return;
+  }
+
+  if (action === 'policy') {
+    const sub = positional[0] || 'show';
+    if (sub === 'init') {
+      const p = savePolicy(loadPolicy(), GLOBAL_POLICY_PATH);
+      console.log(JSON.stringify({ saved: p, policy: loadPolicy() }, null, 2));
+      return;
+    }
+    if (sub === 'set-role') {
+      const [role, adapterId] = positional.slice(1);
+      if (!['executor', 'auditor', 'arbiter'].includes(role) || !adapterId) {
+        throw new Error('Usage: brain-coordinator policy set-role <executor|auditor|arbiter> <adapterId>');
+      }
+      const policy = loadPolicy();
+      if (!policy.adapters[adapterId]) throw new Error(`Unknown adapter: ${adapterId}`);
+      policy.roles[role] = adapterId;
+      savePolicy(policy, GLOBAL_POLICY_PATH);
+      console.log(
+        JSON.stringify(
+          { updated: role, adapterId, roles: resolveRoles(policy, { health: loadHealth(), isAvailable: isAdapterAvailable }) },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    console.log(JSON.stringify(loadPolicy(), null, 2));
+    return;
+  }
+
+  if (action === 'council') {
+    const question = typeof flags.question === 'string' ? flags.question : positional.join(' ');
+    if (!question) throw new Error('Usage: brain-coordinator council --blind "<question>" [--members codex,dsh]');
+    const policy = loadPolicy();
+    const health = loadHealth();
+    const requested = typeof flags.members === 'string'
+      ? flags.members.split(',').map(s => s.trim()).filter(Boolean)
+      : ['codex', 'dsh'];
+    const cleanRoom = mkdtempSync(join(tmpdir(), 'brain-blind-council-'));
+    try {
+      const seenFamilies = new Set();
+      const results = [];
+      for (const id of requested) {
+        const elig = isAdapterEligible(policy, id, { isAvailable: isAdapterAvailable });
+        if (!elig.ok) {
+          results.push({ adapter: id, status: 'ineligible', reason: elig.reason });
+          continue;
+        }
+        if (isCircuitOpen(health, id)) {
+          results.push({ adapter: id, status: 'circuit-open', until: health.adapters[id].circuitOpenUntil });
+          continue;
+        }
+        const spec = elig.spec;
+        const effectiveFamily = inferFamilyFromModel(resolveModelForAdapter(spec, 'frontier').model, spec.family);
+        if (seenFamilies.has(effectiveFamily)) {
+          results.push({ adapter: id, status: 'skipped-same-family', family: effectiveFamily });
+          continue;
+        }
+        seenFamilies.add(effectiveFamily);
+        const prompt =
+          'BLIND COUNCIL (CLEAN ROOM — DO NOT READ EXISTING REPO FILES OR PRIOR CONVERSATIONS).\n' +
+          'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
+          question;
+        try {
+          const output = await invokeAdapter(id, spec, { mode: 'audit', root: cleanRoom, prompt, tier: 'frontier' });
+          recordSuccess(id);
+          results.push({ adapter: id, family: effectiveFamily, status: 'ok', output });
+        } catch (error) {
+          recordFailure(id, error.message, { errorClass: error.errorClass });
+          results.push({ adapter: id, family: effectiveFamily, status: 'failed', error: error.message });
+        }
+      }
+      console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', cleanRoom, results, health: summarizeHealth() }, null, 2));
+    } finally {
+      try { rmSync(cleanRoom, { recursive: true, force: true }); } catch {}
+    }
+    return;
+  }
+
+  const { root, dir } = project(process.cwd());
+  const policy = loadPolicy(root);
+
+  if (action === 'capsule') {
+    const isolation = flags.isolation === 'silo' ? 'silo' : 'shared';
+    const capsule = buildCapsule(root, {
+      isolation,
+      executorOverride: typeof flags.executor === 'string' ? flags.executor : '',
+      auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
+      tier: typeof flags.tier === 'string' ? flags.tier : 'frontier',
+    });
+    console.log(JSON.stringify(capsule, null, 2));
+    return;
+  }
+
+  if (action === 'status') {
+    const ledgerPath = join(root, '.dsh', 'dialogue.md');
+    const ledgerOwner = existsSync(ledgerPath) ? parseDiskLock(readFileSync(ledgerPath, 'utf8')) : null;
+    const checkpointPath = join(dir, 'handoff.json');
+    const nativePath = join(dir, 'antigravity.json');
+    const roles = resolveRoles(policy, {
+      executorOverride: typeof flags.executor === 'string' ? flags.executor : '',
+      auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
+      health: loadHealth(),
+      isAvailable: isAdapterAvailable,
+    });
+    console.log(
+      JSON.stringify(
+        {
+          root,
+          revision: revision(root),
+          lock: lockStatus(root),
+          ledgerOwner,
+          hasNativeCheckpoint: existsSync(nativePath),
+          hasHandoffCheckpoint: existsSync(checkpointPath),
+          roles: {
+            executor: roles.executor.id,
+            auditor: roles.auditor.id,
+            arbiter: roles.arbiter.id || 'vacant',
+          },
+          health: summarizeHealth(),
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (action === 'lock-status') {
+    console.log(JSON.stringify(lockStatus(root)));
+    return;
+  }
+
+  if (action === 'recover') {
+    const held = lockStatus(root);
+    if (!held || positional[0] !== held.token || !flags['writers-stopped']) {
+      throw Error('Recovery requires the current ticket and --writers-stopped');
+    }
+    try {
+      process.kill(held.pid, 0);
+      throw Error('Recorded writer process is still alive');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
+    releaseWriter(root, held.token);
+    console.log(JSON.stringify({ recovered: held.token, root }));
+    return;
+  }
+
+  if (action === 'context') {
+    const ctx = handoff(root);
+    const roles = resolveRoles(policy, { health: loadHealth(), isAvailable: isAdapterAvailable });
+    console.log(
+      JSON.stringify(
+        {
+          ...ctx,
+          roles: {
+            executor: roles.executor.id,
+            auditor: roles.auditor.id,
+            arbiter: roles.arbiter.id || 'vacant',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (action === 'audit') {
+    const tier = typeof flags.tier === 'string' ? flags.tier : 'frontier';
+    // Clean-Room Silo is the DEFAULT for audits so executor narrative never biases the auditor.
+    const isolation = flags.isolation === 'shared' ? 'shared' : 'silo';
+    const auditedRevision = revision(root);
+    const capsule = buildCapsule(root, {
+      isolation,
+      executorOverride: typeof flags.executor === 'string' ? flags.executor : '',
+      auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
+      tier,
+    });
+    const cpPath = join(dir, 'handoff.json');
+    const priorCp = existsSync(cpPath) ? JSON.parse(readFileSync(cpPath, 'utf8')) : null;
+    const priorExecutor = priorCp?.revision === auditedRevision ? (priorCp?.executor || '') : '';
+    const promptPayload =
+      isolation === 'silo'
+        ? { isolation: 'silo', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes }
+        : { isolation: 'shared', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes, dialogue: capsule.continuity?.dialogue || null };
+
+    const prompt =
+      `Independent cross-family read-only audit (${isolation === 'silo' ? 'CLEAN-ROOM SILO: judge ONLY from real files/diff/tests' : 'SHARED CONTEXT'}). ` +
+      'Inspect the current staged, unstaged and untracked changes and relevant tests. Report findings with concrete file:line evidence.\n' +
+      JSON.stringify(promptPayload);
+
+    try {
+      const res = await runWithFallback(
+        policy,
+        'auditor',
+        {
+          executorOverride: typeof flags.executor === 'string' ? flags.executor : priorExecutor,
+          auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
+          tier,
+          rev: auditedRevision,
+        },
+        (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt, tier }),
+      );
+      if (revision(root) !== auditedRevision) {
+        throw new Error('Worktree changed during audit; audit is invalid');
+      }
+      saveCheckpoint(root, {
+        ...(priorCp || {}),
+        phase: 'audited',
+        isolation,
+        revision: auditedRevision,
+        executor: res.roles.executor.id || priorExecutor || undefined,
+        auditor: res.id,
+        auditorFamily: res.spec.effectiveFamily || res.spec.family,
+        audit: res.output,
+        updatedAt: new Date().toISOString(),
+      });
+      console.log(
+        JSON.stringify(
+          { auditor: res.id, family: res.spec.effectiveFamily || res.spec.family, isolation, revision: auditedRevision, audit: res.output },
+          null,
+          2,
+        ),
+      );
+    } catch (error) {
+      if (error.all4RUnavailable) {
+        // Antifragile graceful degradation: never deadlock the founder when all 4R LLMs are down.
+        console.log(
+          JSON.stringify(
+            {
+              mode: 'STRATUM_0_ONLY',
+              status: 'error',
+              reason: 'All 4R cross-family auditors unavailable or circuit-open; proceed with local 3RI CPU gates + human review.',
+              revision: auditedRevision,
+              failures: error.failures,
+              recommendedCommand: 'npm test && agent-governor check --repo .',
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 2;
+        return;
+      }
+      throw error;
+    }
+    return;
+  }
+
+  if (action === 'arbitrate') {
+    const question = typeof flags.question === 'string' ? flags.question : positional.join(' ');
+    if (!question) throw new Error('Usage: brain-coordinator arbitrate --question "<dispute>" [--evidence "<text>"]');
+    const cpPath = join(dir, 'handoff.json');
+    const priorCp = existsSync(cpPath) ? JSON.parse(readFileSync(cpPath, 'utf8')) : null;
+    const roles = resolveRoles(policy, {
+      executorOverride: typeof flags.executor === 'string' ? flags.executor : (priorCp?.executor || ''),
+      auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : (priorCp?.auditor || ''),
+      arbiterOverride: typeof flags.arbiter === 'string' ? flags.arbiter : '',
+      health: loadHealth(),
+      isAvailable: isAdapterAvailable,
+    });
+    if (!roles.arbiter.id || !roles.arbiter.spec) {
+      console.log(JSON.stringify({ arbiter: 'vacant', escalateToHuman: true, skipped: roles.arbiter.skipped }, null, 2));
+      return;
+    }
+    const prompt =
+      'Independent third-family arbiter (CLEAN-ROOM SILO). Two agents disagree after reviewing the same evidence. ' +
+      'Prefer a deterministic local check if one settles the dispute; otherwise state the trade-off cleanly for human decision.\n' +
+      JSON.stringify({ question, evidence: flags.evidence || '', revision: revision(root) });
+    const verdict = await invokeAdapter(roles.arbiter.id, roles.arbiter.spec, {
+      mode: 'audit',
+      root,
+      prompt,
+      tier: 'frontier',
+    });
+    recordSuccess(roles.arbiter.id);
+    console.log(
+      JSON.stringify({ arbiter: roles.arbiter.id, family: roles.arbiter.spec.effectiveFamily || roles.arbiter.spec.family, verdict }, null, 2),
+    );
+    return;
+  }
+
+  if (action !== 'resume') {
+    throw Error(
+      'Usage: brain-coordinator status | capsule | models | health | policy | context | audit | council | resume [task] | arbitrate | lock-status | recover',
+    );
+  }
+
+  const executorOverride = typeof flags.executor === 'string' ? flags.executor : 'dsh';
+  const auditorOverride = typeof flags.auditor === 'string' ? flags.auditor : '';
+  const initialRoles = resolveRoles(policy, {
+    executorOverride,
+    auditorOverride,
+    health: loadHealth(),
+    isAvailable: isAdapterAvailable,
+  });
+  if (!initialRoles.executor.id || !initialRoles.executor.spec) {
+    throw new Error('No eligible write-capable executor available for resume');
+  }
+  const ledgerOwner = initialRoles.executor.spec.ledgerOwner || 'DEEPSEEK';
+  const release = acquireWriter(root, ledgerOwner, undefined, { app: initialRoles.executor.id });
+
+  try {
+    const context = handoff(root);
+    const transferred = acceptHandoff(context, ledgerOwner) || context.checkpoint?.transferred === true;
+    const task = positional.join(' ') || 'Continue the pending task in this worktree.';
+    const prior = context.checkpoint;
+    const objective = context.native?.objective || prior?.objective || task;
+    const packet = { ...context, task };
+    const checkpoint = {
+      objective,
+      task,
+      transferred,
+      source: context.native ? 'antigravity' : (prior?.source || 'cli'),
+      executor: initialRoles.executor.id,
+      head: context.head,
+    };
+    const samePendingReview =
+      prior?.phase === 'awaiting-audit' &&
+      prior.task === task &&
+      prior.objective === objective &&
+      prior.revision === revision(root);
+
+    let report = samePendingReview ? prior.report : null;
+    let activeExecutor = samePendingReview ? (prior.executor || initialRoles.executor.id) : initialRoles.executor.id;
+
+    if (!samePendingReview) {
+      saveCheckpoint(root, {
+        ...checkpoint,
+        phase: 'executor-running',
+        previousReport: prior?.report || prior?.previousReport || null,
+      });
+      const execRes = await runWithFallback(
+        policy,
+        'executor',
+        { executorOverride, auditorOverride, rev: context.revision },
+        (id, spec) =>
+          invokeAdapter(id, spec, {
+            mode: 'execute',
+            root,
+            tier: 'frontier',
+            writerToken: release.token,
+            prompt:
+              'Continue the supplied task from the local ledger and current working tree. Preserve existing edits. Run targeted tests. Leave commits and irreversible actions to the human. An independent cross-family auditor reviews after this turn in clean-room silo mode.\n' +
+              JSON.stringify(packet),
+          }),
+      );
+      report = execRes.output;
+      activeExecutor = execRes.id;
+      saveCheckpoint(root, {
+        ...checkpoint,
+        executor: activeExecutor,
+        phase: 'awaiting-audit',
+        revision: revision(root),
+        report,
+      });
+    }
+
+    // Clean-Room Silo audit: pass ONLY objective + revision + changes (NO executor report/narrative!).
+    const auditedRevision = revision(root);
+    const auditRes = await runWithFallback(
+      policy,
+      'auditor',
+      { executorOverride: activeExecutor, auditorOverride, rev: auditedRevision },
+      (id, spec) =>
+        invokeAdapter(id, spec, {
+          mode: 'audit',
+          root,
+          tier: 'frontier',
+          prompt:
+            'Independent read-only audit (CLEAN-ROOM SILO). Inspect the current staged, unstaged and untracked changes and relevant tests directly on disk. Report findings with evidence.\n' +
+            JSON.stringify({ task, objective, revision: auditedRevision, changes: context.changes }),
+        }),
+    );
+
+    if (revision(root) !== auditedRevision) {
+      throw Error('Worktree changed during review; audit is invalid');
+    }
+    saveCheckpoint(root, {
+      ...checkpoint,
+      transferred: false,
+      executor: activeExecutor,
+      auditor: auditRes.id,
+      phase: 'review-returned',
+      revision: auditedRevision,
+      report,
+      audit: auditRes.output,
+    });
+    if (transferred) finishHandoff(context, ledgerOwner);
+    console.log(
+      JSON.stringify(
+        {
+          executor: activeExecutor,
+          auditor: auditRes.id,
+          arbiter: auditRes.roles.arbiter.id || 'vacant',
+          isolation: 'silo',
+          revision: auditedRevision,
+          report,
+          audit: auditRes.output,
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    release();
+  }
+}
+

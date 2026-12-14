@@ -1,0 +1,222 @@
+// Multi-app role policy, family-independence enforcement, and fallback/arbiter resolution.
+// Stored at ~/.brain-coordinator/policy.json (global) with optional <repo>/.brain-coordinator/policy.json overrides.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
+import { isCircuitOpen } from './health.mjs';
+
+export const HOME_DIR = join(homedir(), '.brain-coordinator');
+export const GLOBAL_POLICY_PATH = join(HOME_DIR, 'policy.json');
+
+export function defaultPolicy() {
+  return {
+    version: 2,
+    roles: {
+      executor: 'antigravity',
+      auditor: 'codex',
+      arbiter: 'dsh',
+      fallbacks: {
+        executor: ['dsh', 'codex', 'claude'],
+        auditor: ['dsh', 'antigravity', 'claude', 'ember-openrouter'],
+        arbiter: ['codex', 'antigravity', 'claude', 'ember-openrouter'],
+      },
+    },
+    privacy: {
+      allowExternalApi: false,
+    },
+    adapters: {
+      antigravity: {
+        app: 'antigravity',
+        model: 'auto:frontier',
+        standardModel: 'auto:standard',
+        reflexModel: 'auto:reflex',
+        family: 'google',
+        route: 'native-cli',
+        ledgerOwner: 'GEMINI',
+        costTier: 'subscription',
+        privacy: 'local-cli',
+        capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
+      },
+      codex: {
+        app: 'codex',
+        model: 'auto:frontier',
+        reflexModel: 'auto:reflex',
+        standardModel: 'auto:standard',
+        family: 'openai',
+        route: 'native-cli',
+        ledgerOwner: 'CODEX',
+        costTier: 'subscription',
+        privacy: 'local-cli',
+        capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
+      },
+      dsh: {
+        app: 'dsh',
+        model: 'auto:frontier',
+        standardModel: 'auto:standard',
+        reflexModel: 'auto:reflex',
+        family: 'deepseek',
+        route: 'native-cli',
+        ledgerOwner: 'DEEPSEEK',
+        costTier: 'api-low',
+        privacy: 'local-cli',
+        capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
+      },
+      claude: {
+        app: 'claude',
+        model: 'auto:frontier',
+        standardModel: 'auto:standard',
+        reflexModel: 'auto:reflex',
+        family: 'anthropic',
+        route: 'native-cli',
+        ledgerOwner: 'CLAUDE',
+        costTier: 'subscription',
+        privacy: 'local-cli',
+        capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
+      },
+      'ember-openrouter': {
+        app: 'ember',
+        model: 'auto:frontier',
+        family: 'meta',
+        route: 'openrouter',
+        ledgerOwner: 'EMBER',
+        costTier: 'api-payg',
+        privacy: 'external-api',
+        capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
+      },
+    },
+  };
+}
+
+function deepMerge(base, override) {
+  if (!override || typeof override !== 'object' || Array.isArray(override)) return base;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(override)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
+      out[k] = deepMerge(base[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
+  let policy = defaultPolicy();
+  if (existsSync(policyPath)) {
+    const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
+    policy = deepMerge(policy, parsed);
+  }
+  if (repoRoot) {
+    const repoPolicy = join(repoRoot, '.brain-coordinator', 'policy.json');
+    if (existsSync(repoPolicy)) {
+      const parsed = JSON.parse(readFileSync(repoPolicy, 'utf8'));
+      // Security invariant: repo-local policy may select roles or tighten privacy,
+      // but may NEVER override adapter families/routes or enable external APIs.
+      const safeRepoOverride = {};
+      if (parsed.roles && typeof parsed.roles === 'object') safeRepoOverride.roles = parsed.roles;
+      if (parsed.privacy?.allowExternalApi === false) {
+        safeRepoOverride.privacy = { allowExternalApi: false };
+      }
+      policy = deepMerge(policy, safeRepoOverride);
+    }
+  }
+  return policy;
+}
+
+export function savePolicy(policy, policyPath = GLOBAL_POLICY_PATH) {
+  mkdirSync(dirname(policyPath), { recursive: true, mode: 0o700 });
+  const tmp = `${policyPath}.${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+  renameSync(tmp, policyPath);
+  return policyPath;
+}
+
+export function isAdapterEligible(policy, adapterId, { requireWrite = false, isAvailable = () => true } = {}) {
+  const spec = policy.adapters?.[adapterId];
+  if (!spec) return { ok: false, reason: `Unknown adapter: ${adapterId}` };
+  if (requireWrite && !spec.capabilities?.write) {
+    return { ok: false, reason: `Adapter ${adapterId} does not support write execution` };
+  }
+  if (spec.privacy === 'external-api' && !policy.privacy?.allowExternalApi) {
+    return { ok: false, reason: `Adapter ${adapterId} requires privacy.allowExternalApi=true` };
+  }
+  if (!isAvailable(adapterId, spec)) {
+    return { ok: false, reason: `Adapter ${adapterId} is not available in this environment` };
+  }
+  return { ok: true, spec };
+}
+
+export function resolveRoles(policy, {
+  executorOverride = '',
+  auditorOverride = '',
+  arbiterOverride = '',
+  executorTier = 'frontier',
+  tier = 'frontier',
+  health = null,
+  nowMs = Date.now(),
+  exclude = [],
+  isAvailable = () => true,
+} = {}) {
+  const excluded = new Set(exclude.filter(Boolean));
+  const pick = (preferred, fallbacks, { requireWrite = false, forbidFamilies = new Set(), roleTier = 'frontier' } = {}) => {
+    const candidates = [preferred, ...(fallbacks || [])].filter(Boolean);
+    const seen = new Set();
+    const skipped = [];
+    for (const id of candidates) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (excluded.has(id)) {
+        skipped.push({ id, reason: 'excluded/quota-exhausted' });
+        continue;
+      }
+      if (health && isCircuitOpen(health, id, nowMs)) {
+        skipped.push({ id, reason: `circuit-open until ${health.adapters[id].circuitOpenUntil}` });
+        continue;
+      }
+      const check = isAdapterEligible(policy, id, { requireWrite, isAvailable });
+      if (!check.ok) {
+        skipped.push({ id, reason: check.reason });
+        continue;
+      }
+      const resolvedModel = resolveModelForAdapter(check.spec, roleTier);
+      const effectiveFamily = inferFamilyFromModel(resolvedModel.model, check.spec.family);
+      if (forbidFamilies.has(effectiveFamily)) {
+        skipped.push({ id, reason: `same family (${effectiveFamily})` });
+        continue;
+      }
+      return { id, spec: { ...check.spec, effectiveFamily }, skipped };
+    }
+    return { id: null, spec: null, skipped };
+  };
+
+  const executor = pick(
+    executorOverride || policy.roles.executor,
+    [policy.roles.executor, ...(policy.roles.fallbacks?.executor || [])],
+    { requireWrite: true, roleTier: executorTier },
+  );
+  const execFamilies = new Set(executor.spec ? [executor.spec.effectiveFamily || executor.spec.family] : []);
+
+  const auditor = pick(
+    auditorOverride || policy.roles.auditor,
+    [policy.roles.auditor, ...(policy.roles.fallbacks?.auditor || [])],
+    { requireWrite: false, forbidFamilies: execFamilies, roleTier: tier },
+  );
+
+  const usedFamilies = new Set([
+    ...execFamilies,
+    ...(auditor.spec ? [auditor.spec.effectiveFamily || auditor.spec.family] : []),
+  ]);
+  const arbiter = pick(
+    arbiterOverride || policy.roles.arbiter,
+    [policy.roles.arbiter, ...(policy.roles.fallbacks?.arbiter || [])],
+    { requireWrite: false, forbidFamilies: usedFamilies, roleTier: 'frontier' },
+  );
+
+  return {
+    executor,
+    auditor,
+    arbiter,
+  };
+}

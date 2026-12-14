@@ -51,3 +51,28 @@ export {
   parseSupervisionLog,
   gradeEvents,
 } from "./engines/autonomy-ladder.mjs";
+
+export {
+  project as resolveBrainProject,
+  parseDiskLock,
+  acquireWriter,
+  releaseWriter,
+  acquireSessionWriter,
+  releaseSessionStep,
+  releaseSessionAll,
+  isReadOnlyShellCommand,
+  revision as computeWorktreeRevision,
+  lockStatus,
+  defaultPolicy,
+  loadPolicy,
+  resolveRoles,
+  resolveModelForAdapter,
+  inferFamilyFromModel,
+  listResolvedModels,
+  classifyAdapterError,
+  isCircuitOpen,
+  recordSuccess,
+  recordFailure,
+  summarizeHealth,
+  buildCapsule,
+} from "./engines/brain-coordinator.mjs";

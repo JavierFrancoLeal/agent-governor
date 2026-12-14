@@ -1,0 +1,63 @@
+/**
+ * @forensic-contract
+ * @id GOV-BRAIN-001
+ * @origin CoDesigned-With-Founder-And-Blind-Council (Brain-Coordinator-v3)
+ * @invariant Unifies multi-brain 3RI coordination (atomic worktree mutex, revision hashing, silo/shared capsules, dynamic tier resolution, antifragile circuit-breaker) with battle-tested commit/stop/anti-spoofing guards
+ * @blast-radius local-fs, zero-network
+ * @golden-test resolveRoles(defaultPolicy()).executor.id -> "antigravity"
+ */
+export {
+  project,
+  parseDiskLock,
+  acquireWriter,
+  releaseWriter,
+  acquireSessionWriter,
+  releaseSessionStep,
+  releaseSessionAll,
+  isReadOnlyShellCommand,
+  saveCheckpoint,
+  handoff,
+  acceptHandoff,
+  finishHandoff,
+  revision,
+  lockStatus,
+} from "../brain/coordinator.mjs";
+
+export {
+  defaultPolicy,
+  loadPolicy,
+  savePolicy,
+  isAdapterEligible,
+  resolveRoles,
+} from "../brain/policy.mjs";
+
+export {
+  resolveModelForAdapter,
+  inferFamilyFromModel,
+  listResolvedModels,
+} from "../brain/models.mjs";
+
+export {
+  classifyAdapterError,
+  loadHealth,
+  isCircuitOpen,
+  recordSuccess,
+  recordFailure,
+  resetAdapterHealth,
+  summarizeHealth,
+} from "../brain/health.mjs";
+
+export { buildCapsule } from "../brain/capsule.mjs";
+
+// Absorbed battle-tested guards from legacy dual-brain-guard v1:
+// 1) evasive git mutation detection, 2) anti-spoofing audit detection,
+// 3) non-sticky per-turn opt-out, 4) anti-recursion & bounded fail-safe.
+export {
+  createInitialState,
+  isMutatingGitCommand,
+  isRealAuditCliCommand,
+  evaluateCommitGate,
+  evaluateStopGate,
+  classifyToolOutcome,
+  beginTurn,
+} from "./dual-brain-guard.mjs";

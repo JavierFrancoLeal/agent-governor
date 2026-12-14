@@ -10,6 +10,13 @@ import { createInitialState, evaluateCommitGate } from "./engines/dual-brain-gua
 import { verifySourcePin } from "./engines/forensic-contracts.mjs";
 import { evaluateClickGate } from "./engines/governed-browser.mjs";
 import { auditColorPair } from "./engines/contrast-guard.mjs";
+import {
+  buildCapsule,
+  listResolvedModels,
+  loadPolicy,
+  project as resolveBrainProject,
+  summarizeHealth,
+} from "./engines/brain-coordinator.mjs";
 
 const MCP_WORKSPACE_ROOT = fs.realpathSync(
   path.resolve(process.env.AGENT_GOVERNOR_WORKSPACE || process.cwd())
@@ -157,6 +164,40 @@ const TOOLS = [
       required: ["fg", "bg"],
     },
   },
+  {
+    name: "agent_governor_brain_status",
+    description: "Brain Coordinator: return verifiable worktree status, diff revision hash, redacted lock state, active cross-family roles, and provider health.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoRoot: { type: "string", description: "Workspace-contained git repository directory (defaults to workspace root)." },
+      },
+    },
+  },
+  {
+    name: "agent_governor_brain_capsule",
+    description: "Brain Coordinator: build a portable handoff capsule in shared (continuity) or silo (clean-room, zero executor narrative) isolation mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoRoot: { type: "string" },
+        isolation: { type: "string", enum: ["shared", "silo"], default: "shared" },
+        executor: { type: "string" },
+        auditor: { type: "string" },
+        tier: { type: "string", enum: ["reflex", "standard", "frontier"], default: "frontier" },
+      },
+    },
+  },
+  {
+    name: "agent_governor_brain_models",
+    description: "Brain Coordinator: list dynamically resolved models per adapter and capability tier (auto:reflex | auto:standard | auto:frontier).",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "agent_governor_brain_health",
+    description: "Brain Coordinator: inspect persistent circuit-breakers, Bayesian reliability priors, and 2x recurring failure patterns ready for 3R promotion.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
 
 function sendJsonRpc(msg) {
@@ -223,6 +264,37 @@ export function handleMcpToolCall(name, args = {}) {
         bg: String(args.bg || ""),
         isLargeText: Boolean(args.isLargeText),
       });
+
+    case "agent_governor_brain_status": {
+      const safeRepo = resolveWorkspaceBoundedPath(args.repoRoot || ".");
+      const gitRoot = resolveWorkspaceBoundedPath(resolveBrainProject(safeRepo).root);
+      const cap = buildCapsule(gitRoot, { isolation: "silo" });
+      return {
+        root: cap.root,
+        revision: cap.revision,
+        lock: cap.lock,
+        ledgerOwner: cap.ledgerOwner,
+        roles: cap.roles,
+        health: cap.health,
+      };
+    }
+
+    case "agent_governor_brain_capsule": {
+      const safeRepo = resolveWorkspaceBoundedPath(args.repoRoot || ".");
+      const gitRoot = resolveWorkspaceBoundedPath(resolveBrainProject(safeRepo).root);
+      return buildCapsule(gitRoot, {
+        isolation: args.isolation === "silo" ? "silo" : "shared",
+        executorOverride: String(args.executor || ""),
+        auditorOverride: String(args.auditor || ""),
+        tier: String(args.tier || "frontier"),
+      });
+    }
+
+    case "agent_governor_brain_models":
+      return listResolvedModels(loadPolicy());
+
+    case "agent_governor_brain_health":
+      return summarizeHealth();
 
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
