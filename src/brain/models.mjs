@@ -144,7 +144,10 @@ export function inferFamilyFromModel(modelSlug, fallbackFamily = 'unknown') {
 
 export function listResolvedModels(policy) {
   const out = {};
+  const allow = Array.isArray(policy?.activeAdapters) ? new Set(policy.activeAdapters) : null;
   for (const [id, spec] of Object.entries(policy.adapters || {})) {
+    if (!spec || spec.enabled === false) continue;
+    if (allow && !allow.has(id)) continue;
     out[id] = {
       family: spec.family,
       reflex: resolveModelForAdapter(spec, 'reflex'),

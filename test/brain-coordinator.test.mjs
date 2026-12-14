@@ -19,6 +19,7 @@ import {
   summarizeHealth,
 } from "../src/engines/brain-coordinator.mjs";
 import { saveCheckpoint } from "../src/brain/coordinator.mjs";
+import { loadPolicy } from "../src/brain/policy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -103,10 +104,46 @@ test("Brain Coordinator v3 inside Agent Governor: silo redaction, antifragile ci
 });
 
 test("Unified CLI (agent-governor brain) and Unified MCP (agent_governor_brain_capsule)", () => {
-  const cliRes = spawnSync(process.execPath, [CLI_PATH, "brain", "models"], { encoding: "utf8" });
-  assert.equal(cliRes.status, 0, cliRes.stderr);
-  const models = JSON.parse(cliRes.stdout);
-  assert.ok(models.codex && models.antigravity && models.dsh);
+  const isoHome = fs.mkdtempSync(path.join(os.tmpdir(), "ag-brain-home-"));
+  try {
+    const cliRes = spawnSync(process.execPath, [CLI_PATH, "brain", "models"], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: isoHome },
+    });
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    const models = JSON.parse(cliRes.stdout);
+    assert.ok(models.codex && models.antigravity && models.dsh);
+
+    // P1/P2 regressions: non-array activeAdapters fails closed; disabled historical executor family stays forbidden for auditor
+    const badPolicyPath = path.join(isoHome, "bad-policy.json");
+    fs.writeFileSync(badPolicyPath, JSON.stringify({ activeAdapters: "codex" }));
+    assert.throws(() => loadPolicy("", badPolicyPath), /activeAdapters must be an array/);
+
+    const pDisabled = defaultPolicy();
+    pDisabled.adapters.antigravity.model = "gpt-6.2-sol";
+    pDisabled.adapters.antigravity.enabled = false;
+    const rolesDisabled = resolveRoles(pDisabled, { executorOverride: "antigravity", isAvailable: () => true });
+    assert.notEqual(rolesDisabled.executor.id, "antigravity");
+    assert.notEqual(rolesDisabled.auditor.id, "codex");
+
+    // P2 regression: activeAdapters=["codex"] still lets codex audit google-authored work
+    const pCodexOnly = defaultPolicy();
+    pCodexOnly.activeAdapters = ["codex"];
+    const rolesCodexOnly = resolveRoles(pCodexOnly, { executorOverride: "antigravity", isAvailable: () => true });
+    assert.equal(rolesCodexOnly.auditor.id, "codex");
+
+    // P1 regression: arbiter excludes historical auditorFamily even after auditor adapter is disabled
+    const pArb = defaultPolicy();
+    pArb.adapters.antigravity.enabled = false;
+    const rolesArb = resolveRoles(pArb, {
+      executorOverride: "dsh",
+      forbidArbiterFamilies: ["anthropic"],
+      isAvailable: () => true,
+    });
+    assert.notEqual(rolesArb.arbiter.id, "claude");
+  } finally {
+    fs.rmSync(isoHome, { recursive: true, force: true });
+  }
 
   const reqs = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },

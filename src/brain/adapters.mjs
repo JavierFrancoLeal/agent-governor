@@ -82,7 +82,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
   if (spec.app === 'codex') {
     const bin = localBin('codex');
     if (!bin) throw new Error('codex binary not found');
-    const effort = resolved.tier === 'reflex' ? 'low' : 'high';
+    const effort = resolved.tier === 'reflex' ? 'low' : resolved.tier === 'standard' ? 'medium' : 'high';
     const sandbox = mode === 'execute' ? 'workspace-write' : 'read-only';
     const buildArgs = model => [
       'exec',

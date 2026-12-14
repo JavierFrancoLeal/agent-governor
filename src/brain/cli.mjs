@@ -45,7 +45,16 @@ function parseFlags(argv) {
 async function runWithFallback(
   policy,
   roleName,
-  { exclude = [], executorOverride = '', auditorOverride = '', arbiterOverride = '', tier = 'frontier', rev = '' },
+  {
+    exclude = [],
+    executorOverride = '',
+    auditorOverride = '',
+    arbiterOverride = '',
+    forbidAuditorFamilies = [],
+    forbidArbiterFamilies = [],
+    tier = 'frontier',
+    rev = '',
+  },
   runner,
 ) {
   const tried = [...exclude];
@@ -56,6 +65,8 @@ async function runWithFallback(
       executorOverride,
       auditorOverride,
       arbiterOverride,
+      forbidAuditorFamilies,
+      forbidArbiterFamilies,
       tier,
       health,
       exclude: tried,
@@ -288,7 +299,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     });
     const cpPath = join(dir, 'handoff.json');
     const priorCp = existsSync(cpPath) ? JSON.parse(readFileSync(cpPath, 'utf8')) : null;
-    const priorExecutor = priorCp?.revision === auditedRevision ? (priorCp?.executor || '') : '';
+    const sameRev = priorCp?.revision === auditedRevision;
+    const explicitExecutor = typeof flags.executor === 'string' ? flags.executor : '';
+    const priorExecutor = sameRev ? (priorCp?.executor || '') : '';
+    const effectiveExecutor = explicitExecutor || priorExecutor;
+    const inheritPriorExecFamily = sameRev && (!explicitExecutor || explicitExecutor === priorExecutor);
+    const priorExecutorFamily = inheritPriorExecFamily ? (priorCp?.executorFamily || '') : '';
     const promptPayload =
       isolation === 'silo'
         ? { isolation: 'silo', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes }
@@ -304,8 +320,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         policy,
         'auditor',
         {
-          executorOverride: typeof flags.executor === 'string' ? flags.executor : priorExecutor,
+          executorOverride: effectiveExecutor,
           auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
+          forbidAuditorFamilies: priorExecutorFamily ? [priorExecutorFamily] : [],
           tier,
           rev: auditedRevision,
         },
@@ -314,12 +331,20 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       if (revision(root) !== auditedRevision) {
         throw new Error('Worktree changed during audit; audit is invalid');
       }
+      const recordedExecutor = effectiveExecutor || res.roles.executor.id || undefined;
+      const recordedExecutorSpec = recordedExecutor ? policy.adapters?.[recordedExecutor] : res.roles.executor.spec;
+      const recordedExecutorFamily =
+        priorExecutorFamily ||
+        (recordedExecutorSpec
+          ? inferFamilyFromModel(resolveModelForAdapter(recordedExecutorSpec, 'frontier').model, recordedExecutorSpec.family)
+          : undefined);
       saveCheckpoint(root, {
         ...(priorCp || {}),
         phase: 'audited',
         isolation,
         revision: auditedRevision,
-        executor: res.roles.executor.id || priorExecutor || undefined,
+        executor: recordedExecutor,
+        executorFamily: recordedExecutorFamily,
         auditor: res.id,
         auditorFamily: res.spec.effectiveFamily || res.spec.family,
         audit: res.output,
@@ -362,10 +387,20 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     if (!question) throw new Error('Usage: brain-coordinator arbitrate --question "<dispute>" [--evidence "<text>"]');
     const cpPath = join(dir, 'handoff.json');
     const priorCp = existsSync(cpPath) ? JSON.parse(readFileSync(cpPath, 'utf8')) : null;
+    const currentRev = revision(root);
+    const sameRev = priorCp?.revision === currentRev;
+    const explicitExec = typeof flags.executor === 'string' ? flags.executor : '';
+    const explicitAud = typeof flags.auditor === 'string' ? flags.auditor : '';
+    const inheritExecFam = sameRev && (!explicitExec || explicitExec === priorCp?.executor);
+    const inheritAudFam = sameRev && (!explicitAud || explicitAud === priorCp?.auditor);
     const roles = resolveRoles(policy, {
-      executorOverride: typeof flags.executor === 'string' ? flags.executor : (priorCp?.executor || ''),
-      auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : (priorCp?.auditor || ''),
+      executorOverride: explicitExec || (sameRev ? (priorCp?.executor || '') : ''),
+      auditorOverride: explicitAud || (sameRev ? (priorCp?.auditor || '') : ''),
       arbiterOverride: typeof flags.arbiter === 'string' ? flags.arbiter : '',
+      forbidAuditorFamilies: inheritExecFam && priorCp?.executorFamily ? [priorCp.executorFamily] : [],
+      forbidArbiterFamilies: [
+        inheritAudFam ? priorCp?.auditorFamily : '',
+      ].filter(Boolean),
       health: loadHealth(),
       isAvailable: isAdapterAvailable,
     });
@@ -457,9 +492,11 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       );
       report = execRes.output;
       activeExecutor = execRes.id;
+      const activeExecutorFamily = execRes.spec.effectiveFamily || execRes.spec.family;
       saveCheckpoint(root, {
         ...checkpoint,
         executor: activeExecutor,
+        executorFamily: activeExecutorFamily,
         phase: 'awaiting-audit',
         revision: revision(root),
         report,
@@ -468,10 +505,17 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
     // Clean-Room Silo audit: pass ONLY objective + revision + changes (NO executor report/narrative!).
     const auditedRevision = revision(root);
+    const resumeCp = existsSync(join(dir, 'handoff.json')) ? JSON.parse(readFileSync(join(dir, 'handoff.json'), 'utf8')) : null;
+    const resumeExecFamily = resumeCp?.revision === auditedRevision ? (resumeCp?.executorFamily || '') : '';
     const auditRes = await runWithFallback(
       policy,
       'auditor',
-      { executorOverride: activeExecutor, auditorOverride, rev: auditedRevision },
+      {
+        executorOverride: activeExecutor,
+        auditorOverride,
+        forbidAuditorFamilies: resumeExecFamily ? [resumeExecFamily] : [],
+        rev: auditedRevision,
+      },
       (id, spec) =>
         invokeAdapter(id, spec, {
           mode: 'audit',
@@ -490,7 +534,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       ...checkpoint,
       transferred: false,
       executor: activeExecutor,
+      executorFamily: resumeExecFamily || undefined,
       auditor: auditRes.id,
+      auditorFamily: auditRes.spec.effectiveFamily || auditRes.spec.family,
       phase: 'review-returned',
       revision: auditedRevision,
       report,

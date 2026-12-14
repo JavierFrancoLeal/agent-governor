@@ -102,11 +102,26 @@ function deepMerge(base, override) {
   return out;
 }
 
+export function isAdapterEnabled(policy, adapterId) {
+  const spec = policy?.adapters?.[adapterId];
+  if (!spec) return false;
+  if (spec.enabled === false) return false;
+  if (Array.isArray(policy?.activeAdapters) && !policy.activeAdapters.includes(adapterId)) {
+    return false;
+  }
+  return true;
+}
+
 export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
   let policy = defaultPolicy();
   if (existsSync(policyPath)) {
     const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
-    policy = deepMerge(policy, parsed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (parsed.activeAdapters !== undefined && !Array.isArray(parsed.activeAdapters)) {
+        throw new Error('Invalid policy: activeAdapters must be an array of adapter IDs');
+      }
+      policy = deepMerge(policy, parsed);
+    }
   }
   if (repoRoot) {
     const repoPolicy = join(repoRoot, '.brain-coordinator', 'policy.json');
@@ -115,9 +130,11 @@ export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
       // Security invariant: repo-local policy may select roles or tighten privacy,
       // but may NEVER override adapter families/routes or enable external APIs.
       const safeRepoOverride = {};
-      if (parsed.roles && typeof parsed.roles === 'object') safeRepoOverride.roles = parsed.roles;
-      if (parsed.privacy?.allowExternalApi === false) {
-        safeRepoOverride.privacy = { allowExternalApi: false };
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (parsed.roles && typeof parsed.roles === 'object') safeRepoOverride.roles = parsed.roles;
+        if (parsed.privacy?.allowExternalApi === false) {
+          safeRepoOverride.privacy = { allowExternalApi: false };
+        }
       }
       policy = deepMerge(policy, safeRepoOverride);
     }
@@ -136,6 +153,9 @@ export function savePolicy(policy, policyPath = GLOBAL_POLICY_PATH) {
 export function isAdapterEligible(policy, adapterId, { requireWrite = false, isAvailable = () => true } = {}) {
   const spec = policy.adapters?.[adapterId];
   if (!spec) return { ok: false, reason: `Unknown adapter: ${adapterId}` };
+  if (!isAdapterEnabled(policy, adapterId)) {
+    return { ok: false, reason: `Adapter ${adapterId} is disabled in policy` };
+  }
   if (requireWrite && !spec.capabilities?.write) {
     return { ok: false, reason: `Adapter ${adapterId} does not support write execution` };
   }
@@ -152,6 +172,8 @@ export function resolveRoles(policy, {
   executorOverride = '',
   auditorOverride = '',
   arbiterOverride = '',
+  forbidAuditorFamilies = [],
+  forbidArbiterFamilies = [],
   executorTier = 'frontier',
   tier = 'frontier',
   health = null,
@@ -196,7 +218,17 @@ export function resolveRoles(policy, {
     [policy.roles.executor, ...(policy.roles.fallbacks?.executor || [])],
     { requireWrite: true, roleTier: executorTier },
   );
-  const execFamilies = new Set(executor.spec ? [executor.spec.effectiveFamily || executor.spec.family] : []);
+  const execFamilies = new Set((forbidAuditorFamilies || []).filter(Boolean));
+  if (execFamilies.size === 0) {
+    if (executorOverride && policy.adapters?.[executorOverride]) {
+      const origSpec = policy.adapters[executorOverride];
+      const origResolved = resolveModelForAdapter(origSpec, executorTier);
+      const origFamily = inferFamilyFromModel(origResolved.model, origSpec.family);
+      if (origFamily) execFamilies.add(origFamily);
+    } else if (executor.spec) {
+      execFamilies.add(executor.spec.effectiveFamily || executor.spec.family);
+    }
+  }
 
   const auditor = pick(
     auditorOverride || policy.roles.auditor,
@@ -204,10 +236,19 @@ export function resolveRoles(policy, {
     { requireWrite: false, forbidFamilies: execFamilies, roleTier: tier },
   );
 
-  const usedFamilies = new Set([
-    ...execFamilies,
-    ...(auditor.spec ? [auditor.spec.effectiveFamily || auditor.spec.family] : []),
-  ]);
+  const explicitArbiterForbids = (forbidArbiterFamilies || []).filter(Boolean);
+  const usedFamilies = new Set([...execFamilies, ...explicitArbiterForbids]);
+  if (explicitArbiterForbids.length === 0) {
+    if (auditorOverride && policy.adapters?.[auditorOverride]) {
+      const origAudSpec = policy.adapters[auditorOverride];
+      const origAudResolved = resolveModelForAdapter(origAudSpec, tier);
+      const origAudFamily = inferFamilyFromModel(origAudResolved.model, origAudSpec.family);
+      if (origAudFamily) usedFamilies.add(origAudFamily);
+    }
+    if (auditor.spec) {
+      usedFamilies.add(auditor.spec.effectiveFamily || auditor.spec.family);
+    }
+  }
   const arbiter = pick(
     arbiterOverride || policy.roles.arbiter,
     [policy.roles.arbiter, ...(policy.roles.fallbacks?.arbiter || [])],
