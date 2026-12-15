@@ -1,13 +1,12 @@
 // Multi-app role policy, family-independence enforcement, and fallback/arbiter resolution.
-// Stored at ~/.brain-coordinator/policy.json (global) with optional <repo>/.brain-coordinator/policy.json overrides.
+// Stored at ~/.agent-governor/policy.json (global, with ~/.brain-coordinator fallback) and optional <repo>/.agent-governor/policy.json overrides.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
-import { isCircuitOpen } from './health.mjs';
+import { isCircuitOpen, resolveGovernorHome } from './health.mjs';
 
-export const HOME_DIR = join(homedir(), '.brain-coordinator');
+export const HOME_DIR = resolveGovernorHome();
 export const GLOBAL_POLICY_PATH = join(HOME_DIR, 'policy.json');
 
 export function defaultPolicy() {
@@ -124,7 +123,9 @@ export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
     }
   }
   if (repoRoot) {
-    const repoPolicy = join(repoRoot, '.brain-coordinator', 'policy.json');
+    const canonicalRepoPolicy = join(repoRoot, '.agent-governor', 'policy.json');
+    const legacyRepoPolicy = join(repoRoot, '.brain-coordinator', 'policy.json');
+    const repoPolicy = existsSync(canonicalRepoPolicy) ? canonicalRepoPolicy : legacyRepoPolicy;
     if (existsSync(repoPolicy)) {
       const parsed = JSON.parse(readFileSync(repoPolicy, 'utf8'));
       // Security invariant: repo-local policy may select roles or tighten privacy,

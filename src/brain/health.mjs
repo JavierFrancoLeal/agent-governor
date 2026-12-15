@@ -39,7 +39,17 @@ function withHealthLock(healthPath, fn) {
   }
 }
 
-export const BRAIN_HOME = process.env.BRAIN_COORDINATOR_HOME || join(homedir(), '.brain-coordinator');
+export function resolveGovernorHome() {
+  if (process.env.AGENT_GOVERNOR_HOME) return process.env.AGENT_GOVERNOR_HOME;
+  if (process.env.BRAIN_COORDINATOR_HOME) return process.env.BRAIN_COORDINATOR_HOME;
+  const canonical = join(homedir(), '.agent-governor');
+  const legacy = join(homedir(), '.brain-coordinator');
+  if (existsSync(canonical)) return canonical;
+  if (existsSync(legacy)) return legacy;
+  return canonical;
+}
+
+export const BRAIN_HOME = resolveGovernorHome();
 export const HEALTH_PATH = join(BRAIN_HOME, 'health.json');
 export const FAILURES_LOG_PATH = join(BRAIN_HOME, 'failures.jsonl');
 

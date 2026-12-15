@@ -9,7 +9,6 @@
   },
   "bin": {
     "agent-governor": "./src/cli.mjs",
-    "trasunto-governor": "./src/cli.mjs",
     "agent-governor-mcp": "./src/mcp-server.mjs"
   },
   "scripts": {

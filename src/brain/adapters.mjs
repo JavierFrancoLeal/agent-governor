@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { resolveModelForAdapter } from './models.mjs';
-import { classifyAdapterError } from './health.mjs';
+import { classifyAdapterError, resolveGovernorHome } from './health.mjs';
 
 function localBin(name) {
   const local = join(homedir(), '.local', 'bin', name);
@@ -17,7 +17,8 @@ function localBin(name) {
 
 function resolveDshOverlay(filename) {
   const candidates = [
-    join(process.env.BRAIN_COORDINATOR_HOME || join(homedir(), '.brain-coordinator'), 'overlays', filename),
+    join(resolveGovernorHome(), 'overlays', filename),
+    join(homedir(), '.brain-coordinator', 'overlays', filename),
     join(homedir(), '.dsh', 'overlays', filename),
     join(homedir(), '.gemini/config/skills/dsh-supervisor/overlays', filename),
   ];

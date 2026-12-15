@@ -11,8 +11,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resolveGovernorHome } from './health.mjs';
 
-export const DEFAULT_RADAR_STATE_PATH = join(homedir(), '.brain-coordinator', 'radar-state.json');
+export const DEFAULT_RADAR_STATE_PATH = join(resolveGovernorHome(), 'radar-state.json');
 export const DEFAULT_MAX_CANDIDATES = 3;
 
 function readJsonSafe(filePath) {
@@ -118,7 +119,11 @@ export function runCapabilityRadar({
   save = false,
   probeCli = true,
 } = {}) {
-  const resolvedStatePath = statePath || join(homeDir, '.brain-coordinator', 'radar-state.json');
+  const resolvedStatePath =
+    statePath ||
+    (homeDir === homedir()
+      ? join(resolveGovernorHome(), 'radar-state.json')
+      : join(homeDir, existsSync(join(homeDir, '.agent-governor')) ? '.agent-governor' : '.brain-coordinator', 'radar-state.json'));
   const prevState = readJsonSafe(resolvedStatePath);
   const snapshot = collectLocalCapabilitySnapshot({ homeDir, activeEcosystems, probeCli });
 

@@ -3,6 +3,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { canonicalJson } from '../envelope.mjs';
+import { resolveGovernorHome } from './health.mjs';
 
 export const SYMMETRIC_SCHEMA_VERSION = '1.0.0';
 export const SYMMETRIC_CLASSIFIER_VERSION = '1.0.0';
@@ -12,7 +13,7 @@ export const DEFAULT_MEMBER_TIERS = Object.freeze({
   codex: 'standard',
   dsh: 'reflex',
 });
-export const DEFAULT_DEVIATIONS_LEDGER = join(homedir(), '.brain-coordinator', 'deviations-ledger.jsonl');
+export const DEFAULT_DEVIATIONS_LEDGER = join(resolveGovernorHome(), 'deviations-ledger.jsonl');
 
 const VALID_VERDICTS = new Set(['APPROVE', 'CONCERN', 'BLOCK']);
 
