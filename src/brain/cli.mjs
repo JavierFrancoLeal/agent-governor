@@ -14,7 +14,7 @@ import {
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GLOBAL_POLICY_PATH, isAdapterEligible, isAdapterEnabled, loadPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { GLOBAL_POLICY_PATH, defaultPolicy, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
@@ -24,7 +24,6 @@ import { runCapabilityRadar } from './radar.mjs';
 import {
   DEFAULT_DEVIATIONS_LEDGER,
   DEFAULT_MEMBER_TIERS,
-  DEFAULT_SYMMETRIC_MEMBERS,
   appendDeviationsLedger,
   buildSymmetricEnvelope,
   readDeviationsLedger,
@@ -138,10 +137,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
   if (action === 'radar') {
     const policy = loadPolicy();
-    const candidates = Array.isArray(policy.activeAdapters)
-      ? policy.activeAdapters
-      : ['antigravity', 'codex', 'dsh'];
-    const activeEcosystems = candidates.filter((id) => isAdapterEnabled(policy, id));
+    const activeEcosystems = policy.activeAdapters.filter((id) => isAdapterEnabled(policy, id));
     const res = runCapabilityRadar({
       activeEcosystems,
       save: Boolean(flags.save),
@@ -163,6 +159,17 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
   if (action === 'policy') {
     const sub = positional[0] || 'show';
+    if (sub === 'quorum') {
+      if (positional.length !== 2 || !['1', '2'].includes(positional[1])) {
+        throw new Error('Usage: agent-governor brain policy quorum <1|2>');
+      }
+      // Preserve sparse operator settings instead of materializing every adapter default.
+      const stored = readOperatorPolicy();
+      const quorum = { ...defaultPolicy().quorum, ...stored.quorum, minIndependentVerifiers: Number(positional[1]) };
+      const saved = savePolicy({ ...stored, quorum });
+      console.log(JSON.stringify({ saved, quorum }, null, 2));
+      return;
+    }
     if (sub === 'init') {
       const p = savePolicy(loadPolicy(), GLOBAL_POLICY_PATH);
       console.log(JSON.stringify({ saved: p, policy: loadPolicy() }, null, 2));
@@ -227,7 +234,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const policy = loadPolicy();
     const health = loadHealth();
     const defaultMembers = isSymmetric
-      ? (policy.council?.defaultMembers || DEFAULT_SYMMETRIC_MEMBERS)
+      ? (policy.council?.defaultMembers || policy.activeAdapters)
       : ['codex', 'dsh'];
     const memberTiers = {
       ...DEFAULT_MEMBER_TIERS,

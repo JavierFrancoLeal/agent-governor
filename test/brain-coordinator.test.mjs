@@ -301,3 +301,73 @@ test("Async runSubprocess executes concurrently without blocking and classifies 
   assert.equal(timedOutErr.errorClass, "TIMEOUT");
   assert.equal(timedOutErr.failoverEligible, true);
 });
+
+test("Perennial quorum defaults to two, preserves active adapters and merges operator overrides", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-quorum-"));
+  try {
+    const file = path.join(dir, "policy.json");
+    const defaults = defaultPolicy();
+    assert.deepEqual(defaults.activeAdapters, ["antigravity", "codex", "dsh"]);
+    assert.deepEqual(defaults.quorum, { mode: "perennial-3brain", minIndependentVerifiers: 2 });
+    const activeAdapters = ["antigravity", "dsh"];
+    fs.writeFileSync(file, JSON.stringify({ activeAdapters, quorum: { minIndependentVerifiers: 1 } }));
+    const policy = loadPolicy("", file);
+    assert.deepEqual(policy.activeAdapters, activeAdapters);
+    assert.deepEqual(policy.quorum, { mode: "perennial-3brain", minIndependentVerifiers: 1 });
+    fs.writeFileSync(file, JSON.stringify({ quorum: { minIndependentVerifiers: 0 } }));
+    assert.throws(() => loadPolicy("", file), /quorum/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Policy CLI shows the effective quorum and atomically updates only quorum", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-policy-"));
+  try {
+    const file = path.join(dir, "policy.json");
+    const original = { activeAdapters: ["dsh", "codex"], roles: { auditor: "dsh" }, custom: true };
+    fs.writeFileSync(file, JSON.stringify(original));
+    const cli = (...args) => spawnSync(process.execPath, [CLI_PATH, "brain", "policy", ...args], {
+      encoding: "utf8", env: { ...process.env, AGENT_GOVERNOR_HOME: dir },
+    });
+    assert.deepEqual(JSON.parse(cli().stdout), JSON.parse(cli("show").stdout));
+    for (const value of ["1", "2"]) {
+      const before = fs.statSync(file);
+      const result = cli("quorum", value);
+      assert.equal(result.status, 0, result.stderr);
+      const quorum = { mode: "perennial-3brain", minIndependentVerifiers: Number(value) };
+      assert.deepEqual(JSON.parse(cli().stdout).quorum, quorum);
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { ...original, quorum });
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assert.notEqual(before.ino, fs.statSync(file).ino);
+    }
+    const saved = fs.readFileSync(file, "utf8");
+    for (const args of [[], ["0"], ["3"], ["1.0"], ["1", "2"]]) {
+      assert.notEqual(cli("quorum", ...args).status, 0);
+      assert.equal(fs.readFileSync(file, "utf8"), saved);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Policy quorum migrates legacy settings to the canonical file without modifying the fallback", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ag-legacy-"));
+  try {
+    const env = { ...process.env, HOME: home };
+    delete env.AGENT_GOVERNOR_HOME;
+    delete env.BRAIN_COORDINATOR_HOME;
+    const legacy = path.join(home, ".brain-coordinator", "policy.json");
+    const canonical = path.join(home, ".agent-governor", "policy.json");
+    const data = JSON.stringify({ activeAdapters: ["antigravity", "dsh"] });
+    fs.mkdirSync(path.dirname(legacy));
+    fs.writeFileSync(legacy, data);
+    execFileSync(process.execPath, [CLI_PATH, "brain", "policy", "quorum", "1"], { env });
+    assert.equal(fs.readFileSync(legacy, "utf8"), data);
+    assert.deepEqual(JSON.parse(fs.readFileSync(canonical, "utf8")), {
+      ...JSON.parse(data), quorum: { mode: "perennial-3brain", minIndependentVerifiers: 1 },
+    });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

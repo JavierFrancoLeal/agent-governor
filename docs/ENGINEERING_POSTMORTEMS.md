@@ -10,6 +10,7 @@ tags:
   - governed-browser
   - symmetric-council
   - brain-relay
+  - verifier-quorum
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -45,6 +46,11 @@ tags:
   - **Root Cause:** Initial `src/brain/relay.mjs` used default `fetch` redirect following (allowing a 3xx redirect off loopback to exfiltrate `x-antigravity-csrf-token`), echoed raw error bodies without token redaction, and `src/brain/cli.mjs` `parseFlags` ignored `--dry-run=true` syntax.
   - **Permanent Fix:** Enforced `redirect: "manual"` and CSRF redaction (`[REDACTED]`) in `executeRelay`, and added `--key=value` parsing for both boolean and value flags in `src/brain/cli.mjs`.
   - **Executable Oracle:** `test/brain-relay.test.mjs` (`T1` & `T2`).
+
+- **CASE-008** `[verifier-quorum, symmetric-council]` · `2026-12-15` · `status: compiled`
+  - The Stop guard used the most recent audit step across all providers. A repeated review by one family could therefore clear a code edit even when the operator required two independent families.
+  - The guard now counts distinct active families after the latest code edit. A different family's outage permits one fresh review. Council vetoes invalidate earlier approvals even if another participant fails.
+  - The regression tests in `test/brain-coordinator.test.mjs` cover policy persistence and migration. Antigravity's `test-brain-coordinator-hooks.mjs` covers duplicate families, partial councils, vetoes and outages.
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->

@@ -2,16 +2,36 @@
 // Stored at ~/.agent-governor/policy.json (global, with ~/.brain-coordinator fallback) and optional <repo>/.agent-governor/policy.json overrides.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, resolveGovernorHome } from './health.mjs';
 
 export const HOME_DIR = resolveGovernorHome();
-export const GLOBAL_POLICY_PATH = join(HOME_DIR, 'policy.json');
+export const GLOBAL_POLICY_PATH = join(
+  process.env.AGENT_GOVERNOR_HOME || process.env.BRAIN_COORDINATOR_HOME || join(homedir(), '.agent-governor'),
+  'policy.json',
+);
+
+export function readOperatorPolicy(policyPath = GLOBAL_POLICY_PATH) {
+  if (policyPath === GLOBAL_POLICY_PATH && !existsSync(policyPath) &&
+      !process.env.AGENT_GOVERNOR_HOME && !process.env.BRAIN_COORDINATOR_HOME) {
+    policyPath = join(homedir(), '.brain-coordinator', 'policy.json');
+  }
+  if (!existsSync(policyPath)) return {};
+  const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid policy');
+  if (parsed.activeAdapters !== undefined && !Array.isArray(parsed.activeAdapters)) {
+    throw new Error('Invalid policy: activeAdapters must be an array of adapter IDs');
+  }
+  return parsed;
+}
 
 export function defaultPolicy() {
   return {
     version: 2,
+    activeAdapters: ['antigravity', 'codex', 'dsh'],
+    quorum: { mode: 'perennial-3brain', minIndependentVerifiers: 2 },
     roles: {
       executor: 'antigravity',
       auditor: 'codex',
@@ -112,15 +132,9 @@ export function isAdapterEnabled(policy, adapterId) {
 }
 
 export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
-  let policy = defaultPolicy();
-  if (existsSync(policyPath)) {
-    const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      if (parsed.activeAdapters !== undefined && !Array.isArray(parsed.activeAdapters)) {
-        throw new Error('Invalid policy: activeAdapters must be an array of adapter IDs');
-      }
-      policy = deepMerge(policy, parsed);
-    }
+  let policy = deepMerge(defaultPolicy(), readOperatorPolicy(policyPath));
+  if (![1, 2].includes(policy.quorum?.minIndependentVerifiers)) {
+    throw new Error('Invalid policy: quorum.minIndependentVerifiers must be 1 or 2');
   }
   if (repoRoot) {
     const canonicalRepoPolicy = join(repoRoot, '.agent-governor', 'policy.json');
