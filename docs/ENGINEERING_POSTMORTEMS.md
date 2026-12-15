@@ -7,6 +7,7 @@ tags:
   - mcp-confinement
   - provenance-manifest
   - ci-drift
+  - governed-browser
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -35,3 +36,7 @@ tags:
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->
+
+- **CASE-005** `[governed-browser]` · `2026-12-15` · `status: open`
+  - **Symptom:** `governed-browser` click-gate classifier (`src/engines/governed-browser.mjs`) marks non-committing preview controls such as `--selector "#preview" --label "Preview payment"` as `RED` (`BRAKED`), identical to irreversible `--label "Pay" --submit`.
+  - **Planned Action (Priority 2 Reminder):** Calibrate the `RED` verb classifier to distinguish read-only/preview labels (`Preview`, `View`, `Inspect`, `Review`) from irreversible committing actions (`Pay`, `Send`, `Submit`, `Delete`, `Authorize`) before wiring a lightweight `PreToolUse` hook for browser/MCP click actions (never on generic `fill` calls).

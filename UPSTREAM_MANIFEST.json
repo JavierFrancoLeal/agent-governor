@@ -24,8 +24,8 @@
       "localPath": "src/engines/casebook.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/casebook",
       "mode": "hardened-pure-module-CASE-001",
-      "sha256": "c752e5357589bedae80c83d81d4d1bda2ccab0c26defe18704d319afc0ca82b6",
-      "bytes": 5617
+      "sha256": "987cff463b82ed6d1fa2cb9f5ddfd63e004b9acd2225564b6dd3bb72a6325719",
+      "bytes": 5852
     },
     {
       "id": "forensic-contracts",

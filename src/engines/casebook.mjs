@@ -71,6 +71,11 @@ export function evaluateCasebook(rawRepo, options = {}) {
   }
 
   if (!fs.existsSync(pmPath)) {
+    if (fs.existsSync(path.join(repoRoot, ".git"))) {
+      warnings.push(
+        "Missing docs/ENGINEERING_POSTMORTEMS.md in git repository. Bootstrap a case-law-v1 Tier-3 Casebook so resolved incidents are captured."
+      );
+    }
     return {
       status: failures.length > 0 ? "BLOCK" : "PASS",
       repoRoot,

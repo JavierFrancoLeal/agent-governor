@@ -395,6 +395,18 @@ test("Cross-model Sprint A: config.json auto-loads, empty logs emit NO_EVIDENCE,
   assert.equal(blocked.decision, "block");
 });
 
+test("Casebook Layer 3: missing docs/ENGINEERING_POSTMORTEMS.md in a git repo emits bootstrap WARN", () => {
+  const tmp = makeTempRepo("gov-cbk-git-");
+  try {
+    fs.mkdirSync(path.join(tmp, ".git"), { recursive: true });
+    const res = evaluateCasebook(tmp, { maxTier0Tokens: 900 });
+    assert.equal(res.status, "PASS");
+    assert.ok(res.warnings.some((w) => /Missing docs\/ENGINEERING_POSTMORTEMS\.md/i.test(w)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("Provenance Manifest Gate (CASE-004): all 8 deterministic engines match UPSTREAM_MANIFEST.json SHA-256 pins", async () => {
   const { execFileSync } = await import("node:child_process");
   const out = execFileSync(process.execPath, [path.join(REPO_ROOT, "tools", "sync-engines.mjs"), "--check"], {
