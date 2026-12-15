@@ -191,13 +191,19 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
 
   if (action === 'relay') {
+    const missingEnv = !process.env.ANTIGRAVITY_LS_ADDRESS && !process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const requestedDryRun = Boolean(flags['dry-run']);
     const res = await executeRelay({
       cwd: process.cwd(),
       title: typeof flags.title === 'string' ? flags.title : '',
       model: typeof flags.model === 'string' ? flags.model : 'flash',
       note: typeof flags.note === 'string' ? flags.note : positional.join(' '),
-      dryRun: Boolean(flags['dry-run']),
+      dryRun: requestedDryRun || missingEnv,
     });
+    if (!requestedDryRun && missingEnv) {
+      res.degraded = 'missing-antigravity-env';
+      res.hint = 'ANTIGRAVITY_LS_ADDRESS/CSRF not set in this shell (e.g. DSH/Codex). Use this capsule prompt or run `brain-coordinator relay` inside an Antigravity session.';
+    }
     console.log(JSON.stringify(res, null, 2));
     return;
   }

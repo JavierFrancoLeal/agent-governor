@@ -149,7 +149,9 @@ export function checkBackpackBudget({
       severity: 'WARN',
       message: `Conversation transcript is ${(transcriptBytes / 1024).toFixed(1)} KB > ceiling ${(maxTranscriptBytes / 1024).toFixed(0)} KB`,
     });
-    recommendations.push('Run /compact or start a fresh thread using `brain-coordinator capsule`');
+    recommendations.push(
+      'Run /compact or start a fresh thread via `brain-coordinator relay --dry-run --title "<next>"` then `brain-coordinator relay --title "<next>"` (or `brain-coordinator capsule` outside Antigravity)',
+    );
   }
 
   const hasFail = violations.some((v) => v.severity === 'FAIL');
