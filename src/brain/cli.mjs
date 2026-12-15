@@ -29,8 +29,9 @@ import {
   buildSymmetricEnvelope,
   readDeviationsLedger,
 } from './symmetric.mjs';
+import { executeRelay } from './relay.mjs';
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'writers-stopped', 'save']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save']);
 
 function parseFlags(argv) {
   const flags = {};
@@ -38,7 +39,15 @@ function parseFlags(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a.startsWith('--')) {
-      const key = a.slice(2);
+      const raw = a.slice(2);
+      const eqIdx = raw.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = raw.slice(0, eqIdx);
+        const val = raw.slice(eqIdx + 1);
+        flags[key] = BOOLEAN_FLAGS.has(key) ? val !== 'false' && val !== '0' : val;
+        continue;
+      }
+      const key = raw;
       const next = argv[i + 1];
       if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
         flags[key] = next;
@@ -178,6 +187,18 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       return;
     }
     console.log(JSON.stringify(loadPolicy(), null, 2));
+    return;
+  }
+
+  if (action === 'relay') {
+    const res = await executeRelay({
+      cwd: process.cwd(),
+      title: typeof flags.title === 'string' ? flags.title : '',
+      model: typeof flags.model === 'string' ? flags.model : 'flash',
+      note: typeof flags.note === 'string' ? flags.note : positional.join(' '),
+      dryRun: Boolean(flags['dry-run']),
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 

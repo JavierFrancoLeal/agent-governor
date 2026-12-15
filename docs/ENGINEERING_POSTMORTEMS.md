@@ -9,6 +9,7 @@ tags:
   - ci-drift
   - governed-browser
   - symmetric-council
+  - brain-relay
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -39,6 +40,11 @@ tags:
   - **Root Cause:** Initial `src/brain/symmetric.mjs` + `src/brain/cli.mjs` (`council --symmetric`) appended unsealed metadata (`ledgerEntry`, `health`) to CLI stdout after computing `envelopeSha256`, read `arbiter.family` instead of `arbiter.spec.effectiveFamily` (allowing missing-family COI bypass), coerced array verdicts (`["APPROVE"]`) via `String()`, hardcoded 3-member majority counts, and appended to `deviations-ledger.jsonl` without seal validation or an atomic write lock.
   - **Permanent Fix:** Emitted the pure sealed envelope directly on CLI stdout, enforced strict schema + SHA-256 verification in `verifySymmetricEnvelope`, validated non-empty `effectiveFamily` for arbiter COI, restricted verdict parsing to `typeof obj.verdict === "string"`, generalized majority sorting to N members, and guarded `appendDeviationsLedger` with `verifySymmetricEnvelope`, `O_EXCL` lockfile, and `arbiterPolicy.escalateToHuman` preservation.
   - **Executable Oracle:** `test/brain-symmetric.test.mjs` (`T1` & `T2`).
+
+- **CASE-007** `[brain-relay, loopback-guard]` · `2026-12-15` · `status: compiled`
+  - **Root Cause:** Initial `src/brain/relay.mjs` used default `fetch` redirect following (allowing a 3xx redirect off loopback to exfiltrate `x-antigravity-csrf-token`), echoed raw error bodies without token redaction, and `src/brain/cli.mjs` `parseFlags` ignored `--dry-run=true` syntax.
+  - **Permanent Fix:** Enforced `redirect: "manual"` and CSRF redaction (`[REDACTED]`) in `executeRelay`, and added `--key=value` parsing for both boolean and value flags in `src/brain/cli.mjs`.
+  - **Executable Oracle:** `test/brain-relay.test.mjs` (`T1` & `T2`).
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->

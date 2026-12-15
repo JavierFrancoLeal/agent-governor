@@ -53,6 +53,12 @@ export {
 } from "./engines/autonomy-ladder.mjs";
 
 export {
+  assertLoopbackAddress,
+  buildRelayPrompt,
+  executeRelay,
+} from "./brain/relay.mjs";
+
+export {
   SYMMETRIC_SCHEMA_VERSION,
   SYMMETRIC_CLASSIFIER_VERSION,
   DEFAULT_SYMMETRIC_MEMBERS,
