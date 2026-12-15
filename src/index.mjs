@@ -53,6 +53,19 @@ export {
 } from "./engines/autonomy-ladder.mjs";
 
 export {
+  SYMMETRIC_SCHEMA_VERSION,
+  SYMMETRIC_CLASSIFIER_VERSION,
+  DEFAULT_SYMMETRIC_MEMBERS,
+  DEFAULT_MEMBER_TIERS,
+  parseStructuredCouncilOutput,
+  classifyDeviations,
+  buildSymmetricEnvelope,
+  verifySymmetricEnvelope,
+  readDeviationsLedger,
+  appendDeviationsLedger,
+} from "./brain/symmetric.mjs";
+
+export {
   project as resolveBrainProject,
   parseDiskLock,
   acquireWriter,

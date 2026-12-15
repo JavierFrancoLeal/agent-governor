@@ -8,6 +8,7 @@ tags:
   - provenance-manifest
   - ci-drift
   - governed-browser
+  - symmetric-council
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -33,6 +34,11 @@ tags:
   - **Root Cause:** Updating vendored `src/engines/red-first-gate.mjs` directly without re-running `node ./tools/sync-engines.mjs` passed local `npm test` (which did not invoke `--check`), causing GitHub Actions CI (`Verify SHA-256 provenance of all 7 deterministic engines`) to fail with exit `2` on SHA-256 mismatch.
   - **Permanent Fix:** Synced verbatim upstream cores (`red-first-gate.mjs`, `dual-brain-guard.mjs`), regenerated `UPSTREAM_MANIFEST.json` via `tools/sync-engines.mjs`, and compiled `tools/sync-engines.mjs --check` directly into `test/agent-governor.test.mjs` so local `npm test` fails immediately on any manifest drift.
   - **Executable Oracle:** `test/agent-governor.test.mjs` (`Provenance Manifest Gate (CASE-004)`).
+
+- **CASE-006** `[symmetric-council]` · `2026-12-15` · `status: compiled`
+  - **Root Cause:** Initial `src/brain/symmetric.mjs` + `src/brain/cli.mjs` (`council --symmetric`) appended unsealed metadata (`ledgerEntry`, `health`) to CLI stdout after computing `envelopeSha256`, read `arbiter.family` instead of `arbiter.spec.effectiveFamily` (allowing missing-family COI bypass), coerced array verdicts (`["APPROVE"]`) via `String()`, hardcoded 3-member majority counts, and appended to `deviations-ledger.jsonl` without seal validation or an atomic write lock.
+  - **Permanent Fix:** Emitted the pure sealed envelope directly on CLI stdout, enforced strict schema + SHA-256 verification in `verifySymmetricEnvelope`, validated non-empty `effectiveFamily` for arbiter COI, restricted verdict parsing to `typeof obj.verdict === "string"`, generalized majority sorting to N members, and guarded `appendDeviationsLedger` with `verifySymmetricEnvelope`, `O_EXCL` lockfile, and `arbiterPolicy.escalateToHuman` preservation.
+  - **Executable Oracle:** `test/brain-symmetric.test.mjs` (`T1` & `T2`).
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->

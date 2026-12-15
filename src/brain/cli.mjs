@@ -21,8 +21,16 @@ import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHe
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
 import { runCapabilityRadar } from './radar.mjs';
+import {
+  DEFAULT_DEVIATIONS_LEDGER,
+  DEFAULT_MEMBER_TIERS,
+  DEFAULT_SYMMETRIC_MEMBERS,
+  appendDeviationsLedger,
+  buildSymmetricEnvelope,
+  readDeviationsLedger,
+} from './symmetric.mjs';
 
-const BOOLEAN_FLAGS = new Set(['blind', 'writers-stopped', 'save']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'writers-stopped', 'save']);
 
 function parseFlags(argv) {
   const flags = {};
@@ -173,15 +181,35 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (action === 'deviations') {
+    const ledgerPath = typeof flags.ledger === 'string' ? flags.ledger : DEFAULT_DEVIATIONS_LEDGER;
+    const verification = readDeviationsLedger(ledgerPath);
+    console.log(JSON.stringify({ ledgerPath, ...verification }, null, 2));
+    if (!verification.ok) process.exit(2);
+    return;
+  }
+
   if (action === 'council') {
+    const isSymmetric = Boolean(flags.symmetric);
     const question = typeof flags.question === 'string' ? flags.question : positional.join(' ');
-    if (!question) throw new Error('Usage: brain-coordinator council --blind "<question>" [--members codex,dsh]');
+    if (!question) {
+      throw new Error(
+        'Usage: brain-coordinator council [--blind | --symmetric] "<question>" [--members antigravity,codex,dsh] [--ledger <path>]',
+      );
+    }
     const policy = loadPolicy();
     const health = loadHealth();
+    const defaultMembers = isSymmetric
+      ? (policy.council?.defaultMembers || DEFAULT_SYMMETRIC_MEMBERS)
+      : ['codex', 'dsh'];
+    const memberTiers = {
+      ...DEFAULT_MEMBER_TIERS,
+      ...(policy.council?.memberTiers || {}),
+    };
     const requested = typeof flags.members === 'string'
       ? flags.members.split(',').map(s => s.trim()).filter(Boolean)
-      : ['codex', 'dsh'];
-    const cleanRoom = mkdtempSync(join(tmpdir(), 'brain-blind-council-'));
+      : [...defaultMembers];
+    const cleanRoomRoot = mkdtempSync(join(tmpdir(), isSymmetric ? 'brain-symmetric-council-' : 'brain-blind-council-'));
     try {
       const seenFamilies = new Set();
       const ordered = new Array(requested.length);
@@ -198,32 +226,79 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           continue;
         }
         const spec = elig.spec;
-        const effectiveFamily = inferFamilyFromModel(resolveModelForAdapter(spec, 'frontier').model, spec.family);
+        const memberTier = typeof flags.tier === 'string'
+          ? flags.tier
+          : (isSymmetric ? (memberTiers[id] || 'standard') : 'frontier');
+        const resolved = resolveModelForAdapter(spec, memberTier);
+        const effectiveFamily = inferFamilyFromModel(resolved.model, spec.family);
         if (seenFamilies.has(effectiveFamily)) {
           ordered[idx] = { adapter: id, status: 'skipped-same-family', family: effectiveFamily };
           continue;
         }
         seenFamilies.add(effectiveFamily);
-        const prompt =
-          'BLIND COUNCIL (CLEAN ROOM — DO NOT READ EXISTING REPO FILES OR PRIOR CONVERSATIONS).\n' +
-          'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
-          question;
+        const memberRoom = isSymmetric ? mkdtempSync(join(cleanRoomRoot, `${id}-`)) : cleanRoomRoot;
+        const prompt = isSymmetric
+          ? 'SYMMETRIC BLIND COUNCIL (CLEAN ROOM — DO NOT READ OTHER MEMBERS OR PRIOR CONVERSATIONS; DO NOT INVOKE OTHER MODELS).\n' +
+            'Return ONLY valid JSON with keys: {"verdict":"APPROVE|CONCERN|BLOCK","horizon_risks":["..."],"claims":[{"file":"","line":0,"severity":"P0|P1|P2","falsifiable_check":""}],"assumptions":["..."]}.\n\n' +
+            question
+          : 'BLIND COUNCIL (CLEAN ROOM — DO NOT READ EXISTING REPO FILES OR PRIOR CONVERSATIONS).\n' +
+            'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
+            question;
         pending.push(
-          invokeAdapter(id, spec, { mode: 'audit', root: cleanRoom, prompt, tier: 'frontier' })
+          invokeAdapter(id, spec, { mode: 'audit', root: memberRoom, prompt, tier: memberTier })
             .then(output => {
               recordSuccess(id);
-              ordered[idx] = { adapter: id, family: effectiveFamily, status: 'ok', output };
+              ordered[idx] = {
+                adapter: id,
+                family: effectiveFamily,
+                tier: memberTier,
+                model: resolved.model,
+                status: 'ok',
+                output,
+              };
             })
             .catch(error => {
               recordFailure(id, error.message, { errorClass: error.errorClass });
-              ordered[idx] = { adapter: id, family: effectiveFamily, status: 'failed', error: error.message };
+              ordered[idx] = {
+                adapter: id,
+                family: effectiveFamily,
+                tier: memberTier,
+                model: resolved.model,
+                status: 'failed',
+                error: error.message,
+              };
             }),
         );
       }
       await Promise.allSettled(pending);
-      console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom, results: ordered, health: summarizeHealth() }, null, 2));
+      if (isSymmetric) {
+        const participatingFamilies = [...new Set(ordered.filter(r => r?.status === 'ok').map(r => r.family).filter(Boolean))];
+        const arbiterCheck = resolveRoles(policy, {
+          forbidArbiterFamilies: participatingFamilies,
+          health: loadHealth(),
+          isAvailable: isAdapterAvailable,
+        });
+        const envelope = buildSymmetricEnvelope({
+          question,
+          requestedMembers: requested,
+          results: ordered,
+          arbiterResolution: arbiterCheck.arbiter?.id
+            ? {
+                id: arbiterCheck.arbiter.id,
+                family: arbiterCheck.arbiter.spec?.effectiveFamily || arbiterCheck.arbiter.spec?.family || null,
+              }
+            : null,
+        });
+        if (typeof flags.ledger === 'string' || flags.save) {
+          const ledgerPath = typeof flags.ledger === 'string' ? flags.ledger : DEFAULT_DEVIATIONS_LEDGER;
+          appendDeviationsLedger(envelope, ledgerPath);
+        }
+        console.log(JSON.stringify(envelope, null, 2));
+      } else {
+        console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom: cleanRoomRoot, results: ordered, health: summarizeHealth() }, null, 2));
+      }
     } finally {
-      try { rmSync(cleanRoom, { recursive: true, force: true }); } catch {}
+      try { rmSync(cleanRoomRoot, { recursive: true, force: true }); } catch {}
     }
     return;
   }
