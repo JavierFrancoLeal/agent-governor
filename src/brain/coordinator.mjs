@@ -117,6 +117,20 @@ function refFileFor(refKey) {
   return 'ref-' + createHash('sha256').update(String(refKey ?? 'turn')).digest('hex').slice(0, 24);
 }
 
+function nextWriterEpoch(dir) {
+  const epochFile = join(dir, 'writer.epoch');
+  let cur = 0;
+  if (existsSync(epochFile)) {
+    const parsed = Number(readFileSync(epochFile, 'utf8').trim());
+    if (Number.isSafeInteger(parsed) && parsed > 0) cur = parsed;
+  }
+  const next = cur + 1;
+  const tmp = `${epochFile}.${randomUUID()}`;
+  writeFileSync(tmp, String(next) + '\n', { mode: 0o600, flag: 'wx' });
+  renameSync(tmp, epochFile);
+  return next;
+}
+
 // Never reclaim a lock on PID alone: the delegated child may outlive the desktop.
 export function acquireWriter(cwd, owner, token = randomUUID(), meta = {}) {
   const { dir, gitDir } = project(cwd);
@@ -130,14 +144,16 @@ export function acquireWriter(cwd, owner, token = randomUUID(), meta = {}) {
       if (error.code === 'EEXIST') throw Error('Another writer holds ' + path);
       throw error;
     }
+    let writerEpoch = 0;
     try {
-      const record = { owner, pid: process.pid, createdAt: new Date().toISOString(), ...meta };
+      writerEpoch = nextWriterEpoch(dir);
+      const record = { ...meta, owner, pid: process.pid, writerEpoch, createdAt: new Date().toISOString() };
       writeFileSync(join(path, token), JSON.stringify(record), { mode: 0o600, flag: 'wx' });
     } catch (error) {
       try { rmdirSync(path); } catch {}
       throw error;
     }
-    return Object.assign(() => releaseWriter(cwd, token), { token });
+    return Object.assign(() => releaseWriter(cwd, token), { token, writerEpoch });
   });
 }
 
@@ -180,12 +196,15 @@ export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, s
     assertNoLegacyWriterLock(gitDir);
     if (!existsSync(lockPath)) {
       mkdirSync(lockPath, { mode: 0o700 });
+      let writerEpoch = 0;
       try {
+        writerEpoch = nextWriterEpoch(dir);
         const record = {
           owner,
           app,
           sessionId,
           pid: process.pid,
+          writerEpoch,
           createdAt: new Date().toISOString(),
         };
         writeFileSync(ticketPath, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
@@ -199,7 +218,7 @@ export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, s
         try { rmdirSync(lockPath); } catch {}
         throw error;
       }
-      return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), { token, reentrant: false });
+      return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), { token, writerEpoch, reentrant: false });
     }
 
     if (!existsSync(ticketPath)) throw Error('Another writer holds ' + lockPath);
@@ -211,7 +230,11 @@ export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, s
       mode: 0o600,
       flag: 'w',
     });
-    return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), { token, reentrant: true });
+    return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), {
+      token,
+      writerEpoch: Number.isSafeInteger(parsed.writerEpoch) ? parsed.writerEpoch : 0,
+      reentrant: true,
+    });
   });
 }
 
@@ -262,12 +285,54 @@ export function releaseSessionAll(cwd, owner, sessionId) {
   });
 }
 
+// Strip single-quoted POSIX literals (which never perform shell redirection or expansion)
+// while tracking double-quoted contexts so apostrophes inside "..." never mask active shell syntax.
+function stripSingleQuotedLiterals(cmd) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        out += ch;
+      } else {
+        out += ' ';
+      }
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        out += ch + cmd[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+        out += ch;
+      } else {
+        // Keep double-quoted characters intact so active shell syntax (`$(...)`, backticks) is never hidden.
+        out += ch;
+      }
+    } else if (ch === '\\' && i + 1 < cmd.length) {
+      out += ch + cmd[i + 1];
+      i += 1;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return quote !== null ? null : out;
+}
+
 // Strict single-invocation read-only shell classifier (fail-closed to mutating on any doubt).
 export function isReadOnlyShellCommand(cmd) {
   const s = String(cmd || '').trim();
   if (!s) return false;
-  // Disallow redirections, subshells, pipes, backgrounding (&), chaining, or multiline commands.
-  if (/[><;|&`\n\r]|\$\(/.test(s)) return false;
+  // Disallow multiline commands outright (fail-closed).
+  if (/[\n\r]/.test(s)) return false;
+  const unquoted = stripSingleQuotedLiterals(s);
+  if (unquoted === null) return false;
+  // Disallow unquoted redirections, subshells, pipes, backgrounding (&), or chaining.
+  if (/[><;|&`]|\$\(/.test(unquoted)) return false;
 
   // Reject output-writing or external-preprocessor flags on any command.
   if (/(?:^|\s)(?:-o|--output|--output-file|--write|-i\b|--in-place|--pre\b|--pre-glob\b)\b/.test(s)) return false;
@@ -288,7 +353,6 @@ export function isReadOnlyShellCommand(cmd) {
   if (/^(?:\/[^\s]+\/)?codex\s+(?:review\b|exec\b.*(?:-s|--sandbox)\s+read-only\b)/.test(s)) return true;
   if (/^(?:\/[^\s]+\/)?dsh\b.*--permission-mode\s+read-only\b/.test(s)) return true;
   if (/^(?:\/[^\s]+\/)?brain-coordinator\s+(?:status|context|lock-status|policy(?:\s+show)?)$/.test(s)) return true;
-  if (/^(?:\/[^\s]+\/)?dual-brain-pair\s+(?:status|--json|--help|-h)$/.test(s)) return true;
 
   return false;
 }

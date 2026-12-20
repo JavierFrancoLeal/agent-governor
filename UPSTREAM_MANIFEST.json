@@ -73,12 +73,13 @@
         "src/brain/radar.mjs",
         "src/brain/relay.mjs",
         "src/brain/symmetric.mjs",
+        "src/brain/task-ledger.mjs",
         "src/brain/cli.mjs"
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "fa68c49fa3c0ef111f1d410b8be35d24e1ceedb8f7a4fd578dd11683b9cb678c",
-      "bytes": 118628
+      "sha256": "2ba4a16bb7b914dbb5554529b860a9919ad50d8d5405b3deff3d56b19c41723e",
+      "bytes": 140585
     }
   ]
 }

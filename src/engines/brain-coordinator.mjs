@@ -39,6 +39,7 @@ export {
 
 export {
   classifyAdapterError,
+  detectCreditExhaustion,
   loadHealth,
   isCircuitOpen,
   recordSuccess,
@@ -46,6 +47,14 @@ export {
   resetAdapterHealth,
   summarizeHealth,
 } from "../brain/health.mjs";
+
+export {
+  TASK_LEDGER_SCHEMA_VERSION,
+  appendTaskEvent,
+  readTaskLedger,
+  verifyTaskLedgerChain,
+  summarizeTaskTimeline,
+} from "../brain/task-ledger.mjs";
 
 export { buildCapsule } from "../brain/capsule.mjs";
 export { checkBackpackBudget, DEFAULT_BUDGET } from "../brain/budget.mjs";

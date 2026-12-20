@@ -68,7 +68,7 @@ export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 
       err.errorClass = forcedClass || classifyAdapterError(msg);
       err.quotaExhausted = err.errorClass === 'QUOTA_EXHAUSTED';
       err.modelUnavailable = err.errorClass === 'MODEL_DEPRECATED';
-      err.failoverEligible = ['QUOTA_EXHAUSTED', 'OUTAGE_5XX', 'TIMEOUT', 'AUTH_ERROR', 'CORRUPT_OUTPUT'].includes(err.errorClass);
+      err.failoverEligible = ['QUOTA_EXHAUSTED', 'RATE_LIMIT', 'OUTAGE_5XX', 'TIMEOUT', 'AUTH_ERROR', 'CORRUPT_OUTPUT'].includes(err.errorClass);
       reject(err);
     };
 
@@ -281,9 +281,10 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       }),
     });
     if (res.status === 429) {
-      const err = new Error('Ember/OpenRouter rate limited (429)');
-      err.errorClass = 'QUOTA_EXHAUSTED';
-      err.quotaExhausted = true;
+      const body = await res.text().catch(() => '');
+      const err = new Error(`Ember/OpenRouter rate limited (429): ${body}`);
+      err.errorClass = classifyAdapterError(err.message);
+      err.quotaExhausted = err.errorClass === 'QUOTA_EXHAUSTED';
       err.failoverEligible = true;
       throw err;
     }
@@ -291,7 +292,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       const body = await res.text();
       const err = new Error(`Ember HTTP ${res.status}: ${body}`);
       err.errorClass = res.status >= 500 ? 'OUTAGE_5XX' : classifyAdapterError(err.message);
-      err.failoverEligible = ['OUTAGE_5XX', 'QUOTA_EXHAUSTED', 'AUTH_ERROR', 'TIMEOUT'].includes(err.errorClass);
+      err.failoverEligible = ['OUTAGE_5XX', 'QUOTA_EXHAUSTED', 'RATE_LIMIT', 'AUTH_ERROR', 'TIMEOUT'].includes(err.errorClass);
       throw err;
     }
     const data = await res.json();

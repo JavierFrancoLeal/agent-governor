@@ -70,6 +70,7 @@ const ENGINES = [
       "src/brain/radar.mjs",
       "src/brain/relay.mjs",
       "src/brain/symmetric.mjs",
+      "src/brain/task-ledger.mjs",
       "src/brain/cli.mjs",
     ],
     upstreamRepo: "https://github.com/JavierFrancoLeal/agent-governor",

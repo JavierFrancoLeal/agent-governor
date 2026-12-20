@@ -55,6 +55,7 @@ export const FAILURES_LOG_PATH = join(BRAIN_HOME, 'failures.jsonl');
 
 const COOLDOWN_MS = {
   QUOTA_EXHAUSTED: 15 * 60 * 1000,
+  RATE_LIMIT: 45 * 1000,
   AUTH_ERROR: 30 * 60 * 1000,
   OUTAGE_5XX: 3 * 60 * 1000,
   TIMEOUT: 2 * 60 * 1000,
@@ -63,13 +64,75 @@ const COOLDOWN_MS = {
   UNKNOWN: 60 * 1000,
 };
 
+const REFRESH_AT_RE =
+  /refresh(?:es)?\s+on\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)/i;
+const ANTIGRAVITY_CREDITS_RE = /need at least\s+\d+\s+ai\s+credits/i;
+const LIMIT_REACHED_RE =
+  /(?:usage|weekly|daily|monthly|5-?\s*hour)\s+(?:usage\s+)?(?:limit|allowance)\s+(?:has\s+been\s+|was\s+|is\s+)?(?:reached|hit|exceeded|exhausted)|(?:reached|hit|exceeded|exhausted)\s+(?:your\s+)?(?:weekly\s+|5-?\s*hour\s+|daily\s+|monthly\s+)?(?:usage\s+)?(?:limit|allowance)/i;
+const NEGATED_LIMIT_RE =
+  /(?:did\s+not|does\s+not|do\s+not|has\s+not|have\s+not|is\s+not|are\s+not|was\s+not|were\s+not|hasn'?t|haven'?t|didn'?t|isn'?t|aren'?t|wasn'?t|weren'?t)\s+(?:reach(?:ed)?|hit|exceed(?:ed)?|exhaust(?:ed)?)/i;
+const LONG_WINDOW_LIMIT_RE =
+  /(?:weekly|daily|monthly|5-?\s*hour)\s+(?:usage\s+)?(?:limit|allowance)\s+(?:has\s+been\s+|was\s+|is\s+)?(?:reached|hit|exceeded|exhausted)|(?:reached|hit|exceeded|exhausted)\s+(?:your\s+)?(?:weekly|5-?\s*hour|daily|monthly)\s+(?:usage\s+)?(?:limit|allowance)/i;
+const HARD_QUOTA_RE =
+  /need at least\s+\d+\s+ai\s+credits|(?:out of|no|insufficient)[ _]credits|credits?[ _]exhausted|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota/i;
+const GENERIC_QUOTA_RE =
+  /(?:out of|no|insufficient)[ _]credits|credits?[ _](?:exhausted|depleted)|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota|quota[ _](?:exhausted|exceeded|reached|depleted)|quota(?:\s+limit)?(?:\s+(?:has\s+been|was|is))?\s+(?:exhausted|exceeded|reached|hit|depleted)/i;
+const EXPLICIT_PER_WINDOW_RATE_RE =
+  /(?:per[ _](?:minute|second)|\/min\b|\/sec\b|\brpm\b)/i;
+const TRANSIENT_RATE_RE =
+  /(?:per[ _](?:minute|second|request|prompt)|\/min\b|\/sec\b|\brpm\b|resource[ _]exhausted)/i;
+const RETRY_HINT_RE =
+  /retry\s+(?:again\s+)?in\s+\d+\s*(?:ms|s\b|secs?|seconds?|m\b|mins?|minutes?)/i;
+
+function parseRefreshAt(raw) {
+  if (typeof raw !== 'string') return null;
+  const d = new Date(raw.trim().replace(' ', 'T'));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function detectCreditExhaustion(text, { provider = '' } = {}) {
+  const t = String(text || '');
+  if (!t.trim()) {
+    return Object.freeze({ exhausted: false, transient: false, provider, refreshAt: null, windowHint: null, matched: Object.freeze([]) });
+  }
+  const refreshM = REFRESH_AT_RE.exec(t);
+  const refreshAt = refreshM ? parseRefreshAt(refreshM[1]) : null;
+
+  const isHardQuota = (HARD_QUOTA_RE.test(t) || LONG_WINDOW_LIMIT_RE.test(t)) && !NEGATED_LIMIT_RE.test(t);
+  if (EXPLICIT_PER_WINDOW_RATE_RE.test(t) && !isHardQuota) {
+    return Object.freeze({ exhausted: false, transient: true, provider, refreshAt, windowHint: 'transient', matched: Object.freeze(['transient-rate-limit']) });
+  }
+
+  const matched = [];
+  if (ANTIGRAVITY_CREDITS_RE.test(t)) matched.push('antigravity-credits');
+  if (LIMIT_REACHED_RE.test(t) && !NEGATED_LIMIT_RE.test(t)) matched.push('limit-reached');
+  if (GENERIC_QUOTA_RE.test(t) && !NEGATED_LIMIT_RE.test(t)) matched.push('generic-quota');
+
+  if (matched.length > 0) {
+    const windowHint = /5-?\s*hour/i.test(t) ? '5h'
+      : /monthly/i.test(t) ? 'monthly'
+      : /daily/i.test(t) ? 'daily'
+      : /weekly/i.test(t) ? 'weekly'
+      : null;
+    return Object.freeze({ exhausted: true, transient: false, provider, refreshAt, windowHint, matched: Object.freeze(matched) });
+  }
+
+  if (TRANSIENT_RATE_RE.test(t) || RETRY_HINT_RE.test(t)) {
+    return Object.freeze({ exhausted: false, transient: true, provider, refreshAt, windowHint: 'transient', matched: Object.freeze(['transient-rate-limit']) });
+  }
+
+  return Object.freeze({ exhausted: false, transient: false, provider, refreshAt, windowHint: null, matched: Object.freeze([]) });
+}
+
 export function classifyAdapterError(message = '') {
   const m = String(message || '');
-  if (/\b(429|rate.?limit|quota|exhausted|insufficient_quota|no credits|credits? exhausted|overloaded)\b/i.test(m)) {
-    return 'QUOTA_EXHAUSTED';
-  }
   if (/\b(401|403|unauthorized|invalid.?api.?key|authentication failed|login required)\b/i.test(m)) {
     return 'AUTH_ERROR';
+  }
+  const credit = detectCreditExhaustion(m);
+  if (credit.exhausted) return 'QUOTA_EXHAUSTED';
+  if (TRANSIENT_RATE_RE.test(m) || /\b(429|rate.?limit|too many requests|overloaded)\b/i.test(m)) {
+    return 'RATE_LIMIT';
   }
   if (/\b(model_not_found|unknown model|invalid model|does not exist|deprecated|not supported)\b/i.test(m)) {
     return 'MODEL_DEPRECATED';
@@ -80,6 +143,7 @@ export function classifyAdapterError(message = '') {
   if (/\b(ETIMEDOUT|timed out|timeout|SIGTERM)\b/i.test(m)) {
     return 'TIMEOUT';
   }
+  if (credit.transient) return 'RATE_LIMIT';
   if (/\b(empty adapter response|empty ember response|invalid json|corrupt)\b/i.test(m)) {
     return 'CORRUPT_OUTPUT';
   }
@@ -165,10 +229,15 @@ export function recordFailure(
     cur.lastErrorAt = new Date(nowMs).toISOString();
     cur.reliabilityPrior = computePrior(cur.successes, cur.failures);
 
-    const baseCooldown = retryAfterMs ?? COOLDOWN_MS[errorClass] ?? COOLDOWN_MS.UNKNOWN;
-    if (baseCooldown > 0) {
-      const backoff = Math.min(baseCooldown * Math.pow(2, Math.max(0, cur.consecutiveFailures - 1)), 60 * 60 * 1000);
-      cur.circuitOpenUntil = new Date(nowMs + backoff).toISOString();
+    const creditInfo = errorClass === 'QUOTA_EXHAUSTED' ? detectCreditExhaustion(message, { provider: adapterId }) : null;
+    if (retryAfterMs === null && creditInfo?.refreshAt && creditInfo.refreshAt.getTime() > nowMs) {
+      cur.circuitOpenUntil = creditInfo.refreshAt.toISOString();
+    } else {
+      const baseCooldown = retryAfterMs ?? COOLDOWN_MS[errorClass] ?? COOLDOWN_MS.UNKNOWN;
+      if (baseCooldown > 0) {
+        const backoff = Math.min(baseCooldown * Math.pow(2, Math.max(0, cur.consecutiveFailures - 1)), 60 * 60 * 1000);
+        cur.circuitOpenUntil = new Date(nowMs + backoff).toISOString();
+      }
     }
     health.adapters[adapterId] = cur;
     saveHealth(health, healthPath);

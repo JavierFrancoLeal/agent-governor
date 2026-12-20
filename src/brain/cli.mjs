@@ -12,6 +12,7 @@ import {
   saveCheckpoint,
 } from './coordinator.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GLOBAL_POLICY_PATH, defaultPolicy, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
@@ -29,6 +30,42 @@ import {
   readDeviationsLedger,
 } from './symmetric.mjs';
 import { executeRelay } from './relay.mjs';
+import { appendTaskEvent } from './task-ledger.mjs';
+
+function extractAuditVerdict(output) {
+  const text = String(output || '');
+  const re = /(?:^|\n)\s*(?:\*{0,2})(?:VERDICT|VEREDICTO)(?:\*{0,2}):\s*(?:\*{0,2})\s*(PASS|APPROVE|APPROVED|APROBADO|OK|REJECT|RECHAZADO|BLOCK|BLOQUEADO|FAIL|FALLO|REQUEST_CHANGES|SOLICITAR\s+CAMBIOS|CAMBIOS\s+REQUERIDOS)(?:\*{0,2})\s*\.?\s*(?=\n|$)/gi;
+  const matches = [...text.matchAll(re)];
+  if (matches.length > 0) {
+    for (const m of matches) {
+      const raw = m[1].toUpperCase().replace(/\s+/g, '_');
+      if (!['PASS', 'APPROVE', 'APPROVED', 'APROBADO', 'OK'].includes(raw)) {
+        return 'REJECT';
+      }
+    }
+    if (/\[P[01]\]/i.test(text)) return 'BLOCK';
+    return 'PASS';
+  }
+  if (/\[P[01]\]/i.test(text)) return 'BLOCK';
+  return 'RECORDED';
+}
+
+function deriveTaskId({ explicit = '', prior = '', objective = '', task = '', revisionHash = '' } = {}) {
+  if (explicit) return String(explicit).trim();
+  if (prior) return String(prior).trim();
+  const seed = `${objective || ''}\n${task || ''}`.trim();
+  if (seed) return `task-${createHash('sha256').update(seed).digest('hex').slice(0, 12)}`;
+  if (revisionHash) return `rev-${String(revisionHash).slice(0, 12)}`;
+  return 'task-unknown';
+}
+
+function safeAppendTaskEvent(ledgerPath, event) {
+  try {
+    appendTaskEvent(ledgerPath, event);
+  } catch (err) {
+    process.stderr.write(`[agent-governor] task-ledger append warning: ${err?.message || String(err)}\n`);
+  }
+}
 
 const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save']);
 
@@ -479,18 +516,85 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         (recordedExecutorSpec
           ? inferFamilyFromModel(resolveModelForAdapter(recordedExecutorSpec, 'frontier').model, recordedExecutorSpec.family)
           : undefined);
-      saveCheckpoint(root, {
-        ...(priorCp || {}),
-        phase: 'audited',
-        isolation,
-        revision: auditedRevision,
-        executor: recordedExecutor,
-        executorFamily: recordedExecutorFamily,
-        auditor: res.id,
-        auditorFamily: res.spec.effectiveFamily || res.spec.family,
-        audit: res.output,
-        updatedAt: new Date().toISOString(),
+      const freshCpPath = join(dir, 'handoff.json');
+      const freshCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : priorCp;
+      const auditTaskId = deriveTaskId({
+        explicit: typeof flags['task-id'] === 'string' ? flags['task-id'] : '',
+        prior: freshCp?.revision === auditedRevision ? (freshCp?.taskId || '') : '',
+        revisionHash: auditedRevision,
       });
+      let ledgerRecorded = false;
+      let cpRelease = null;
+      try {
+        cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
+        const lockedCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp;
+        if (lockedCp?.phase !== 'executor-running' && revision(root) === auditedRevision) {
+          saveCheckpoint(root, {
+            ...(lockedCp || {}),
+            taskId: auditTaskId,
+            phase: 'audited',
+            isolation,
+            revision: auditedRevision,
+            executor: recordedExecutor,
+            executorFamily: recordedExecutorFamily,
+            auditor: res.id,
+            auditorFamily: res.spec.effectiveFamily || res.spec.family,
+            audit: res.output,
+            updatedAt: new Date().toISOString(),
+          });
+          if (lockedCp?.revision && lockedCp.revision !== auditedRevision) {
+            if (lockedCp.taskId && lockedCp.taskId !== auditTaskId) {
+              safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+                taskId: lockedCp.taskId,
+                worktree: root,
+                baseRevision: lockedCp.revision,
+                candidateHash: auditedRevision,
+                policyVersion: policy.version || 2,
+                actor: 'worktree',
+                family: '',
+                eventType: 'CANDIDATE_CHANGED',
+              });
+            }
+            safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+              taskId: auditTaskId,
+              worktree: root,
+              baseRevision: lockedCp.revision,
+              candidateHash: auditedRevision,
+              policyVersion: policy.version || 2,
+              actor: 'worktree',
+              family: '',
+              eventType: 'CANDIDATE_CHANGED',
+            });
+          }
+          safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+            taskId: auditTaskId,
+            worktree: root,
+            candidateHash: auditedRevision,
+            policyVersion: policy.version || 2,
+            actor: res.id,
+            family: res.spec.effectiveFamily || res.spec.family || '',
+            eventType: 'AUDIT_VERDICT',
+            verdict: extractAuditVerdict(res.output),
+          });
+          ledgerRecorded = true;
+        }
+      } catch {
+        // Another writer or parallel audit holds writer.lock; still persist AUDIT_VERDICT via withLedgerLock if revision unchanged.
+      } finally {
+        if (cpRelease) cpRelease();
+      }
+      if (!ledgerRecorded && revision(root) === auditedRevision) {
+        safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+          taskId: auditTaskId,
+          worktree: root,
+          candidateHash: auditedRevision,
+          policyVersion: policy.version || 2,
+          actor: res.id,
+          family: res.spec.effectiveFamily || res.spec.family || '',
+          eventType: 'AUDIT_VERDICT',
+          verdict: extractAuditVerdict(res.output),
+        });
+      }
       console.log(
         JSON.stringify(
           { auditor: res.id, family: res.spec.effectiveFamily || res.spec.family, isolation, revision: auditedRevision, audit: res.output },
@@ -600,7 +704,16 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const prior = context.checkpoint;
     const objective = context.native?.objective || prior?.objective || task;
     const packet = { ...context, task };
+    const sameTaskIdentity = Boolean(prior?.taskId && prior?.task === task && prior?.objective === objective);
+    const taskId = deriveTaskId({
+      explicit: typeof flags['task-id'] === 'string' ? flags['task-id'] : '',
+      prior: sameTaskIdentity ? prior.taskId : '',
+      objective,
+      task,
+      revisionHash: context.head,
+    });
     const checkpoint = {
+      taskId,
       objective,
       task,
       transferred,
@@ -612,6 +725,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       prior?.phase === 'awaiting-audit' &&
       prior.task === task &&
       prior.objective === objective &&
+      (!prior.taskId || prior.taskId === taskId) &&
       prior.revision === revision(root);
 
     let report = samePendingReview ? prior.report : null;
@@ -652,12 +766,25 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       report = execRes.output;
       activeExecutor = execRes.id;
       const activeExecutorFamily = execRes.spec.effectiveFamily || execRes.spec.family;
+      const producedRevision = revision(root);
+      safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+        taskId,
+        worktree: root,
+        baseRevision: context.head || '',
+        candidateHash: producedRevision,
+        writerEpoch: release.writerEpoch || 0,
+        policyVersion: policy.version || 2,
+        actor: activeExecutor,
+        family: activeExecutorFamily || '',
+        eventType: 'EXECUTE',
+        decision: 'allow',
+      });
       saveCheckpoint(root, {
         ...checkpoint,
         executor: activeExecutor,
         executorFamily: activeExecutorFamily,
         phase: 'awaiting-audit',
-        revision: revision(root),
+        revision: producedRevision,
         report,
       });
     }
@@ -710,6 +837,18 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         revision: auditedRevision,
         report,
         audit: auditRes.output,
+      });
+      safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
+        taskId,
+        worktree: root,
+        baseRevision: context.head || '',
+        candidateHash: auditedRevision,
+        writerEpoch: finalizeRelease.writerEpoch || 0,
+        policyVersion: policy.version || 2,
+        actor: auditRes.id,
+        family: auditRes.spec.effectiveFamily || auditRes.spec.family || '',
+        eventType: 'AUDIT_VERDICT',
+        verdict: extractAuditVerdict(auditRes.output),
       });
       if (transferred) finishHandoff(context, currentOwner);
     } finally {

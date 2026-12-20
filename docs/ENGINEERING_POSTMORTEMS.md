@@ -11,6 +11,9 @@ tags:
   - symmetric-council
   - brain-relay
   - verifier-quorum
+  - governance-hooks
+  - fase0-regulators
+  - credit-failover
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -51,6 +54,21 @@ tags:
   - The Stop guard used the most recent audit step across all providers. A repeated review by one family could therefore clear a code edit even when the operator required two independent families.
   - The guard now counts distinct active families after the latest code edit. A different family's outage permits one fresh review. Council vetoes invalidate earlier approvals even if another participant fails.
   - The regression tests in `test/brain-coordinator.test.mjs` cover policy persistence and migration. Antigravity's `test-brain-coordinator-hooks.mjs` covers duplicate families, partial councils, vetoes and outages.
+
+- **CASE-009** `[verifier-quorum, symmetric-council]` · `2026-12-15` · `status: compiled`
+  - A single recent approval, an outage or a claimed identity in model output could satisfy a gate while another review covered a different worktree or used a reflex model.
+  - Both guards now check each adapter's policy family, target root, revision and mutation order. A strict pin adds a required participant. Outages leave the configured minimum unchanged, superseding the exception in CASE-008.
+  - The hook suite exercises spoofed attribution, mixed roots, reflex councils and Git operations with one and two qualifying families.
+
+- **CASE-010** `[governance-hooks]` · `2026-12-15` · `status: compiled`
+  - The tracker credited a function definition containing an auditor command. The command guard allowed direct hook execution, and quorum evaluation assumed a Google writer.
+  - Audit parsing now rejects shell shadowing. The guard restricts direct module references to inspection, and votes exclude the configured writer family.
+  - The F1–F3 cases in `test-brain-coordinator-hooks.mjs` cover all three failures and legitimate bare commands.
+
+- **CASE-011** `[fase0-regulators, verifier-quorum, credit-failover]` · `2026-12-20` · `status: compiled`
+  - **Root Cause:** Legacy dual-brain scalar `prevProAudit` penalized the mandatory 2nd independent family audit as `overprovisionedProAudits`, raw-string `>` / `.dsh` regexes caused read-only false positives, credit classification diverged from `trasunto-dev-harness`, and no chronological per-task ledger existed.
+  - **Permanent Fix:** Updated `brain-coordinator-tracker.mjs` to credit newly required quorum families without overprovisioning penalties, made `isReadOnlyShellCommand` and `commit-guard` quote-aware, unified `RATE_LIMIT` vs `QUOTA_EXHAUSTED` + `refreshAt` + `AUTH_ERROR` precedence in `src/brain/health.mjs`, and added hash-chained `src/brain/task-ledger.mjs` + monotonic `writerEpoch` wired into `src/brain/cli.mjs`.
+  - **Executable Oracle:** `test/fase0-regulators.test.mjs` (`30/30` repo tests + `41/41` hook tests + `agent-governor check: PASS`).
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->
