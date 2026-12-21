@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +73,16 @@ test('Fase 0.1 — Unified credit classifier distinguishes transient rate limits
   // Negated claim is NOT exhaustion
   assert.equal(detectCreditExhaustion('You did not reach your weekly usage limit yet.').exhausted, false);
   assert.notEqual(classifyAdapterError('You did not reach your weekly usage limit yet.'), 'QUOTA_EXHAUSTED');
+
+  // Clause-scoped negation: negation in one clause must NOT hide hard quota in another clause
+  assert.equal(
+    classifyAdapterError('We did not hit the RPM limit; weekly usage limit reached.'),
+    'QUOTA_EXHAUSTED',
+  );
+  assert.equal(
+    classifyAdapterError('You did not exceed per-minute limits, but your monthly usage limit was exceeded.'),
+    'QUOTA_EXHAUSTED',
+  );
 
   // Timeout with retry-in hint must remain TIMEOUT (not reclassified as RATE_LIMIT)
   assert.equal(classifyAdapterError('request timed out, retry in 5 seconds'), 'TIMEOUT');
@@ -428,11 +438,92 @@ test('Fase 0.5 — Chronological task ledger is hash-chained, tamper-evident, an
     assert.deepEqual(summary.verifiedFamilies.sort(), ['deepseek', 'openai']);
     assert.equal(summary.gateDenials, 0);
 
+    // Non-monotonic writerEpoch MUST be rejected fail-closed
+    appendTaskEvent(ledgerPath, {
+      taskId: 'TASK-001',
+      worktree: repo,
+      baseRevision: rev,
+      candidateHash: rev,
+      writerEpoch: 3,
+      actor: 'codex',
+      family: 'openai',
+      eventType: 'EXECUTE',
+    });
+    // Omitted writerEpoch on read-only AUDIT_VERDICT inherits current task epoch (never dropped)
+    const inheritedEvent = appendTaskEvent(ledgerPath, {
+      taskId: 'TASK-001',
+      worktree: repo,
+      baseRevision: rev,
+      candidateHash: rev,
+      actor: 'mistral-vibe',
+      family: 'mistral',
+      eventType: 'AUDIT_VERDICT',
+      verdict: 'PASS',
+    });
+    assert.equal(inheritedEvent.writerEpoch, 3);
+
+    assert.throws(
+      () =>
+        appendTaskEvent(ledgerPath, {
+          taskId: 'TASK-001',
+          worktree: repo,
+          baseRevision: rev,
+          candidateHash: rev,
+          writerEpoch: 2,
+          actor: 'antigravity',
+          family: 'google',
+          eventType: 'EXECUTE',
+        }),
+      /STALE_WRITER_EPOCH/,
+    );
+
+    // Generic decision='continue' must not inflate gateDenials; deny/force_ask/STOP_GATE+continue do
+    const decisionSummary = summarizeTaskTimeline([
+      { eventType: 'EVENT', decision: 'continue' },
+      { eventType: 'STOP_GATE', decision: 'continue' },
+      { eventType: 'COMMIT_GUARD', decision: 'deny' },
+    ]);
+    assert.equal(decisionSummary.gateDenials, 2);
+
+    // Health lock must reclaim dead-PID stale lock, never live-PID lock
+    const healthDir = mkdtempSync(join(tmpdir(), 'ag-hlock-'));
+    try {
+      const hp = join(healthDir, 'health.json');
+      const fp = join(healthDir, 'failures.jsonl');
+      const lockDir = `${hp}.lock`;
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.dead-token'), JSON.stringify({ pid: 999999999, token: 'dead-token' }));
+      const old = new Date(Date.now() - 10_000);
+      utimesSync(lockDir, old, old);
+      const reclaimedRes = recordFailure('codex', '429 rate limit per minute', { healthPath: hp, failuresLogPath: fp });
+      assert.equal(reclaimedRes.errorClass, 'RATE_LIMIT');
+
+      // Live PID lock > 5s old must NOT be stolen
+      mkdirSync(lockDir, { mode: 0o700 });
+      writeFileSync(join(lockDir, 'owner.live-token'), JSON.stringify({ pid: process.pid, token: 'live-token' }));
+      utimesSync(lockDir, old, old);
+      assert.throws(
+        () => recordFailure('codex', '429 rate limit per minute', { healthPath: hp, failuresLogPath: fp }),
+        /Timed out waiting for health lock/,
+      );
+      rmSync(lockDir, { recursive: true, force: true });
+    } finally {
+      rmSync(healthDir, { recursive: true, force: true });
+    }
+
     // Tampering a single character breaks hash chain verification
     const raw = readFileSync(ledgerPath, 'utf8');
     writeFileSync(ledgerPath, raw.replace('"PASS"', '"REJECT"'), 'utf8');
     const tampered = verifyTaskLedgerChain(ledgerPath);
     assert.equal(tampered.valid, false);
+    assert.throws(
+      () => {
+        const corruptPath = join(repo, '.git', 'brain-coordinator', 'corrupt-tail.jsonl');
+        writeFileSync(corruptPath, '{not-valid-json\n', 'utf8');
+        appendTaskEvent(corruptPath, { taskId: 'TASK-001', writerEpoch: 1 });
+      },
+      /LEDGER_CORRUPT_TAIL/,
+    );
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

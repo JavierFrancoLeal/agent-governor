@@ -7,7 +7,7 @@
  * @golden-test verifyTaskLedgerChain(ledgerPath).valid -> true
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -20,50 +20,89 @@ function sleepSync(ms) {
   Atomics.wait(arr, 0, 0, ms);
 }
 
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 function withLedgerLock(ledgerPath, fn) {
   mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const lockDir = `${ledgerPath}.lock`;
-  const reclaimDir = `${ledgerPath}.reclaim`;
-  const ownerFile = join(lockDir, 'owner');
   const token = randomUUID();
+  const ownerName = `owner.${token}`;
+  const ownerFile = join(lockDir, ownerName);
+  const tmpOwner = `${ledgerPath}.owner.${token}`;
   const deadline = Date.now() + 2000;
   let locked = false;
   while (Date.now() < deadline) {
     try {
       mkdirSync(lockDir, { mode: 0o700 });
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token }), { mode: 0o600, flag: 'wx' });
+      const dirIno = statSync(lockDir).ino;
+      writeFileSync(tmpOwner, JSON.stringify({ pid: process.pid, token }), { mode: 0o600, flag: 'wx' });
+      try {
+        renameSync(tmpOwner, ownerFile);
+      } catch (renameErr) {
+        try { unlinkSync(tmpOwner); } catch {}
+        throw renameErr;
+      }
+      const curEntries = readdirSync(lockDir);
+      if (statSync(lockDir).ino !== dirIno || curEntries.length !== 1 || curEntries[0] !== ownerName) {
+        try { unlinkSync(ownerFile); } catch {}
+        sleepSync(8);
+        continue;
+      }
       locked = true;
       break;
     } catch (err) {
+      try { unlinkSync(tmpOwner); } catch {}
+      if (err.code === 'ENOENT') {
+        sleepSync(8);
+        continue;
+      }
       if (err.code !== 'EEXIST') throw err;
       try {
         if (Date.now() - statSync(lockDir).mtimeMs > 5000) {
-          let reclaimed = false;
-          try {
-            mkdirSync(reclaimDir, { mode: 0o700 });
-            try {
-              if (existsSync(lockDir) && Date.now() - statSync(lockDir).mtimeMs > 5000) {
-                let alive = false;
-                try {
-                  const meta = JSON.parse(readFileSync(ownerFile, 'utf8'));
-                  if (Number.isSafeInteger(meta?.pid) && meta.pid > 0) {
-                    process.kill(meta.pid, 0);
-                    alive = true;
-                  }
-                } catch {}
-                if (!alive) {
-                  const staleDir = `${lockDir}.stale.${randomUUID()}`;
-                  renameSync(lockDir, staleDir);
-                  try { unlinkSync(join(staleDir, 'owner')); } catch {}
-                  try { rmdirSync(staleDir); } catch {}
-                  reclaimed = true;
-                }
+          const entries = readdirSync(lockDir);
+          if (entries.length === 0) {
+            try { rmdirSync(lockDir); continue; } catch {}
+          } else {
+            let anyAlive = false;
+            const deadFiles = [];
+            for (const name of entries) {
+              const p = join(lockDir, name);
+              let raw;
+              try {
+                raw = readFileSync(p, 'utf8');
+              } catch (readErr) {
+                if (readErr?.code !== 'ENOENT') anyAlive = true;
+                continue;
               }
-            } finally {
-              try { rmdirSync(reclaimDir); } catch {}
+              try {
+                const meta = JSON.parse(raw);
+                if (isPidAlive(meta?.pid)) {
+                  anyAlive = true;
+                } else {
+                  deadFiles.push(p);
+                }
+              } catch {
+                deadFiles.push(p);
+              }
             }
-          } catch {}
-          if (reclaimed) continue;
+            if (!anyAlive && deadFiles.length > 0) {
+              let removedAny = false;
+              for (const p of deadFiles) {
+                try { unlinkSync(p); removedAny = true; } catch {}
+              }
+              if (removedAny) {
+                try { rmdirSync(lockDir); continue; } catch {}
+              }
+            }
+          }
         }
       } catch {}
       sleepSync(8);
@@ -73,13 +112,8 @@ function withLedgerLock(ledgerPath, fn) {
   try {
     return fn();
   } finally {
-    try {
-      const meta = JSON.parse(readFileSync(ownerFile, 'utf8'));
-      if (meta?.token === token) {
-        try { unlinkSync(ownerFile); } catch {}
-        try { rmdirSync(lockDir); } catch {}
-      }
-    } catch {}
+    try { unlinkSync(ownerFile); } catch {}
+    try { rmdirSync(lockDir); } catch {}
   }
 }
 
@@ -109,7 +143,7 @@ export function appendTaskEvent(
     worktree = '',
     baseRevision = '',
     candidateHash = '',
-    writerEpoch = 0,
+    writerEpoch = undefined,
     policyVersion = 2,
     actor = '',
     family = '',
@@ -125,12 +159,44 @@ export function appendTaskEvent(
   if (!ledgerPath) throw new Error('ledgerPath is required');
   return withLedgerLock(ledgerPath, () => {
     const lines = readRawLines(ledgerPath);
+    const normalizedTaskId = String(taskId || '');
+    const hasExplicitEpoch = writerEpoch !== undefined && writerEpoch !== null;
     let prevHash = GENESIS_HASH;
     let seq = 1;
+    let prevMaxEpoch = 0;
     if (lines.length > 0) {
-      const last = JSON.parse(lines[lines.length - 1]);
-      prevHash = typeof last.entryHash === 'string' ? last.entryHash : GENESIS_HASH;
+      let last;
+      try {
+        last = JSON.parse(lines[lines.length - 1]);
+      } catch {
+        throw new Error('LEDGER_CORRUPT_TAIL:invalid_json');
+      }
+      if (!last || typeof last !== 'object' || Array.isArray(last) || typeof last.entryHash !== 'string' || !last.entryHash) {
+        throw new Error('LEDGER_CORRUPT_TAIL:missing_entry_hash');
+      }
+      prevHash = last.entryHash;
       seq = Number.isFinite(last.seq) ? last.seq + 1 : lines.length + 1;
+
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line);
+          if (!parsed || typeof parsed !== 'object') continue;
+          if (!normalizedTaskId || parsed.taskId === normalizedTaskId) {
+            if (Number.isFinite(parsed.writerEpoch) && parsed.writerEpoch > prevMaxEpoch) {
+              prevMaxEpoch = parsed.writerEpoch;
+            }
+          }
+        } catch {
+          // Corrupt earlier lines are surfaced by verifyTaskLedgerChain
+        }
+      }
+    }
+
+    const normalizedEpoch = hasExplicitEpoch
+      ? (Number.isFinite(writerEpoch) ? writerEpoch : 0)
+      : prevMaxEpoch;
+    if (hasExplicitEpoch && normalizedEpoch < prevMaxEpoch) {
+      throw new Error(`STALE_WRITER_EPOCH:expected>=${prevMaxEpoch},got=${normalizedEpoch}`);
     }
 
     const body = {
@@ -138,11 +204,11 @@ export function appendTaskEvent(
       seq,
       timestamp: String(timestamp),
       prevHash,
-      taskId: String(taskId || ''),
+      taskId: normalizedTaskId,
       worktree: String(worktree || ''),
       baseRevision: String(baseRevision || ''),
       candidateHash: String(candidateHash || ''),
-      writerEpoch: Number.isFinite(writerEpoch) ? writerEpoch : 0,
+      writerEpoch: normalizedEpoch,
       policyVersion: Number.isFinite(policyVersion) ? policyVersion : 2,
       actor: String(actor || ''),
       family: String(family || ''),
@@ -225,7 +291,7 @@ export function summarizeTaskTimeline(entries = []) {
     }
     if (Number.isFinite(e.writerEpoch) && e.writerEpoch > maxWriterEpoch) maxWriterEpoch = e.writerEpoch;
     if (e.eventType === 'EXECUTE' && e.actor) writers.add(e.actor);
-    if (e.decision === 'deny' || e.decision === 'force_ask' || e.decision === 'continue') gateDenials += 1;
+    if (e.decision === 'deny' || e.decision === 'force_ask' || (e.decision === 'continue' && e.eventType === 'STOP_GATE')) gateDenials += 1;
     if (e.eventType === 'REWORK' || /^(?:REJECT|BLOCK|FAIL|REQUEST_CHANGES)$/i.test(String(e.verdict || ''))) reworks += 1;
     if (e.eventType === 'CLOSE' || e.eventType === 'ACCEPT') closed = true;
   }

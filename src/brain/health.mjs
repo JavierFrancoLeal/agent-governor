@@ -1,6 +1,6 @@
 // Antifragile health ledger, persistent circuit-breaker, reliability priors,
 // and append-only failure journal (2x recurrence -> promote to deterministic 3R test/gate).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -10,22 +10,89 @@ function sleepSync(ms) {
   Atomics.wait(arr, 0, 0, ms);
 }
 
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 function withHealthLock(healthPath, fn) {
   mkdirSync(dirname(healthPath), { recursive: true, mode: 0o700 });
   const lockDir = `${healthPath}.lock`;
-  const deadline = Date.now() + 1500;
+  const token = randomUUID();
+  const ownerName = `owner.${token}`;
+  const ownerFile = join(lockDir, ownerName);
+  const tmpOwner = `${healthPath}.owner.${token}`;
+  const deadline = Date.now() + 2000;
   let locked = false;
   while (Date.now() < deadline) {
     try {
       mkdirSync(lockDir, { mode: 0o700 });
+      const dirIno = statSync(lockDir).ino;
+      writeFileSync(tmpOwner, JSON.stringify({ pid: process.pid, token }), { mode: 0o600, flag: 'wx' });
+      try {
+        renameSync(tmpOwner, ownerFile);
+      } catch (renameErr) {
+        try { unlinkSync(tmpOwner); } catch {}
+        throw renameErr;
+      }
+      const curEntries = readdirSync(lockDir);
+      if (statSync(lockDir).ino !== dirIno || curEntries.length !== 1 || curEntries[0] !== ownerName) {
+        try { unlinkSync(ownerFile); } catch {}
+        sleepSync(8);
+        continue;
+      }
       locked = true;
       break;
     } catch (err) {
+      try { unlinkSync(tmpOwner); } catch {}
+      if (err.code === 'ENOENT') {
+        sleepSync(8);
+        continue;
+      }
       if (err.code !== 'EEXIST') throw err;
       try {
         if (Date.now() - statSync(lockDir).mtimeMs > 5000) {
-          rmdirSync(lockDir);
-          continue;
+          const entries = readdirSync(lockDir);
+          if (entries.length === 0) {
+            try { rmdirSync(lockDir); continue; } catch {}
+          } else {
+            let anyAlive = false;
+            const deadFiles = [];
+            for (const name of entries) {
+              const p = join(lockDir, name);
+              let raw;
+              try {
+                raw = readFileSync(p, 'utf8');
+              } catch (readErr) {
+                if (readErr?.code !== 'ENOENT') anyAlive = true;
+                continue;
+              }
+              try {
+                const meta = JSON.parse(raw);
+                if (isPidAlive(meta?.pid)) {
+                  anyAlive = true;
+                } else {
+                  deadFiles.push(p);
+                }
+              } catch {
+                deadFiles.push(p);
+              }
+            }
+            if (!anyAlive && deadFiles.length > 0) {
+              let removedAny = false;
+              for (const p of deadFiles) {
+                try { unlinkSync(p); removedAny = true; } catch {}
+              }
+              if (removedAny) {
+                try { rmdirSync(lockDir); continue; } catch {}
+              }
+            }
+          }
         }
       } catch {}
       sleepSync(8);
@@ -35,6 +102,7 @@ function withHealthLock(healthPath, fn) {
   try {
     return fn();
   } finally {
+    try { unlinkSync(ownerFile); } catch {}
     try { rmdirSync(lockDir); } catch {}
   }
 }
@@ -90,6 +158,15 @@ function parseRefreshAt(raw) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+function hasNonNegatedMatch(text, re) {
+  const clauses = String(text || '')
+    .split(/(?:[.;!\n]+|\s*,\s*(?:but|however|yet)\b)/i)
+    .map(c => c.trim())
+    .filter(Boolean);
+  if (clauses.length === 0) return false;
+  return clauses.some(c => re.test(c) && !NEGATED_LIMIT_RE.test(c));
+}
+
 export function detectCreditExhaustion(text, { provider = '' } = {}) {
   const t = String(text || '');
   if (!t.trim()) {
@@ -98,15 +175,15 @@ export function detectCreditExhaustion(text, { provider = '' } = {}) {
   const refreshM = REFRESH_AT_RE.exec(t);
   const refreshAt = refreshM ? parseRefreshAt(refreshM[1]) : null;
 
-  const isHardQuota = (HARD_QUOTA_RE.test(t) || LONG_WINDOW_LIMIT_RE.test(t)) && !NEGATED_LIMIT_RE.test(t);
+  const isHardQuota = hasNonNegatedMatch(t, HARD_QUOTA_RE) || hasNonNegatedMatch(t, LONG_WINDOW_LIMIT_RE);
   if (EXPLICIT_PER_WINDOW_RATE_RE.test(t) && !isHardQuota) {
     return Object.freeze({ exhausted: false, transient: true, provider, refreshAt, windowHint: 'transient', matched: Object.freeze(['transient-rate-limit']) });
   }
 
   const matched = [];
   if (ANTIGRAVITY_CREDITS_RE.test(t)) matched.push('antigravity-credits');
-  if (LIMIT_REACHED_RE.test(t) && !NEGATED_LIMIT_RE.test(t)) matched.push('limit-reached');
-  if (GENERIC_QUOTA_RE.test(t) && !NEGATED_LIMIT_RE.test(t)) matched.push('generic-quota');
+  if (hasNonNegatedMatch(t, LIMIT_REACHED_RE)) matched.push('limit-reached');
+  if (hasNonNegatedMatch(t, GENERIC_QUOTA_RE)) matched.push('generic-quota');
 
   if (matched.length > 0) {
     const windowHint = /5-?\s*hour/i.test(t) ? '5h'
@@ -281,14 +358,16 @@ export function countFailurePatterns(failuresLogPath = FAILURES_LOG_PATH) {
 }
 
 export function resetAdapterHealth(adapterId, { healthPath = HEALTH_PATH } = {}) {
-  const health = loadHealth(healthPath);
-  if (adapterId === 'all') {
-    health.adapters = {};
-  } else {
-    delete health.adapters[adapterId];
-  }
-  saveHealth(health, healthPath);
-  return health;
+  return withHealthLock(healthPath, () => {
+    const health = loadHealth(healthPath);
+    if (adapterId === 'all') {
+      health.adapters = {};
+    } else {
+      delete health.adapters[adapterId];
+    }
+    saveHealth(health, healthPath);
+    return health;
+  });
 }
 
 export function summarizeHealth({ healthPath = HEALTH_PATH, failuresLogPath = FAILURES_LOG_PATH, nowMs = Date.now() } = {}) {
