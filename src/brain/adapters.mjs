@@ -2,9 +2,10 @@
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { resolveModelForAdapter } from './models.mjs';
 import { classifyAdapterError, resolveGovernorHome } from './health.mjs';
 
@@ -28,10 +29,13 @@ function resolveDshOverlay(filename) {
 export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve, reject) => {
     const MAX_BUFFER = 16 * 1024 * 1024;
+    const rawDepth = String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
+    const baseDepth = rawDepth === '' ? 0 : Number(rawDepth);
+    const nextDepth = Number.isFinite(baseDepth) && baseDepth >= 0 ? baseDepth + 1 : 1;
     const child = spawn(bin, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env, BRAIN_AUDITOR_DEPTH: String(nextDepth) },
     });
 
     const stdoutChunks = [];
@@ -154,6 +158,8 @@ export function isAdapterAvailable(adapterId, spec) {
       return Boolean(localBin('agy'));
     case 'claude':
       return Boolean(localBin('claude'));
+    case 'vibe':
+      return Boolean(localBin('vibe'));
     case 'ember':
       return Boolean(process.env.OPENROUTER_API_KEY || process.env.EMBER_API_KEY);
     default:
@@ -163,6 +169,11 @@ export function isAdapterAvailable(adapterId, spec) {
 
 export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
   if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
+  const rawDepth = String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
+  const currentDepth = rawDepth === '' ? 0 : Number(rawDepth);
+  if (mode !== 'execute' && (rawDepth !== '' && (!Number.isFinite(currentDepth) || currentDepth >= 1))) {
+    throw new Error(`RECURSIVE_AUDITOR_BLOCKED: nested read-only auditor invocation forbidden (depth=${rawDepth})`);
+  }
   if (mode === 'execute' && !spec.capabilities?.write) {
     throw new Error(`Adapter ${adapterId} is read-only and cannot execute writes`);
   }
@@ -263,6 +274,40 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });
+  }
+
+  if (spec.app === 'vibe') {
+    const bin = localBin('vibe');
+    if (!bin) throw new Error('vibe binary not found');
+    if (mode === 'execute') {
+      throw new Error('Mistral Vibe adapter is read-only in Brain Coordinator');
+    }
+    const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
+    writeFileSync(tmpPrompt, String(prompt || ''), { encoding: 'utf8', mode: 0o600 });
+    const args = [
+      '--output',
+      'text',
+      '--approval-policy',
+      'ask',
+      '--enabled-tools',
+      'read_file',
+      '--workdir',
+      root,
+      '--prompt-file',
+      tmpPrompt,
+    ];
+    if (resolved.tier === 'reflex') args.push('--thinking', 'low');
+    if (resolved.model) args.push('--model', resolved.model);
+    try {
+      return await runSubprocess(bin, args, {
+        cwd: root,
+        env: {
+          DUAL_BRAIN_ORIGIN: 'mistral-vibe',
+        },
+      });
+    } finally {
+      try { unlinkSync(tmpPrompt); } catch {}
+    }
   }
 
   if (spec.app === 'ember') {

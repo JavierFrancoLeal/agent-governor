@@ -255,6 +255,70 @@ export function runGovernorCheck({
     };
   }
 
+  // Deterministic Backup Drive Manifest freshness oracle (0 tokens)
+  const backupManifestPath = path.join(resolvedRoot, "docs", "BACKUP_GDRIVE_MANIFEST.json");
+  if (fs.existsSync(backupManifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(backupManifestPath, "utf8"));
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+        throw new Error("BACKUP_GDRIVE_MANIFEST.json must be a JSON object");
+      }
+      const lastSyncMs = Date.parse(
+        String(manifest.lastSyncedAt || manifest.updatedAt || manifest.lastBackupDate || ""),
+      );
+      const rawEntries = Array.isArray(manifest.files)
+        ? manifest.files.map((item) => (typeof item === "string" ? item : item?.localPath || item?.path || ""))
+        : manifest.syncedFiles && typeof manifest.syncedFiles === "object" && !Array.isArray(manifest.syncedFiles)
+          ? Object.entries(manifest.syncedFiles).map(([key, val]) =>
+              typeof val === "object" && val && (val.localPath || val.path) ? String(val.localPath || val.path) : key,
+            )
+          : null;
+      if (!rawEntries || rawEntries.length === 0) {
+        gates["backup-manifest"] = { verdict: "WARN", reason: "empty-or-missing-files-list" };
+        allFindings.push({
+          oracle: "backup-manifest",
+          severity: "WARN",
+          message: "BACKUP_GDRIVE_MANIFEST.json has no valid non-empty files/syncedFiles list",
+        });
+      } else {
+        const staleFiles = [];
+        const missingFiles = [];
+        for (const rel of rawEntries) {
+          const trimmed = String(rel || "").trim();
+          if (!trimmed) {
+            missingFiles.push("(empty)");
+            continue;
+          }
+          const abs = path.resolve(resolvedRoot, trimmed);
+          if (!abs.startsWith(resolvedRoot + path.sep) || !fs.existsSync(abs)) {
+            missingFiles.push(trimmed);
+            continue;
+          }
+          if (!Number.isFinite(lastSyncMs) || fs.statSync(abs).mtimeMs > lastSyncMs) {
+            staleFiles.push(trimmed);
+          }
+        }
+        if (staleFiles.length > 0 || missingFiles.length > 0) {
+          gates["backup-manifest"] = { verdict: "WARN", staleFiles, missingFiles };
+          allFindings.push({
+            oracle: "backup-manifest",
+            severity: "WARN",
+            message: `BACKUP_GDRIVE_MANIFEST.json drift: ${staleFiles.length} unsynced, ${missingFiles.length} missing`,
+          });
+        } else {
+          gates["backup-manifest"] = { verdict: "PASS", checkedFiles: rawEntries.length };
+        }
+      }
+    } catch (err) {
+      gates["backup-manifest"] = { verdict: "BLOCK", error: String(err?.message || err) };
+      allFindings.push({
+        oracle: "backup-manifest",
+        severity: "BLOCK",
+        message: `Corrupt docs/BACKUP_GDRIVE_MANIFEST.json: ${String(err?.message || err)}`,
+      });
+    }
+  }
+
   const gateVerdicts = Object.values(gates).map((g) => g.verdict);
   const overallVerdict = gateVerdicts.includes("BLOCK")
     ? "BLOCK"

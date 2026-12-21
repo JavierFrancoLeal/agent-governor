@@ -120,6 +120,10 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
     return { model: null, tier, source: 'account-default' };
   }
 
+  if (spec.app === 'vibe') {
+    return { model: null, tier, source: 'vibe-cli-default' };
+  }
+
   if (spec.app === 'ember') {
     return {
       model: process.env.EMBER_MODEL || 'meta-llama/ember',
