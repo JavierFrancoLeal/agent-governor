@@ -4,8 +4,8 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-success.svg)](./package.json)
 [![Local-First](https://img.shields.io/badge/Telemetry-0%20%28127.0.0.1%20Only%29-0f172a.svg)](./GOVERNANCE_AND_GUARDRAILS.md)
 
-**Watt's Deterministic Governor & Multi-Brain Coordinator for AI Coding Agents — field-verified daily on Google Antigravity (Gemini), OpenAI Codex CLI, and DeepSeek Harness (DSH), with experimental adapter scaffolds for other MCP/hook hosts.**  
-*By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto**) · `v1.1.0` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
+**Watt's Deterministic Governor & Multi-Brain Coordinator for AI Coding Agents — field-verified daily on Google Antigravity (Gemini), OpenAI Codex CLI, DeepSeek Harness (DSH), and Mistral Vibe (`$0` CLI), with experimental adapter scaffolds for other MCP/hook hosts.**
+*By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto**) · `v1.1.1` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
 
 ---
 
@@ -81,6 +81,7 @@ We separate platforms we run in daily production from adapter scaffolds that onl
 | **Google Antigravity (Gemini)** | **Battle-Tested in Daily Production** | Native `plugin.json`, `hooks.json`, `MCP stdio`, and `brain budget` / session hygiene hooks. |
 | **OpenAI Codex CLI** | **Battle-Tested in Daily Production** | Headless read-only `codex exec` cross-family audits, `MCP stdio`, and dynamic capability tiers. |
 | **DeepSeek Harness (DSH)** | **Battle-Tested in Daily Production** | `dsh --profile headless --permission-mode read-only`, `MCP stdio`, failover & arbiter workflows. |
+| **Mistral Vibe (`vibe` CLI)** | **Battle-Tested in Daily Production** | Zero-cost (`$0`) read-only sovereign verifier (`--approval-policy ask --enabled-tools read_file`) for 2-family quorum alongside Codex/DSH. |
 | **Node.js `>= 18` CLI & POSIX Git Hooks** | **Battle-Tested in Daily Production** | Zero external dependencies; verified on macOS and GitHub Actions CI. |
 | **Claude Code / Cowork, Gemini CLI, Cursor, Windsurf, VS Code Copilot, Cline / Roo, Ember (OpenRouter)** | **Experimental / Untested in Live Production** | Adapter scaffolds and schemas are generated and unit-tested, but the maintainer does not run these hosts daily. Community field reports and PRs are welcome. |
 
@@ -96,13 +97,14 @@ All numbers below come from reproducible local commands, unit tests, and [`docs/
 | **`CASE-001`** (`2026-12-01`) | Legacy `verify-casebook.mjs` exited `0` when `docs/ENGINEERING_POSTMORTEMS.md` was absent, letting bloated `AGENTS.md > 900` tok files pass CI. | `evaluateCasebook()` now returns hard `BLOCK` whenever Tier-0 exceeds `900` tokens regardless of postmortem presence. | `npm test` (`Casebook Hard Gate`) |
 | **`CASE-003`** (`2026-12-01`) | Cross-family adversarial review caught 3 security boundary leaks before release: `server.listen({ port })` wildcard bind bypass, un-confined MCP `source_pin` realpath traversal, and arbitrary shell strings in MCP `red-first`. | Locked `safeHost` across all `listen` overloads, enforced `fs.realpathSync` workspace confinement, and restricted MCP `red-first` to `node --test <safeRelPath>`. | `npm test` (`Guardrail #2` & `Stdio MCP Server`) |
 | **`CASE-004`** (`2026-12-06`) | Editing a vendored engine without refreshing `UPSTREAM_MANIFEST.json` passed local tests but broke CI on SHA-256 mismatch. | Compiled `tools/sync-engines.mjs --check` directly into `npm test` (`8/8` engines SHA-256 pinned). | `node tools/sync-engines.mjs --check` |
-| **Multi-Brain v3** (`2026-12-13`) | Per-plugin lockfiles allowed split-brain write interpretations across apps when switching from one agent host to another. | Unified single atomic `.git/brain-coordinator/writer.lock` lease, clean-room `silo` capsules, historical cross-family independence tracking, and circuit-breaker failover (`15/15` tests PASS in `< 1s`). | `npm test` |
+| **Multi-Brain v3** (`2026-12-13`) | Per-plugin lockfiles allowed split-brain write interpretations across apps when switching from one agent host to another. | Unified single atomic `.git/brain-coordinator/writer.lock` lease, clean-room `silo` capsules, historical cross-family independence tracking, and circuit-breaker failover. | `npm test` |
+| **Fase 0 Regulators** (`2026-12-20`) | Rate limits vs. hard quota exhaustion, `writerEpoch` races, recursive auditor loops, and non-pass exit-0 prose created silent governance leaks. | Added unified credit/quota classifier (`refreshAt`), hash-chained chronological task ledger (`src/brain/task-ledger.mjs`), monotonic `writerEpoch`, `BRAIN_AUDITOR_DEPTH` anti-recursion guard, and `mistral-vibe` `$0` verifier (`30/30` tests PASS). | `npm test` |
 
 ---
 
 ## When to Use This Tool
 
-- **Use `agent-governor`** when you want **all 8 deterministic Stratum-0 gates + the 3-brain coordinator (`agent-governor brain`)** behind one zero-dependency CLI and one stdio MCP server, especially if you work across **Antigravity, Codex, and DSH**.
+- **Use `agent-governor`** when you want **all 8 deterministic Stratum-0 gates + the multi-brain coordinator (`agent-governor brain`)** behind one zero-dependency CLI and one stdio MCP server, especially if you work across **Antigravity, Codex, DSH, and Mistral Vibe**.
 - **Use [`dual-brain-guard`](https://github.com/JavierFrancoLeal/dual-brain-guard) instead** if you only pair **two models** (`Antigravity + DSH` or `Antigravity + Codex`) and want a smaller, standalone mechanical cross-audit guard without the full multi-engine governor.
 - **Use a standalone pillar** (`casebook`, `red-first-gate`, `forensic-contracts`, `governed-browser`) if you only need one isolated gate in a lightweight repository.
 

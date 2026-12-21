@@ -38,8 +38,8 @@ export function defaultPolicy() {
       arbiter: 'dsh',
       fallbacks: {
         executor: ['dsh', 'codex', 'claude'],
-        auditor: ['dsh', 'antigravity', 'claude', 'ember-openrouter'],
-        arbiter: ['codex', 'antigravity', 'claude', 'ember-openrouter'],
+        auditor: ['dsh', 'mistral-vibe', 'antigravity', 'claude', 'ember-openrouter'],
+        arbiter: ['codex', 'mistral-vibe', 'antigravity', 'claude', 'ember-openrouter'],
       },
     },
     privacy: {
@@ -102,6 +102,17 @@ export function defaultPolicy() {
         ledgerOwner: 'EMBER',
         costTier: 'api-payg',
         privacy: 'external-api',
+        capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
+      },
+      'mistral-vibe': {
+        app: 'vibe',
+        model: 'auto:standard',
+        reflexModel: 'auto:reflex',
+        family: 'mistral',
+        route: 'native-cli',
+        ledgerOwner: 'MISTRAL',
+        costTier: 'free-cli',
+        privacy: 'local-cli',
         capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
       },
     },

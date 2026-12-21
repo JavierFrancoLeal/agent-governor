@@ -187,6 +187,205 @@ export function stripCodeComments(code) {
   return out;
 }
 
+function maskJsStringLiteralsPreservingComments(code) {
+  const src = String(code || "");
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  let prevNonWs = "";
+  let prevWord = "";
+  const regexPrevTokens = new Set("(=,:!&|?;{[+-*~%^<>".split(""));
+  const regexPrevKeywords = new Set([
+    "return",
+    "case",
+    "throw",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "yield",
+    "await",
+    "else",
+    "do",
+  ]);
+  // Tracks nested `${ ... }` interpolation brace depths inside template literals
+  const templateBraceStack = [];
+
+  const scanTemplateSegment = () => {
+    while (i < n) {
+      const c = src[i];
+      if (c === "\\") {
+        out += " ";
+        i++;
+        if (i < n) {
+          out += src[i] === "\n" ? "\n" : " ";
+          i++;
+        }
+        continue;
+      }
+      if (c === "$" && i + 1 < n && src[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        prevNonWs = "{";
+        templateBraceStack.push(1);
+        return;
+      }
+      if (c === "`") {
+        out += " ";
+        i++;
+        prevNonWs = ")";
+        prevWord = "";
+        return;
+      }
+      out += c === "\n" ? "\n" : " ";
+      i++;
+    }
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    const nxt = i + 1 < n ? src[i + 1] : "";
+    // Preserve // single-line comments
+    if (ch === "/" && nxt === "/") {
+      while (i < n && src[i] !== "\n") {
+        out += src[i++];
+      }
+      continue;
+    }
+    // Preserve /* ... */ multi-line / JSDoc comments verbatim
+    if (ch === "/" && nxt === "*") {
+      out += "/*";
+      i += 2;
+      while (i < n) {
+        if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
+          out += "*/";
+          i += 2;
+          break;
+        }
+        out += src[i++];
+      }
+      continue;
+    }
+    // Preserve regex literals /.../ verbatim so quotes inside /['"]/ never open a string
+    if (ch === "/" && (prevNonWs === "" || regexPrevTokens.has(prevNonWs) || regexPrevKeywords.has(prevWord))) {
+      out += "/";
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = src[i];
+        if (c === "\\") {
+          out += c;
+          i++;
+          if (i < n) {
+            out += src[i++];
+          }
+          continue;
+        }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) {
+          out += "/";
+          i++;
+          while (i < n && /[a-z]/i.test(src[i])) {
+            out += src[i++];
+          }
+          break;
+        } else if (c === "\n") {
+          out += "\n";
+          i++;
+          break;
+        }
+        out += c;
+        i++;
+      }
+      prevNonWs = ")";
+      prevWord = "";
+      continue;
+    }
+    // Track braces inside template literal `${ ... }` expressions
+    if (templateBraceStack.length > 0) {
+      if (ch === "{") {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+        out += ch;
+        prevNonWs = ch;
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        templateBraceStack[templateBraceStack.length - 1] -= 1;
+        out += ch;
+        i++;
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          templateBraceStack.pop();
+          scanTemplateSegment();
+        } else {
+          prevNonWs = ch;
+        }
+        continue;
+      }
+    }
+    // Mask template literals while preserving `${ ... }` JS expressions
+    if (ch === "`") {
+      out += " ";
+      i++;
+      scanTemplateSegment();
+      continue;
+    }
+    // Mask single/double quoted string literals while preserving line numbers
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += " ";
+      i++;
+      while (i < n) {
+        const c = src[i];
+        if (c === "\\") {
+          out += " ";
+          i++;
+          if (i < n) {
+            out += src[i] === "\n" ? "\n" : " ";
+            i++;
+          }
+          continue;
+        }
+        if (c === quote) {
+          out += " ";
+          i++;
+          break;
+        }
+        out += c === "\n" ? "\n" : " ";
+        i++;
+      }
+      prevNonWs = ")";
+      prevWord = "";
+      continue;
+    }
+    // Track identifier/keyword tokens so keyword-preceded regexes like `return /'/;` are recognized,
+    // while property accesses like `stats.return / parseInt("2/day", 10)` remain division.
+    if (/[A-Za-z_$]/.test(ch)) {
+      const wasPropertyAccess = prevNonWs === ".";
+      let word = "";
+      while (i < n && /[A-Za-z0-9_$]/.test(src[i])) {
+        word += src[i];
+        out += src[i];
+        i++;
+      }
+      prevWord = wasPropertyAccess ? "" : word;
+      prevNonWs = word[word.length - 1];
+      continue;
+    }
+    out += ch;
+    if (!/\s/.test(ch)) {
+      prevNonWs = ch;
+      prevWord = "";
+    }
+    i++;
+  }
+  return out;
+}
+
 /**
  * @forensic-contract
  * @id FN-FORENSIC-001
@@ -197,13 +396,20 @@ export function stripCodeComments(code) {
  */
 export function parseForensicContracts(code, filePath = "<memory>") {
   const text = String(code || "");
+  const ext = extname(String(filePath || "")).toLowerCase();
+  const isPython =
+    ext === ".py" ||
+    (ext === "" && /(?:"""|''')[\s\S]*?@(?:fanal-)?forensic-contract/i.test(text) && !/^[ \t]*\/\*\*/m.test(text));
+  const scanText = isPython ? text : maskJsStringLiteralsPreservingComments(text);
   const lines = text.split("\n");
   const contracts = [];
 
   // Match JSDoc /** ... */ or Python triple-quoted """ ... """ where @forensic-contract is a standalone tag line
-  const blockRegex = /(\/\*\*[\s\S]*?\*\/|"""[\s\S]*?"""|'''[\s\S]*?''')/g;
+  const blockRegex = isPython
+    ? /("""[\s\S]*?"""|'''[\s\S]*?''')/g
+    : /(\/\*\*[\s\S]*?\*\/)/g;
   let match;
-  while ((match = blockRegex.exec(text)) !== null) {
+  while ((match = blockRegex.exec(scanText)) !== null) {
     const rawBlock = match[0];
     if (!/^[ \t*]*@(?:fanal-)?forensic-contract[ \t]*$/im.test(rawBlock)) continue;
 

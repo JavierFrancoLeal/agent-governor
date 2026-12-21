@@ -32,8 +32,8 @@
       "localPath": "src/engines/forensic-contracts.mjs",
       "upstreamRepo": "https://github.com/JavierFrancoLeal/forensic-contracts",
       "mode": "verbatim-core",
-      "sha256": "72d991a3be4c96e463a152e7b24042fdc7d57844805f50d96ba8c5857ef7d3fa",
-      "bytes": 20424
+      "sha256": "24955aab312a7a8d611526d6bed18ac51b3a5b9ac2ecc214bb1e6396fc56ef38",
+      "bytes": 25588
     },
     {
       "id": "governed-browser",
@@ -78,8 +78,8 @@
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "6a7608f152061945e8eea3ebb3576f43263a2d3b92fa3a78301e5b3145a292c9",
-      "bytes": 147132
+      "sha256": "09edc9f53a016cd54e4890329cf4cbbfd448dbb65731b4d533403b98bd1e06e1",
+      "bytes": 147729
     }
   ]
 }

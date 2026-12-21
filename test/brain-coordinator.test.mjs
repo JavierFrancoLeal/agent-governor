@@ -50,6 +50,23 @@ test("Brain Coordinator v3 inside Agent Governor: silo redaction, antifragile ci
   });
   assert.equal(roles.auditor.id, "dsh", "Circuit-open codex must fail over to healthy dsh");
 
+  // A3: defaultPolicy includes mistral-vibe adapter and fallbacks for auditor/arbiter
+  assert.equal(policy.adapters["mistral-vibe"]?.family, "mistral");
+  assert.equal(policy.roles.fallbacks.auditor.includes("mistral-vibe"), true);
+  assert.equal(policy.roles.fallbacks.arbiter.includes("mistral-vibe"), true);
+  const fourBrainPolicy = { ...policy, activeAdapters: [...policy.activeAdapters, "mistral-vibe"] };
+  const failoverRoles = resolveRoles(fourBrainPolicy, {
+    exclude: ["codex", "dsh"],
+    isAvailable: (id) => ["antigravity", "mistral-vibe"].includes(id),
+  });
+  assert.equal(failoverRoles.auditor.id, "mistral-vibe", "When codex and dsh are excluded, auditor must fail over to mistral-vibe");
+  const arbiterFailover = resolveRoles(fourBrainPolicy, {
+    exclude: ["dsh"],
+    isAvailable: (id) => ["antigravity", "codex", "mistral-vibe"].includes(id),
+  });
+  assert.equal(arbiterFailover.auditor.id, "codex");
+  assert.equal(arbiterFailover.arbiter.id, "mistral-vibe", "When dsh is excluded, arbiter must fail over to mistral-vibe");
+
   recordSuccess("codex", { healthPath, nowMs: now + 99999999 });
   assert.equal(isCircuitOpen(loadHealth(healthPath), "codex", now + 99999999), false);
 

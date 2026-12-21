@@ -72,8 +72,13 @@ function withControlLock(dir, fn) {
 }
 
 export function project(cwd) {
-  const root = realpathSync(git(cwd, 'rev-parse', '--show-toplevel'));
-  const gitDir = git(root, 'rev-parse', '--absolute-git-dir');
+  if (cwd && typeof cwd === 'object' && cwd.root && cwd.dir && cwd.gitDir) {
+    mkdirSync(cwd.dir, { recursive: true, mode: 0o700 });
+    return cwd;
+  }
+  const lines = git(cwd, 'rev-parse', '--show-toplevel', '--absolute-git-dir').split(/\r?\n/).filter(Boolean);
+  const root = realpathSync(lines[0]);
+  const gitDir = lines[1];
   const dir = join(gitDir, 'brain-coordinator');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return { root, dir, gitDir };
