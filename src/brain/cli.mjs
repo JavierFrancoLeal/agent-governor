@@ -47,7 +47,7 @@ function extractAuditVerdict(output) {
     return 'PASS';
   }
   if (/\[P[01]\]/i.test(text)) return 'BLOCK';
-  return 'RECORDED';
+  return 'UNPARSED';
 }
 
 function deriveTaskId({ explicit = '', prior = '', objective = '', task = '', revisionHash = '' } = {}) {
