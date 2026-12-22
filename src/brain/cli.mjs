@@ -595,9 +595,20 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           verdict: extractAuditVerdict(res.output),
         });
       }
+      const requestedAuditor = typeof flags.auditor === 'string' && flags.auditor.trim()
+        ? flags.auditor.trim()
+        : (policy.roles?.auditor || '');
+      const didFailover = Boolean(requestedAuditor && res.id !== requestedAuditor);
       console.log(
         JSON.stringify(
-          { auditor: res.id, family: res.spec.effectiveFamily || res.spec.family, isolation, revision: auditedRevision, audit: res.output },
+          {
+            auditor: res.id,
+            ...(didFailover ? { failover: true, failoverFrom: requestedAuditor } : {}),
+            family: res.spec.effectiveFamily || res.spec.family,
+            isolation,
+            revision: auditedRevision,
+            audit: res.output,
+          },
           null,
           2,
         ),
