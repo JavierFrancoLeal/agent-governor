@@ -160,6 +160,8 @@ export function isAdapterAvailable(adapterId, spec) {
       return Boolean(localBin('claude'));
     case 'vibe':
       return Boolean(localBin('vibe'));
+    case 'mcode':
+      return Boolean(localBin('mcode'));
     case 'ember':
       return Boolean(process.env.OPENROUTER_API_KEY || process.env.EMBER_API_KEY);
     default:
@@ -308,6 +310,40 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     } finally {
       try { unlinkSync(tmpPrompt); } catch {}
     }
+  }
+
+  if (spec.app === 'mcode') {
+    const bin = localBin('mcode');
+    if (!bin) throw new Error('mcode binary not found');
+    const model = resolved.model || (resolved.tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4');
+    const effort = resolved.tier === 'reflex' ? 'low' : resolved.tier === 'standard' ? 'medium' : 'high';
+    const isAudit = mode !== 'execute';
+    // Security: NEVER pass `--permission off` or `full` (both disable permission checks in mcode).
+    // Audit mode strictly uses `mcode exec review` (read-only diff review) with `--permission smart`.
+    const args = isAudit
+      ? ['exec', 'review', '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model]
+      : ['exec', '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model];
+    if (!/MiniMax-M3(?:$|[^.])/i.test(model)) {
+      args.push('--effort', effort);
+    }
+    if (isAudit) {
+      if (prompt) args.push('--append-system-prompt', String(prompt));
+      return runSubprocess(bin, args, {
+        cwd: root,
+        env: {
+          DUAL_BRAIN_ORIGIN: 'minimax',
+        },
+      });
+    }
+    args.push('--input', '-');
+    return runSubprocess(bin, args, {
+      cwd: root,
+      input: prompt,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'minimax',
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    });
   }
 
   if (spec.app === 'ember') {

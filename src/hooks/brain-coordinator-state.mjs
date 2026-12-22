@@ -9,8 +9,8 @@ import os from 'node:os';
 export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(os.homedir(), '.agent-governor', 'state'));
 export const POLICY_PATH = path.join(os.homedir(), '.agent-governor', 'policy.json');
 export const BRAIN_DIR = path.resolve(process.env.AGENT_GOVERNOR_BRAIN_DIR || path.join(os.homedir(), '.gemini', 'antigravity', 'brain'));
-export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe']);
-export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'swarm-worker', 'brain-coordinator']);
+export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax']);
+export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax', 'swarm-worker', 'brain-coordinator']);
 
 export function shouldYieldForAuditor(env = process.env) {
   const origin = String(env?.DUAL_BRAIN_ORIGIN || '').trim().toLowerCase();
@@ -53,6 +53,7 @@ export function defaultState() {
       dsh: defaultProviderState(),
       codex: defaultProviderState(),
       'mistral-vibe': defaultProviderState(),
+      minimax: defaultProviderState(),
     },
     pendingBackgroundAudits: [],
     // Legacy DSH mirrors preserved for backward compatibility with existing tests & telemetry
@@ -75,6 +76,7 @@ export function defaultState() {
       dshAudits: 0,
       codexAudits: 0,
       mistralVibeAudits: 0,
+      minimaxAudits: 0,
       overprovisionedProAudits: 0,
       postAuditReworks: 0,
       overprovisionedStreak: 0,
@@ -179,6 +181,7 @@ export function readActivePairConfig() {
     dsh: 'deepseek',
     claude: 'anthropic',
     'mistral-vibe': 'mistral',
+    minimax: 'minimax',
   };
   cfg.families = Object.fromEntries(['antigravity', primaryBrain, ...verifiers].map(id =>
     [id, String(policy.adapters?.[id]?.family ?? defaults[id] ?? '').trim().toLowerCase()]));

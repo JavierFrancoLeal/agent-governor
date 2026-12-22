@@ -15,7 +15,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GLOBAL_POLICY_PATH, defaultPolicy, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { GLOBAL_POLICY_PATH, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitments.mjs';
 import { invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
@@ -163,6 +164,37 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (action === 'route') {
+    const policy = loadPolicy();
+    const health = loadHealth();
+    console.log(JSON.stringify(getEconomicRoutingAdvice(policy, { health }), null, 2));
+    return;
+  }
+
+  if (action === 'commitments') {
+    const sub = positional[0] || 'list';
+    const ledgerPath = typeof flags.ledger === 'string' ? flags.ledger : undefined;
+    if (sub === 'add') {
+      const id = typeof flags.id === 'string' ? flags.id : positional[1] || '';
+      const title = typeof flags.title === 'string' ? flags.title : positional.slice(flags.id ? 1 : 2).join(' ');
+      const owner = typeof flags.owner === 'string' ? flags.owner : 'agent';
+      const verify = typeof flags.verify === 'string' ? flags.verify : '';
+      const res = addCommitment({ id, title, owner, verify }, ledgerPath);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (sub === 'done' || sub === 'drop') {
+      const id = positional[1] || (typeof flags.id === 'string' ? flags.id : '');
+      const evidence = typeof flags.evidence === 'string' ? flags.evidence : positional.slice(2).join(' ');
+      if (!id) throw new Error(`Usage: agent-governor brain commitments ${sub} <id> [evidence]`);
+      const res = closeCommitment(id, sub === 'drop' ? 'DROPPED' : 'DONE', evidence, ledgerPath);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(getCommitmentsSummary(ledgerPath), null, 2));
+    return;
+  }
+
   if (action === 'budget') {
     const res = checkBackpackBudget({
       transcriptPath: typeof flags.transcript === 'string' ? flags.transcript : '',
@@ -205,6 +237,26 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       const quorum = { ...defaultPolicy().quorum, ...stored.quorum, minIndependentVerifiers: Number(positional[1]) };
       const saved = savePolicy({ ...stored, quorum });
       console.log(JSON.stringify({ saved, quorum }, null, 2));
+      return;
+    }
+    if (sub === 'enable') {
+      const adapterId = positional[1] || '';
+      const policy = loadPolicy();
+      if (!adapterId || !policy.adapters[adapterId]) {
+        throw new Error(`Usage: agent-governor brain policy enable <adapterId> (known: ${Object.keys(policy.adapters).join(', ')})`);
+      }
+      const active = Array.isArray(policy.activeAdapters) ? [...policy.activeAdapters] : [];
+      if (!active.includes(adapterId)) active.push(adapterId);
+      policy.activeAdapters = active;
+      policy.adapters[adapterId].enabled = true;
+      if (policy.adapters[adapterId].capabilities?.write) {
+        const execFb = policy.roles.fallbacks?.executor || [];
+        if (!execFb.includes(adapterId)) policy.roles.fallbacks.executor = [adapterId, ...execFb];
+      }
+      const audFb = policy.roles.fallbacks?.auditor || [];
+      if (!audFb.includes(adapterId)) policy.roles.fallbacks.auditor = [adapterId, ...audFb];
+      const saved = savePolicy(policy, GLOBAL_POLICY_PATH);
+      console.log(JSON.stringify({ saved, enabled: adapterId, activeAdapters: policy.activeAdapters }, null, 2));
       return;
     }
     if (sub === 'init') {

@@ -78,8 +78,8 @@
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "24928c5118fdaab5154ff256e850180e144acbd2e5d84a101a09770941d0bbc7",
-      "bytes": 150529
+      "sha256": "35c3dea4f7f32b5df2dd1752d3116159139920f65db266559bb0bbcb6f950261",
+      "bytes": 157848
     }
   ]
 }

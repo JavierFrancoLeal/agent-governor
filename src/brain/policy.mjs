@@ -115,7 +115,80 @@ export function defaultPolicy() {
         privacy: 'local-cli',
         capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
       },
+      minimax: {
+        app: 'mcode',
+        model: 'auto:frontier',
+        standardModel: 'auto:standard',
+        reflexModel: 'auto:reflex',
+        family: 'minimax',
+        route: 'native-cli',
+        ledgerOwner: 'MINIMAX',
+        costTier: 'subscription',
+        privacy: 'local-cli',
+        capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
+      },
     },
+  };
+}
+
+// DeepSeek API dynamic off-peak discount window: 16:30–00:30 UTC (50% off).
+export function isDeepSeekOffPeakUtc(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const offPeak = minuteOfDay >= 16 * 60 + 30 || minuteOfDay < 30;
+  return {
+    offPeak,
+    discountPct: offPeak ? 50 : 0,
+    windowUtc: '16:30-00:30',
+    utcTime: `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} UTC`,
+  };
+}
+
+// Deterministic economic-thermodynamic priority ordering across active adapters:
+// prepaid subscription (sunk cost) > free-cli > off-peak pay-as-you-go > peak pay-as-you-go.
+export function getEconomicRoutingAdvice(policy, { nowMs = Date.now(), health = null } = {}) {
+  const deepseekWindow = isDeepSeekOffPeakUtc(nowMs);
+  const rankFor = (id, spec) => {
+    const open = Boolean(health && isCircuitOpen(health, id, nowMs));
+    if (open) return 99;
+    const tier = String(spec?.costTier || 'api-payg');
+    if (tier === 'subscription') return 1;
+    if (tier === 'free-cli') return 2;
+    if (tier === 'api-low') return spec?.family === 'deepseek' && deepseekWindow.offPeak ? 3 : 4;
+    return 5;
+  };
+  const ranked = (policy?.activeAdapters || [])
+    .filter(id => isAdapterEnabled(policy, id))
+    .map(id => {
+      const spec = policy.adapters[id];
+      const circuitOpen = Boolean(health && isCircuitOpen(health, id, nowMs));
+      const isDeepSeek = spec?.family === 'deepseek';
+      return {
+        id,
+        family: spec?.family || 'unknown',
+        costTier: spec?.costTier || 'unknown',
+        circuitOpen,
+        priority: rankFor(id, spec),
+        note: circuitOpen
+          ? 'circuit-open'
+          : isDeepSeek
+            ? deepseekWindow.offPeak
+              ? 'off-peak 50% discount active'
+              : 'peak pricing (prefer prepaid/free or defer batches to 16:30-00:30 UTC)'
+            : spec?.costTier === 'subscription'
+              ? 'prepaid capacity'
+              : spec?.costTier === 'free-cli'
+                ? 'zero marginal cost'
+                : 'metered',
+      };
+    })
+    .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  return {
+    utcTime: deepseekWindow.utcTime,
+    deepseekOffPeak: deepseekWindow.offPeak,
+    deepseekDiscountPct: deepseekWindow.discountPct,
+    deepseekWindowUtc: deepseekWindow.windowUtc,
+    rankedAdapters: ranked,
   };
 }
 

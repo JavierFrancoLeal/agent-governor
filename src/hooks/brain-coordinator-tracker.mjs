@@ -26,6 +26,7 @@ const CMD_PREFIX =
 const DSH_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?dsh)\\s+([^;&|\\n]+)`);
 const CODEX_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?codex)\\s+([^;&|\\n]+)`);
 const VIBE_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?vibe)\\s+([^;&|\\n]+)`);
+const MCODE_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?mcode)\\s+([^;&|\\n]+)`);
 const BRAIN_AUDIT_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?(?:brain-coordinator|agent-governor|trasunto-brain))\\s+([^;&|\\n]+)`);
 
 const HOME_LOCAL_BIN = path.join(os.homedir(), '.local', 'bin');
@@ -895,6 +896,127 @@ function parseMistralVibeAudit(cmd) {
   };
 }
 
+const MCODE_REFLEX_EFFORTS = new Set(['low', 'off']);
+
+function parseMinimaxAudit(cmd) {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed) return { ok: false, isMutation: false };
+  const isBg = SHELL_BG_END_RE.test(masked.trim());
+  const m = MCODE_INVOCATION_RE.exec(masked);
+  if (!m) return { ok: false, isMutation: false };
+  const binToken = m[1] || '';
+  const after = masked.slice(m.index + m[0].length);
+  const hasMidBg = after.startsWith('&') && !after.startsWith('&&') && !/>$/.test(m[0]);
+  const mcodeArgs = m[2] || '';
+  const rawArgSlice = cmd.slice(m.index + m[0].length - mcodeArgs.length, m.index + m[0].length);
+  const parsed = parseArgTokens(rawArgSlice);
+  if (parsed.unclosed) return { ok: false, isMutation: false };
+
+  const toks = parsed.tokens;
+  if (toks.length === 0) return { ok: false, isMutation: false };
+
+  for (const t of toks) {
+    if (NOOP_FLAG_SET.has(t.value) || t.value === '-v') {
+      return { ok: false, isMutation: false };
+    }
+    if (t.dqExpand && (t.value.startsWith('-') || PURE_VAR_TOKEN_RE.test(t.value.trim()))) {
+      return { ok: false, isMutation: false };
+    }
+  }
+
+  if (toks[0].value !== 'exec') {
+    return { ok: false, isMutation: false };
+  }
+
+  const isReviewSubcommand = toks.length >= 2 && toks[1].value === 'review';
+  const permissions = [];
+  let modelOverride = '';
+  let effortOverride = '';
+  let hasMutatingFlag = false;
+
+  const valOpts = new Set([
+    '--cwd', '--file', '--advisor', '--mode', '--prompt-mode', '--session',
+    '--config', '--timeout', '--max-steps', '--output-format', '--diagnostics-dir',
+    '--output-schema', '-o', '--output-last-message', '--profile',
+    '--system-prompt', '--system-prompt-file', '--append-system-prompt', '--append-system-prompt-file',
+    '--input-format', '--input',
+  ]);
+
+  for (let i = isReviewSubcommand ? 2 : 1; i < toks.length; i += 1) {
+    const { value, dqExpand } = toks[i];
+    if (value === '--permission' && i + 1 < toks.length) {
+      permissions.push(toks[i + 1].value.trim().toLowerCase());
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--permission=') && !dqExpand) {
+      permissions.push(value.slice('--permission='.length).trim().toLowerCase());
+      continue;
+    }
+    if (value === '--model' && i + 1 < toks.length) {
+      modelOverride = toks[i + 1].value.trim().toLowerCase();
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--model=') && !dqExpand) {
+      modelOverride = value.slice('--model='.length).trim().toLowerCase();
+      continue;
+    }
+    if (value === '--effort' && i + 1 < toks.length) {
+      effortOverride = toks[i + 1].value.trim().toLowerCase();
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--effort=') && !dqExpand) {
+      effortOverride = value.slice('--effort='.length).trim().toLowerCase();
+      continue;
+    }
+    if (value === '--ptc') {
+      hasMutatingFlag = true;
+      continue;
+    }
+    if (valOpts.has(value)) {
+      i += 1;
+      continue;
+    }
+  }
+
+  // In mcode, BOTH `--permission off` and `--permission full` disable permission checks (yolo/isolated-only).
+  const hasBypassPermission = permissions.some(p => p === 'off' || p === 'full' || p !== 'smart');
+  if (hasMutatingFlag || hasBypassPermission) {
+    return { ok: false, isMutation: true, detail: 'minimax:write' };
+  }
+
+  const hasDisallowedShell = hasUnsafeAuditShell(cmd);
+  if (!isTrustedBinary(binToken, 'mcode') || hasDisallowedShell) {
+    return { ok: false, isMutation: hasDisallowedShell };
+  }
+
+  if (isBg || hasMidBg || parsed.hasUnquotedExpansion) {
+    return { ok: false, isMutation: false };
+  }
+
+  // Fail-closed: only `mcode exec review` with explicit `--permission smart` (never inherited config) earns audit credit.
+  if (!isReviewSubcommand || permissions.length === 0) {
+    return { ok: false, isMutation: false };
+  }
+
+  const isReflex =
+    MCODE_REFLEX_EFFORTS.has(effortOverride) ||
+    /(?:flash|mini-?flash|m3\.1-flash|reflex)/i.test(modelOverride);
+  const tier = isReflex ? 'reflex' : 'pro';
+  const stratum = isReflex ? 'reflex' : effortOverride === 'high' || effortOverride === 'max' ? 'frontier' : 'standard';
+
+  return {
+    ok: true,
+    isMutation: false,
+    provider: 'minimax',
+    tier,
+    stratum,
+    detail: `minimax:${stratum}:${modelOverride || 'default'}`,
+  };
+}
+
 let quorumNotice = '';
 try {
   const raw = fs.readFileSync(0, 'utf8');
@@ -1117,7 +1239,7 @@ function auditTarget(cmd, base) {
     offset = separator.index + separator[0].length;
   }
   const tokens = parseArgTokens(cmd.slice(offset)).tokens.map(t => t.value);
-  const explicit = option(tokens, ['--repo', '--cd', '-C', '--workdir']);
+  const explicit = option(tokens, ['--repo', '--cd', '-C', '--workdir', '--cwd']);
   if (explicit !== undefined) dir = resolveDir(explicit);
   return auditSnapshot(dir);
 }
@@ -1131,18 +1253,19 @@ function auditTarget(cmd, base) {
       const observedModel = extractObservedCodexModel(payload);
       const codexRes = dshAudit.ok ? { ok: false, isMutation: false } : parseCodexCommand(cmd, observedModel);
       const vibeAudit = dshAudit.ok || codexRes.ok ? { ok: false, isMutation: false } : parseMistralVibeAudit(cmd);
+      const minimaxAudit = dshAudit.ok || codexRes.ok || vibeAudit.ok ? { ok: false, isMutation: false } : parseMinimaxAudit(cmd);
       const brainAudit =
-        dshAudit.ok || codexRes.ok || vibeAudit.ok
+        dshAudit.ok || codexRes.ok || vibeAudit.ok || minimaxAudit.ok
           ? { ok: false }
           : parseBrainCoordinatorAudit(cmd, outInfo.text, isBgBanner);
 
       let forceReflex = false;
-      if (dshAudit.ok || codexRes.ok || vibeAudit.ok || brainAudit.ok) {
+      if (dshAudit.ok || codexRes.ok || vibeAudit.ok || minimaxAudit.ok || brainAudit.ok) {
         target = auditTarget(cmd.trim(), args.Cwd || args.cwd || cwd);
         const flags = parseArgTokens(cmd).tokens.map(t => t.value);
         if (flags.some(t => /(?:^|[=/:_-])(?:flash|reflex)(?:\.ya?ml)?$/i.test(t))) {
           forceReflex = true;
-          for (const audit of [dshAudit, codexRes, vibeAudit, brainAudit, ...(brainAudit.audits || [])]) audit.tier = 'reflex';
+          for (const audit of [dshAudit, codexRes, vibeAudit, minimaxAudit, brainAudit, ...(brainAudit.audits || [])]) audit.tier = 'reflex';
         }
       }
 
@@ -1152,9 +1275,11 @@ function auditTarget(cmd, base) {
           ? codexRes
           : vibeAudit.ok
             ? vibeAudit
-            : brainAudit.ok
-              ? brainAudit
-              : null;
+            : minimaxAudit.ok
+              ? minimaxAudit
+              : brainAudit.ok
+                ? brainAudit
+                : null;
 
       if (matchedAudit && isBgBanner) {
         // Fail-closed: never fall through to synchronous credit if a background banner has an invalid/foreign taskId.
@@ -1192,6 +1317,9 @@ function auditTarget(cmd, base) {
         changed = true;
       } else if (vibeAudit.ok) {
         recordAudit(vibeAudit, outInfo);
+        changed = true;
+      } else if (minimaxAudit.ok) {
+        recordAudit(minimaxAudit, outInfo);
         changed = true;
       } else if (brainAudit.council) {
         if (brainAudit.blocked) {
@@ -1241,7 +1369,7 @@ function auditTarget(cmd, base) {
             }
           }
         }
-        if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || SHELL_MUTATION_RE.test(maskShellForMutationScan(cmd)))) {
+        if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation || SHELL_MUTATION_RE.test(maskShellForMutationScan(cmd)))) {
           noteProMutation();
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
           state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);

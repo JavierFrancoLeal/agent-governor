@@ -8,6 +8,7 @@ import os from 'node:os';
 import { updateStateLocked, readActivePairConfig, shouldYieldForAuditor } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 const { checkBackpackBudget } = await import("../brain/budget.mjs");
+const { formatOpenLoopsHint } = await import("../brain/commitments.mjs");
 
 const PLUGINS_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 
@@ -195,6 +196,10 @@ try {
     );
     if (homeostasisDiag) hints.push(homeostasisDiag);
     if (casebookDiag) hints.push(casebookDiag);
+    try {
+      const openLoopsHint = formatOpenLoopsHint();
+      if (openLoopsHint) hints.push(openLoopsHint);
+    } catch {}
     try {
       const trPath = convId
         ? path.join(os.homedir(), '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')

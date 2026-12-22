@@ -124,6 +124,14 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
     return { model: null, tier, source: 'vibe-cli-default' };
   }
 
+  if (spec.app === 'mcode') {
+    return {
+      model: tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4',
+      tier,
+      source: 'mcode-tier-default',
+    };
+  }
+
   if (spec.app === 'ember') {
     return {
       model: process.env.EMBER_MODEL || 'meta-llama/ember',
@@ -142,6 +150,8 @@ export function inferFamilyFromModel(modelSlug, fallbackFamily = 'unknown') {
   if (/^gemini|google/.test(s)) return 'google';
   if (/^(?:gpt|o[134]|codex)|openai/.test(s)) return 'openai';
   if (/^deepseek/.test(s)) return 'deepseek';
+  if (/^minimax|minimax\//.test(s)) return 'minimax';
+  if (/^mistral|devstral|codestral/.test(s)) return 'mistral';
   if (/ember|llama|meta/.test(s)) return 'meta';
   return fallbackFamily;
 }
