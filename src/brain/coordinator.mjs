@@ -336,7 +336,61 @@ export function isReadOnlyShellCommand(cmd) {
   if (/[\n\r]/.test(s)) return false;
   const unquoted = stripSingleQuotedLiterals(s);
   if (unquoted === null) return false;
-  // Disallow unquoted redirections, subshells, pipes, backgrounding (&), or chaining.
+  // Allow a single leading `cd <dir> && ` ONLY for anchored read-only auditor CLIs (no pipes, redirects, subshells, or extra chaining).
+  const cdLeadRe = /^cd\s+(?:"[^"`$\\;\n\r|&><]+"|'[^'\n\r]+'|[^\s;&|><`$'"]+)\s*&&\s*/;
+  const cdMatch = cdLeadRe.exec(s);
+  const effectiveCmd = cdMatch ? s.slice(cdMatch[0].length).trim() : s;
+  const effectiveUnquoted = stripSingleQuotedLiterals(effectiveCmd);
+  if (effectiveUnquoted === null) return false;
+  if (/[><;|&`]|\$\(/.test(effectiveUnquoted)) return false;
+
+  // Single-pass quote-aware masker (handles mixed quotes & apostrophes inside double quotes).
+  const maskAllQuoted = (str) => {
+    let out = '';
+    let quote = null;
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      if (quote === "'") {
+        if (ch === "'") { quote = null; out += ch; }
+      } else if (quote === '"') {
+        if (ch === '\\' && i + 1 < str.length) { i += 1; }
+        else if (ch === '"') { quote = null; out += ch; }
+      } else if (ch === '\\' && i + 1 < str.length) {
+        out += ch + str[i + 1];
+        i += 1;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+    return quote !== null ? '' : out;
+  };
+  const effectiveFlagsOnly = maskAllQuoted(effectiveCmd);
+
+  // Anchored read-only cross-family auditor invocations (safe with or without a single leading `cd <dir> &&`).
+  const isVibeReadOnly =
+    /^(?:\/[^\s]+\/)?vibe\b/.test(effectiveFlagsOnly) &&
+    /--enabled-tools\s+read_file(?:\s|$)/.test(effectiveFlagsOnly) &&
+    !/--enabled-tools\s+(?!read_file(?:\s|$))/.test(effectiveFlagsOnly) &&
+    /--approval-policy\s+ask(?:\s|$)/.test(effectiveFlagsOnly) &&
+    !/--approval-policy\s+(?!ask(?:\s|$))/.test(effectiveFlagsOnly) &&
+    !/(?:^|\s|['"])(?:-o|--output-file|--output-dir|--worktree|--add-dir|--write|--save|--ledger|-i\b|--in-place)\b/.test(effectiveCmd);
+  if (isVibeReadOnly) return true;
+
+  if (
+    !/(?:^|\s|['"])(?:-o|--output|--output-file|--write|--save|--ledger|-i\b|--in-place|--pre\b|--pre-glob\b)\b/.test(effectiveCmd)
+  ) {
+    if (/^(?:\/[^\s]+\/)?codex\s+(?:review\b|exec\b.*(?:-s|--sandbox)\s+read-only\b)/.test(effectiveCmd)) return true;
+    if (/^(?:\/[^\s]+\/)?dsh\b.*--permission-mode\s+read-only\b/.test(effectiveCmd)) return true;
+    // Strictly allow-list read-only brain subcommands (end-anchored on state/policy queries so policy init/quorum/set-role and health reset are NEVER classified read-only).
+    if (/^(?:\/[^\s]+\/)?(?:agent-governor\s+brain|brain-coordinator)\s+(?:(?:audit|council)(?:\s|$)|(?:status|context|lock-status|health|models(?:\s+--json)?|policy(?:\s+show)?)$)/.test(effectiveCmd)) {
+      return true;
+    }
+  }
+
+  // Disallow unquoted redirections, subshells, pipes, backgrounding (&), or chaining for all other commands.
   if (/[><;|&`]|\$\(/.test(unquoted)) return false;
 
   // Reject output-writing or external-preprocessor flags on any command.
@@ -353,11 +407,6 @@ export function isReadOnlyShellCommand(cmd) {
   if (/^(?:\/[^\s]+\/)?(?:ls|pwd|which|whoami|uname|cat|head|tail|wc|stat|file|realpath|readlink|rg|grep)(?:\s|$)/.test(s)) {
     return true;
   }
-
-  // Anchored read-only cross-family auditor invocations.
-  if (/^(?:\/[^\s]+\/)?codex\s+(?:review\b|exec\b.*(?:-s|--sandbox)\s+read-only\b)/.test(s)) return true;
-  if (/^(?:\/[^\s]+\/)?dsh\b.*--permission-mode\s+read-only\b/.test(s)) return true;
-  if (/^(?:\/[^\s]+\/)?brain-coordinator\s+(?:status|context|lock-status|policy(?:\s+show)?)$/.test(s)) return true;
 
   return false;
 }
