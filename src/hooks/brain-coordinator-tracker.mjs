@@ -1,0 +1,1337 @@
+#!/usr/bin/env node
+// Dual-Brain PostToolUse Tracker v3.1 — hardened provider-agnostic locked atomic state tracking
+// for every substantive mutation and every real cross-family headless audit (DSH OR Codex).
+// Hardened against BLOCKER 2 (chained shell mutations, output redirects, untrusted binary shims),
+// BLOCKER 3 (reflex/habit sol/medium models never clear pro gate), and BLOCKER 4 (symmetric failure reset).
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {
+  updateStateLocked,
+  readActivePairConfig,
+  getEffectiveAuditView,
+  applyAuditOutcome,
+  isBackgroundTaskOutput,
+  extractBackgroundTaskRef,
+  enqueuePendingBackgroundAudit,
+  reconcilePendingBackgroundAudits,
+} from './brain-coordinator-state.mjs';
+import { auditSnapshot } from './audit-snapshot.mjs';
+
+const CMD_PREFIX =
+  '(?:^|(?:&&|\\|\\||[;|\\n(])\\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*)(?:(?:nohup|time|\\/usr\\/bin\\/time(?:\\s+-[a-z]+)*|command|\\/usr\\/bin\\/env|env)\\s+)*';
+
+// BLOCKER 2 fix: capture exact binary token so untrusted shims like /tmp/evil/codex are rejected
+const DSH_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?dsh)\\s+([^;&|\\n]+)`);
+const CODEX_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?codex)\\s+([^;&|\\n]+)`);
+const VIBE_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?vibe)\\s+([^;&|\\n]+)`);
+const BRAIN_AUDIT_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?(?:brain-coordinator|agent-governor|trasunto-brain))\\s+([^;&|\\n]+)`);
+
+const HOME_LOCAL_BIN = path.join(os.homedir(), '.local', 'bin');
+const HOME_BIN = path.join(os.homedir(), 'bin');
+const TRUSTED_BIN_DIRS = new Set([
+  HOME_LOCAL_BIN,
+  '~/.local/bin',
+  HOME_BIN,
+  '~/bin',
+  '/usr/local/bin',
+  '/opt/homebrew/bin',
+]);
+
+function isTrustedBinary(binToken, expectedBase) {
+  if (binToken === expectedBase) return true;
+  if (path.posix.basename(binToken) !== expectedBase) return false;
+  const dir = path.posix.dirname(binToken);
+  return TRUSTED_BIN_DIRS.has(dir);
+}
+
+const NOOP_FLAG_SET = new Set(['--help', '-h', '--version', '-V']);
+const SHELL_BG_END_RE = /(?:^|[^>&])&\s*$/;
+
+// 3-stratum capability routing for Codex (reflex | standard | frontier):
+// - frontier: astra/terra + high/xhigh/max/ultra (satisfies pro gate)
+// - standard: sol + high/xhigh/max/ultra OR astra/terra + medium (satisfies pro gate for everyday code/tests)
+// - reflex: luna (any effort), sol + low/medium, astra/terra + low (NEVER clears pro code gate)
+const CODEX_FRONTIER_MODEL_RE = /^gpt-[0-9.]+-(?:astra|terra)$/i;
+const CODEX_STANDARD_MODEL_RE = /^gpt-[0-9.]+-sol$/i;
+const CODEX_HIGH_EFFORTS = new Set(['high', 'xhigh', 'max', 'ultra']);
+const CODEX_MEDIUM_EFFORTS = new Set(['medium']);
+
+function maskQuotedShellMetachars(cmd) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        out += ch;
+      } else {
+        out += ch === '&' || ch === ';' || ch === '|' || ch === '\n' ? ' ' : ch;
+      }
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        const next = cmd[i + 1];
+        if (next === '\r' && i + 2 < cmd.length && cmd[i + 2] === '\n') {
+          out += '   ';
+          i += 2;
+        } else {
+          out += next === '&' || next === ';' || next === '|' || next === '\n' ? '  ' : ch + next;
+          i += 1;
+        }
+      } else if (ch === '"') {
+        quote = null;
+        out += ch;
+      } else {
+        out += ch === '&' || ch === ';' || ch === '|' || ch === '\n' ? ' ' : ch;
+      }
+    } else {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        const next = cmd[i + 1];
+        if (next === '\n') {
+          out += '  ';
+          i += 1;
+        } else if (next === '\r' && i + 2 < cmd.length && cmd[i + 2] === '\n') {
+          out += '   ';
+          i += 2;
+        } else {
+          out += ch + next;
+          i += 1;
+        }
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return { masked: out, unclosed: quote !== null };
+}
+
+function parseArgTokens(str) {
+  const tokens = [];
+  let cur = '';
+  let inToken = false;
+  let quote = null;
+  let hasUnquotedExpansion = false;
+  let hasDoubleQuotedExpansion = false;
+  let tokenHasDoubleQuotedExpansion = false;
+
+  const flush = () => {
+    if (!inToken) return;
+    tokens.push({ value: cur, dqExpand: tokenHasDoubleQuotedExpansion });
+    cur = '';
+    inToken = false;
+    tokenHasDoubleQuotedExpansion = false;
+  };
+
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < str.length) {
+        const next = str[i + 1];
+        if (next === '\n') {
+          i += 1;
+        } else if (next === '\r' && i + 2 < str.length && str[i + 2] === '\n') {
+          i += 2;
+        } else {
+          cur += next;
+          i += 1;
+        }
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        if (ch === '$' || ch === '`') {
+          hasDoubleQuotedExpansion = true;
+          tokenHasDoubleQuotedExpansion = true;
+        }
+        cur += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === '\\' && i + 1 < str.length) {
+      const next = str[i + 1];
+      if (next === '\n') {
+        i += 1;
+      } else if (next === '\r' && i + 2 < str.length && str[i + 2] === '\n') {
+        i += 2;
+      } else {
+        cur += next;
+        inToken = true;
+        i += 1;
+      }
+    } else if (/\s/.test(ch)) {
+      flush();
+    } else {
+      if (ch === '$' || ch === '`') hasUnquotedExpansion = true;
+      cur += ch;
+      inToken = true;
+    }
+  }
+  flush();
+  return { tokens, unclosed: quote !== null, hasUnquotedExpansion, hasDoubleQuotedExpansion };
+}
+
+function readCodexConfigDefaults() {
+  const defaults = { model: '', effort: '' };
+  try {
+    const cfgPath = path.join(os.homedir(), '.codex', 'config.toml');
+    if (!fs.existsSync(cfgPath)) return defaults;
+    const text = fs.readFileSync(cfgPath, 'utf8');
+    const topSection = text.split(/^\s*\[/m)[0] || '';
+    const mModel = /^\s*model\s*=\s*"([^"]+)"/m.exec(topSection);
+    const mEffort = /^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m.exec(topSection);
+    if (mModel) defaults.model = mModel[1].trim();
+    if (mEffort) defaults.effort = mEffort[1].trim().toLowerCase();
+  } catch {
+    // Fail-closed
+  }
+  return defaults;
+}
+
+function stripTomlQuotes(val) {
+  const s = String(val || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+const SCRATCH_AUDIT_PROMPT_RE = /\/scratch\/(?:dsh|codex|audit)_.*\.(?:txt|md)$/i;
+const DOC_EXT_RE = /\.(?:md|markdown)$/i;
+const HIGH_RISK_DOC_BASENAME_RE =
+  /^(?:AGENTS|CLAUDE|GEMINI|PROTOCOLO|SKILL|ECOSYSTEM_CONTRACT)\.md$|^(?:prompt|spec)[\w.-]*\.md$/i;
+
+function isLowRiskDocPath(targetPath) {
+  if (!targetPath) return false;
+  const norm = String(targetPath).replace(/\\/g, '/');
+  if (!DOC_EXT_RE.test(norm)) return false;
+  const base = path.posix.basename(norm);
+  if (HIGH_RISK_DOC_BASENAME_RE.test(base)) return false;
+  if (/(?:^|\/)(?:hooks|rules|skills|contracts|schemas)\//i.test(norm)) return false;
+  return true;
+}
+
+const SHELL_MUTATION_RE =
+  /(?:^|[\s;&|(`])(gdocs\s+mutate|gdrive\s+mutate|gsheets\s+mutate|gslides\s+mutate|mv\s+|cp\s+|rm\s+|mkdir\s+|touch\s+|ln\s+|sed\s+-i|perl\s+-i|tee\s+|npm\s+install|pip3?\s+install|curl\s+[^;&|\n]*(?:-o|--output)\s+|wget\s+[^;&|\n]*-O\s+|git(?:\s+(?:--?[A-Za-z0-9-]+(?:=\S+)?|-C\s+\S+|-c\s+\S+))*\s+(?:add|commit|push|merge|rebase|cherry-pick|am|revert|reset|rm|mv|clean|apply|clone|tag(?!\s+(?:-l|--list)\b)(?:\s+\S+)))|(?:[0-9&]?>{1,2})(?!\s*&)(?!\s*\/dev\/null\b)(?!\s*(?!\S*\.\.)[^\s]*\/scratch\/(?:dsh|codex|audit)_[^\s/]+(?=$|[ \t\n;&|)]))/i;
+
+// Quote-depth-0 exempt scratch redirect scanner: strips ONLY unquoted `>`/`>>` redirects
+// (at quote depth 0, never inside quotes) targeting a complete flat `/scratch/{dsh,codex,audit}_*`
+// quoted token (no `..`, `$`, `\`, backticks, or opposite quote) before running SHELL_MUTATION_RE.
+const EXEMPT_SCRATCH_REDIR_AT_DEPTH0_RE =
+  /^>{1,2}[ \t]*(?:"([^"'\\$\x60\n]*\/scratch\/(?:dsh|codex|audit)_[^"'\\$\x60/\n]+)"|'([^'"\\$\x60\n]*\/scratch\/(?:dsh|codex|audit)_[^'"\\$\x60/\n]+)')(?=$|[ \t\n;&|)])/i;
+
+function maskShellForMutationScan(cmd) {
+  const s = String(cmd || '');
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = null;
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < s.length) {
+        out += ch + s[i + 1];
+        i += 1;
+      } else {
+        out += ch;
+        if (ch === '"') quote = null;
+      }
+    } else {
+      if (ch === '\\' && i + 1 < s.length) {
+        out += ch + s[i + 1];
+        i += 1;
+      } else if (ch === '>' && (i === 0 || !/[0-9&>]/.test(s[i - 1]))) {
+        const m = EXEMPT_SCRATCH_REDIR_AT_DEPTH0_RE.exec(s.slice(i));
+        const target = m ? (m[1] || m[2] || '') : '';
+        if (m && target && !target.includes('..')) {
+          out += ' ';
+          i += m[0].length - 1;
+          continue;
+        }
+        out += ch;
+      } else {
+        if (ch === "'" || ch === '"') quote = ch;
+        out += ch;
+      }
+    }
+  }
+  return maskQuotedStringsForShellScan(out);
+}
+
+// For audit commands (`dsh`/`codex`), allow capturing stdout/stderr into /dev/null, /scratch/, or /tmp/<flat> (no `..`),
+// while blocking all chained shell mutations, PATH= overrides, and any workspace/system redirects (including 1>, 2>, &>).
+const AUDIT_DISALLOWED_MUTATION_RE =
+  /(?:^|[;&|\n])\s*\.(?=\s)|[()\x60]|(?:^|[\s;&|(`])((?:function|alias|unalias|eval|source|declare|typeset|hash|rehash|autoload|unfunction|export|unset|builtin)(?=\s|$)|(?:path|fpath|functions|aliases|commands)(?:\[[^\]]*\])?\+?=|gdocs\s+mutate|gdrive\s+mutate|gsheets\s+mutate|gslides\s+mutate|mv\s+|cp\s+|rm\s+|mkdir\s+|touch\s+|ln\s+|sed\s+-i|perl\s+-i|tee\s+|npm\s+install|pip3?\s+install|curl\s+[^;&|\n]*(?:-o|--output)\s+|wget\s+[^;&|\n]*-O\s+|git(?:\s+(?:--?[A-Za-z0-9-]+(?:=\S+)?|-C\s+\S+|-c\s+\S+))*\s+(?:add|commit|push|merge|rebase|cherry-pick|am|revert|reset|rm|mv|clean|apply|clone|tag(?!\s+(?:-l|--list)\b)(?:\s+\S+)))|(?:[0-9&]?>{1,2})(?!\s*&)(?!\s*\/dev\/null\b)(?!\s*[^\s]*\/scratch\/(?:dsh|codex|audit)_)(?!\s*\/tmp\/(?!\S*\.\.)\S+)/i;
+
+const EXTERNAL_DOC_READ_RE =
+  /(?:^|[\s;&|])(gdocs\s+readonly|gdrive\s+readonly|gsheets\s+readonly|gslides\s+readonly)/i;
+
+const FILE_WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+const DELEGATION_TOOLS = new Set([
+  'invoke_subagent',
+  'send_message',
+  'run_workflow',
+  'swarm',
+]);
+
+const SWARM_READONLY_ACTIONS = new Set(['models', 'status']);
+const SUBAGENT_READONLY_TYPES = new Set(['browser', 'research']);
+
+// Single-token pure variable expansion like "$X" or "${X}" could expand to "--help"
+const PURE_VAR_TOKEN_RE = /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|`[^`]+`|\$\([^)]+\))$/;
+
+// Replace literal characters inside '...' and "..." with spaces so shell-operator checks
+// inspect ONLY executable shell syntax. Inside double quotes, unescaped `$(...)` and `` `...` ``
+// remain unmasked because the shell executes command substitutions inside double quotes.
+function maskQuotedStringsForShellScan(cmd) {
+  let out = '';
+  let quote = null;
+  let inBacktickInDq = false;
+  let cmdSubDepth = 0;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        out += ch;
+      } else {
+        out += ' ';
+      }
+    } else if (quote === '"') {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        out += cmdSubDepth > 0 || inBacktickInDq ? ch + cmd[i + 1] : '  ';
+        i += 1;
+      } else if (cmdSubDepth > 0) {
+        if (ch === '(') cmdSubDepth += 1;
+        else if (ch === ')') cmdSubDepth -= 1;
+        out += ch;
+      } else if (inBacktickInDq) {
+        if (ch === '`') inBacktickInDq = false;
+        out += ch;
+      } else if (ch === '$' && i + 1 < cmd.length && cmd[i + 1] === '(') {
+        cmdSubDepth = 1;
+        out += '$(';
+        i += 1;
+      } else if (ch === '`') {
+        inBacktickInDq = true;
+        out += '`';
+      } else if (ch === '"') {
+        quote = null;
+        out += ch;
+      } else {
+        out += ' ';
+      }
+    } else {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        out += ch + cmd[i + 1];
+        i += 1;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        out += ch;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return out;
+}
+
+// An invocation inside a function body or substitution is not proof of execution.
+function hasUnsafeAuditShell(cmd) {
+  const shell = maskQuotedStringsForShellScan(cmd);
+  return AUDIT_DISALLOWED_MUTATION_RE.test(shell) ||
+    AUDIT_DISALLOWED_MUTATION_RE.test(shell.replace(/['"\\]/g, '').replace(/\s+/g, ' '));
+}
+
+function parseDshAudit(cmd) {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed) return { ok: false };
+  if (SHELL_BG_END_RE.test(masked.trim())) return { ok: false };
+  // BLOCKER 2 fix: if any unquoted chained command or unexempted redirect mutates disk, never accept as clean audit
+  if (hasUnsafeAuditShell(cmd)) return { ok: false };
+  const m = DSH_INVOCATION_RE.exec(masked);
+  if (!m) return { ok: false };
+  const binToken = m[1] || '';
+  if (!isTrustedBinary(binToken, 'dsh')) return { ok: false };
+  const after = masked.slice(m.index + m[0].length);
+  if (after.startsWith('&') && !after.startsWith('&&') && !/>$/.test(m[0])) return { ok: false };
+  const dshArgs = m[2] || '';
+  const rawArgSlice = cmd.slice(m.index + m[0].length - dshArgs.length, m.index + m[0].length);
+  const parsed = parseArgTokens(rawArgSlice);
+  if (parsed.unclosed || parsed.hasUnquotedExpansion) return { ok: false };
+
+  let hasHeadless = false;
+  let hasWorkspaceWrite = false;
+  let patchPath = '';
+  const toks = parsed.tokens;
+  for (let i = 0; i < toks.length; i += 1) {
+    const { value, dqExpand } = toks[i];
+    if (NOOP_FLAG_SET.has(value)) return { ok: false };
+    if (dqExpand && (value.startsWith('-') || PURE_VAR_TOKEN_RE.test(value.trim()))) return { ok: false };
+
+    if (value === '--permission-mode=workspace-write' || value === '--permission-mode=full-access') {
+      hasWorkspaceWrite = true;
+    } else if (
+      value === '--permission-mode' &&
+      i + 1 < toks.length &&
+      /^(?:workspace-write|full-access)$/i.test(toks[i + 1].value)
+    ) {
+      hasWorkspaceWrite = true;
+    }
+
+    if (value === '--profile=headless') {
+      hasHeadless = true;
+    } else if (value === '--profile' && i + 1 < toks.length && toks[i + 1].value === 'headless') {
+      hasHeadless = true;
+    }
+
+    if (value.startsWith('--config=')) patchPath = value.slice(9);
+    else if (value === '--config') patchPath = toks[i + 1]?.value || '';
+    else if (value.startsWith('--patch=') && value.length > '--patch='.length && !dqExpand) {
+      patchPath = value.slice('--patch='.length);
+    } else if (
+      value === '--patch' &&
+      i + 1 < toks.length &&
+      toks[i + 1].value.length > 0 &&
+      !toks[i + 1].value.startsWith('-') &&
+      !toks[i + 1].dqExpand
+    ) {
+      patchPath = toks[i + 1].value;
+    }
+  }
+  if (!hasHeadless || !patchPath || hasWorkspaceWrite) return { ok: false };
+  const base = path.basename(patchPath);
+  const overlay = base === 'pro.yml' ? 'pro.yml' : (base === 'flash.yml' ? 'flash.yml' : 'patch');
+  const tier = overlay === 'pro.yml' ? 'pro' : 'reflex';
+  return {
+    ok: true,
+    provider: 'dsh',
+    tier,
+    overlay,
+    detail: `dsh:${overlay}`,
+  };
+}
+
+function extractObservedCodexModel(payload) {
+  const candidates = [
+    payload?.toolResponse,
+    payload?.toolResult,
+    payload?.result,
+    payload?.output,
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    const text = typeof c === 'string'
+      ? c
+      : typeof c === 'object'
+        ? String(c.output || c.stdout || c.text || c.content || '')
+        : '';
+    if (!text) continue;
+    // Only inspect the Codex banner header (before the echoed `user` prompt block) to prevent prompt-echo spoofing.
+    const headerOnly = text.split(/^\s*user\s*$/m)[0] || '';
+    const m = /^\s*model:\s*([A-Za-z0-9._-]+)\s*$/m.exec(headerOnly);
+    if (m) return m[1].trim();
+  }
+  return '';
+}
+
+function parseCodexCommand(cmd, observedOutputModel = '') {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed) return { ok: false, isMutation: false };
+  const isBg = SHELL_BG_END_RE.test(masked.trim());
+  const m = CODEX_INVOCATION_RE.exec(masked);
+  if (!m) return { ok: false, isMutation: false };
+  const binToken = m[1] || '';
+  const after = masked.slice(m.index + m[0].length);
+  const hasMidBg = after.startsWith('&') && !after.startsWith('&&') && !/>$/.test(m[0]);
+  const codexArgs = m[2] || '';
+  const rawArgSlice = cmd.slice(m.index + m[0].length - codexArgs.length, m.index + m[0].length);
+  const parsed = parseArgTokens(rawArgSlice);
+  if (parsed.unclosed) return { ok: false, isMutation: false };
+
+  const toks = parsed.tokens;
+  if (toks.length === 0) return { ok: false, isMutation: false };
+
+  for (const t of toks) {
+    if (NOOP_FLAG_SET.has(t.value)) return { ok: false, isMutation: false };
+    if (t.dqExpand && (t.value.startsWith('-') || PURE_VAR_TOKEN_RE.test(t.value.trim()))) {
+      return { ok: false, isMutation: false };
+    }
+  }
+
+  let sub = '';
+  let subIdx = -1;
+  const globalValOpts = new Set([
+    '-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd',
+    '-s', '--sandbox', '--enable', '--disable', '-i', '--image', '--add-dir',
+  ]);
+  for (let i = 0; i < toks.length; i += 1) {
+    const v = toks[i].value;
+    if (globalValOpts.has(v)) {
+      i += 1;
+      continue;
+    }
+    if (v.startsWith('-')) continue;
+    sub = v;
+    subIdx = i;
+    break;
+  }
+
+  if (sub === 'apply' || sub === 'a') {
+    return { ok: false, isMutation: true, detail: 'codex:apply' };
+  }
+
+  let effectiveSub = sub;
+  if ((sub === 'exec' || sub === 'e') && subIdx >= 0 && subIdx + 1 < toks.length && toks[subIdx + 1].value === 'review') {
+    effectiveSub = 'review';
+  }
+
+  if (effectiveSub !== 'review' && effectiveSub !== 'exec' && effectiveSub !== 'e') {
+    return { ok: false, isMutation: false };
+  }
+
+  const sandboxes = [];
+  let hasApproveForMe = false;
+  let hasDangerBypass = false;
+  let hasReviewTarget = false;
+  let modelOverride = '';
+  let effortOverride = '';
+  let hasProfileOverride = false;
+  let hasIgnoreUserConfig = false;
+  let hasPositionalPromptOrStdin = false;
+
+  const valOpts = new Set([
+    '-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
+    '--enable', '--disable', '-i', '--image', '--add-dir', '--base', '--commit', '--title',
+    '-o', '--output-last-message', '--output-schema', '--color', '--remote', '--remote-auth-token-env',
+    '--local-provider', '--thread-source', '--cyber-access-program',
+  ]);
+
+  for (let i = 0; i < toks.length; i += 1) {
+    const { value, dqExpand } = toks[i];
+    if (i === subIdx || (effectiveSub === 'review' && sub !== 'review' && i === subIdx + 1)) continue;
+
+    if (value === '--approve-for-me') {
+      hasApproveForMe = true;
+      continue;
+    }
+    if (value === '--dangerously-bypass-approvals-and-sandbox') {
+      hasDangerBypass = true;
+      continue;
+    }
+    if (value === '--ignore-user-config') {
+      hasIgnoreUserConfig = true;
+      continue;
+    }
+    if (value === '--uncommitted') {
+      hasReviewTarget = true;
+      continue;
+    }
+    if (value === '--base' || value === '--commit') {
+      if (i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) {
+        hasReviewTarget = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (value.startsWith('--base=') || value.startsWith('--commit=')) {
+      if (value.split('=')[1]) hasReviewTarget = true;
+      continue;
+    }
+
+    if ((value === '-s' || value === '--sandbox') && i + 1 < toks.length) {
+      sandboxes.push(toks[i + 1].value);
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--sandbox=') && !dqExpand) {
+      sandboxes.push(value.slice('--sandbox='.length));
+      continue;
+    }
+
+    if ((value === '-m' || value === '--model') && i + 1 < toks.length) {
+      modelOverride = stripTomlQuotes(toks[i + 1].value);
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--model=') && !dqExpand) {
+      modelOverride = stripTomlQuotes(value.slice('--model='.length));
+      continue;
+    }
+    if (value.startsWith('-m') && value.length > 2 && !dqExpand) {
+      const rawM = value.slice(2);
+      modelOverride = stripTomlQuotes(rawM.startsWith('=') ? rawM.slice(1) : rawM);
+      continue;
+    }
+
+    if ((value === '-c' || value === '--config') && i + 1 < toks.length) {
+      const kv = toks[i + 1].value;
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const k = kv.slice(0, eq).trim();
+        const v = stripTomlQuotes(kv.slice(eq + 1));
+        if (k === 'model') modelOverride = v;
+        if (k === 'model_reasoning_effort') effortOverride = v.toLowerCase();
+      }
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--config=') && !dqExpand) {
+      const kv = value.slice('--config='.length);
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const k = kv.slice(0, eq).trim();
+        const v = stripTomlQuotes(kv.slice(eq + 1));
+        if (k === 'model') modelOverride = v;
+        if (k === 'model_reasoning_effort') effortOverride = v.toLowerCase();
+      }
+      continue;
+    }
+    if (value.startsWith('-c') && value.length > 2 && !dqExpand) {
+      const rawC = value.slice(2);
+      const kv = rawC.startsWith('=') ? rawC.slice(1) : rawC;
+      const eq = kv.indexOf('=');
+      if (eq > 0) {
+        const k = kv.slice(0, eq).trim();
+        const v = stripTomlQuotes(kv.slice(eq + 1));
+        if (k === 'model') modelOverride = v;
+        if (k === 'model_reasoning_effort') effortOverride = v.toLowerCase();
+      }
+      continue;
+    }
+
+    if ((value === '-p' || value === '--profile') && i + 1 < toks.length) {
+      hasProfileOverride = true;
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--profile=') || (value.startsWith('-p') && value.length > 2)) {
+      hasProfileOverride = true;
+      continue;
+    }
+
+    if (valOpts.has(value)) {
+      i += 1;
+      continue;
+    }
+
+    if (value === '-') {
+      hasPositionalPromptOrStdin = true;
+      continue;
+    }
+    if (value === '<') {
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('<')) {
+      continue;
+    }
+    if (value === '>' || value.startsWith('>')) {
+      // Output redirects are validated by SHELL_MUTATION_RE below; never treat redirect target as prompt
+      if (value === '>') i += 1;
+      continue;
+    }
+    if (!value.startsWith('-')) {
+      hasPositionalPromptOrStdin = true;
+    }
+  }
+
+  // F3: Classify mutating Codex invocations (fail-closed)
+  const hasNonReadOnlySandbox = sandboxes.some((s) => s !== 'read-only');
+  const isReadOnlySandbox = sandboxes.length > 0 && sandboxes.every((s) => s === 'read-only');
+
+  if (effectiveSub === 'exec' || effectiveSub === 'e') {
+    if (hasApproveForMe || hasDangerBypass || hasNonReadOnlySandbox || !isReadOnlySandbox) {
+      if (hasApproveForMe || hasDangerBypass || hasNonReadOnlySandbox || hasPositionalPromptOrStdin) {
+        return { ok: false, isMutation: true, detail: 'codex:exec-write' };
+      }
+      return { ok: false, isMutation: false };
+    }
+  }
+
+  // BLOCKER 2 fix: reject untrusted shim paths, unquoted chained mutations, or unexempted output redirects
+  const hasDisallowedShell = hasUnsafeAuditShell(cmd);
+  if (!isTrustedBinary(binToken, 'codex') || hasDisallowedShell) {
+    return { ok: false, isMutation: hasDisallowedShell };
+  }
+
+  if (isBg || hasMidBg || parsed.hasUnquotedExpansion || hasDangerBypass || hasApproveForMe || hasNonReadOnlySandbox) {
+    return { ok: false, isMutation: false };
+  }
+
+  if (effectiveSub === 'review') {
+    if (!hasReviewTarget && !hasPositionalPromptOrStdin) return { ok: false, isMutation: false };
+  } else {
+    if (!isReadOnlySandbox || !hasPositionalPromptOrStdin) return { ok: false, isMutation: false };
+  }
+
+  const defaults = readCodexConfigDefaults();
+  // Fail-closed: if -p/--profile or --ignore-user-config is passed, do not inherit top-level config.toml defaults.
+  // Never allow stdout banner parsing to override an isolated -p/--profile fail-closed boundary.
+  const inheritDefaults = !hasProfileOverride && !hasIgnoreUserConfig;
+  const safeObservedModel = /luna|reflex|flash/i.test(observedOutputModel) ? observedOutputModel : '';
+  const resolvedModel = modelOverride || safeObservedModel || (inheritDefaults ? defaults.model : '');
+  const resolvedEffort = (effortOverride || (inheritDefaults ? defaults.effort : '') || '').toLowerCase();
+
+  // 3-stratum capability classification:
+  // frontier: astra/terra + high+ (or --ignore-user-config built-in default model + high+ when no -m/-p/reflex output)
+  // standard: sol + high+ OR astra/terra + medium | reflex: luna or low/sol:medium or bare unpinned --ignore-user-config
+  const isFrontierModel = Boolean(resolvedModel && CODEX_FRONTIER_MODEL_RE.test(resolvedModel));
+  const isStandardModel = Boolean(resolvedModel && CODEX_STANDARD_MODEL_RE.test(resolvedModel));
+  const isUnpinnedDefaultHigh =
+    !resolvedModel && hasIgnoreUserConfig && !hasProfileOverride && CODEX_HIGH_EFFORTS.has(resolvedEffort);
+  let stratum = 'reflex';
+  if ((isFrontierModel && CODEX_HIGH_EFFORTS.has(resolvedEffort)) || isUnpinnedDefaultHigh) {
+    stratum = 'frontier';
+  } else if (
+    (isStandardModel && CODEX_HIGH_EFFORTS.has(resolvedEffort)) ||
+    (isFrontierModel && CODEX_MEDIUM_EFFORTS.has(resolvedEffort))
+  ) {
+    stratum = 'standard';
+  }
+  const tier = stratum === 'frontier' || stratum === 'standard' ? 'pro' : 'reflex';
+
+  return {
+    ok: true,
+    isMutation: false,
+    provider: 'codex',
+    tier,
+    stratum,
+    detail: `codex:${effectiveSub}:${stratum}:${resolvedModel || 'default'}:${resolvedEffort || 'unknown'}`,
+  };
+}
+
+const VIBE_NOOP_SUBCOMMANDS = new Set(['mcp', 'config', 'logout', 'help', 'update']);
+const VIBE_READONLY_TOOLS = new Set(['read_file', 'grep', 'glob', 'list_files', 'find_files', 'ls']);
+const VIBE_MUTATING_POLICIES = new Set(['auto-approve', 'accept-edits', 'smart-approve']);
+const VIBE_REFLEX_THINKING = new Set(['off', 'low']);
+
+function parseMistralVibeAudit(cmd) {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed) return { ok: false, isMutation: false };
+  const isBg = SHELL_BG_END_RE.test(masked.trim());
+  const m = VIBE_INVOCATION_RE.exec(masked);
+  if (!m) return { ok: false, isMutation: false };
+  const binToken = m[1] || '';
+  const after = masked.slice(m.index + m[0].length);
+  const hasMidBg = after.startsWith('&') && !after.startsWith('&&') && !/>$/.test(m[0]);
+  const vibeArgs = m[2] || '';
+  const rawArgSlice = cmd.slice(m.index + m[0].length - vibeArgs.length, m.index + m[0].length);
+  const parsed = parseArgTokens(rawArgSlice);
+  if (parsed.unclosed) return { ok: false, isMutation: false };
+
+  const toks = parsed.tokens;
+  if (toks.length === 0) return { ok: false, isMutation: false };
+
+  for (const t of toks) {
+    if (NOOP_FLAG_SET.has(t.value) || t.value === '-v' || t.value === '--setup' || t.value === '--check-upgrade') {
+      return { ok: false, isMutation: false };
+    }
+    if (t.dqExpand && (t.value.startsWith('-') || PURE_VAR_TOKEN_RE.test(t.value.trim()))) {
+      return { ok: false, isMutation: false };
+    }
+  }
+
+  let hasHeadlessPrompt = false;
+  const approvalPolicies = [];
+  const agents = [];
+  let hasMutatingFlag = false;
+  let modelOverride = '';
+  let thinkingOverride = '';
+  const enabledTools = [];
+
+  const valOpts = new Set([
+    '--workdir', '--resume', '--session-id', '--output', '--max-turns', '--max-price',
+    '--max-tokens', '--time-limit', '--system-prompt-file', '--add-dir', '--disabled-tools',
+  ]);
+
+  for (let i = 0; i < toks.length; i += 1) {
+    const { value, dqExpand } = toks[i];
+    if (i === 0 && VIBE_NOOP_SUBCOMMANDS.has(value)) return { ok: false, isMutation: false };
+
+    if (value === '--auto-approve' || value === '--yolo' || value === '--smart-approve') {
+      hasMutatingFlag = true;
+      continue;
+    }
+    if (value === '--worktree' || value.startsWith('--worktree=') || value === '--output-dir' || value.startsWith('--output-dir=')) {
+      hasMutatingFlag = true;
+      if ((value === '--worktree' || value === '--output-dir') && i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (value === '-p' || value === '--prompt') {
+      hasHeadlessPrompt = true;
+      if (i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) i += 1;
+      continue;
+    }
+    if (value.startsWith('--prompt=') || (value.startsWith('-p') && value.length > 2)) {
+      hasHeadlessPrompt = true;
+      continue;
+    }
+    if (value === '--prompt-file' && i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) {
+      hasHeadlessPrompt = true;
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--prompt-file=') && value.length > '--prompt-file='.length) {
+      hasHeadlessPrompt = true;
+      continue;
+    }
+
+    if (value === '--approval-policy' && i + 1 < toks.length) {
+      approvalPolicies.push(toks[i + 1].value.trim().toLowerCase());
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--approval-policy=') && !dqExpand) {
+      approvalPolicies.push(value.slice('--approval-policy='.length).trim().toLowerCase());
+      continue;
+    }
+
+    if (value === '--agent') {
+      agents.push(i + 1 < toks.length ? toks[i + 1].value.trim().toLowerCase() : '');
+      if (i + 1 < toks.length) i += 1;
+      continue;
+    }
+    if (value.startsWith('--agent=') && !dqExpand) {
+      agents.push(value.slice('--agent='.length).trim().toLowerCase());
+      continue;
+    }
+
+    if (value === '--enabled-tools' && i + 1 < toks.length) {
+      for (const tool of toks[i + 1].value.split(',')) {
+        const trimmed = tool.trim().toLowerCase();
+        if (trimmed) enabledTools.push(trimmed);
+      }
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--enabled-tools=') && !dqExpand) {
+      for (const tool of value.slice('--enabled-tools='.length).split(',')) {
+        const trimmed = tool.trim().toLowerCase();
+        if (trimmed) enabledTools.push(trimmed);
+      }
+      continue;
+    }
+
+    if (value === '--model' && i + 1 < toks.length) {
+      modelOverride = toks[i + 1].value.trim().toLowerCase();
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--model=') && !dqExpand) {
+      modelOverride = value.slice('--model='.length).trim().toLowerCase();
+      continue;
+    }
+
+    if (value === '--thinking' && i + 1 < toks.length) {
+      thinkingOverride = toks[i + 1].value.trim().toLowerCase();
+      i += 1;
+      continue;
+    }
+    if (value.startsWith('--thinking=') && !dqExpand) {
+      thinkingOverride = value.slice('--thinking='.length).trim().toLowerCase();
+      continue;
+    }
+
+    if (valOpts.has(value)) {
+      i += 1;
+      continue;
+    }
+  }
+
+  const hasNonAskPolicy = approvalPolicies.some(p => p !== 'ask');
+  const isAllAskPolicy = approvalPolicies.length > 0 && approvalPolicies.every(p => p === 'ask');
+  const hasMutatingAgent = agents.length > 1 || agents.some(a => a !== 'default' && a !== 'ask');
+  const hasNonReadOnlyTool = enabledTools.some(t => !VIBE_READONLY_TOOLS.has(t));
+  if (hasMutatingFlag || hasNonAskPolicy || hasMutatingAgent || hasNonReadOnlyTool) {
+    return { ok: false, isMutation: true, detail: 'mistral-vibe:write' };
+  }
+
+  const hasDisallowedShell = hasUnsafeAuditShell(cmd);
+  if (!isTrustedBinary(binToken, 'vibe') || hasDisallowedShell) {
+    return { ok: false, isMutation: hasDisallowedShell };
+  }
+
+  if (isBg || hasMidBg || parsed.hasUnquotedExpansion) {
+    return { ok: false, isMutation: false };
+  }
+
+  // Fail-closed: require headless prompt, explicit `--approval-policy ask`, and read-only `--enabled-tools`
+  if (!hasHeadlessPrompt || !isAllAskPolicy || enabledTools.length === 0) {
+    return { ok: false, isMutation: false };
+  }
+
+  const isReflex =
+    VIBE_REFLEX_THINKING.has(thinkingOverride) ||
+    /(?:mini|small|flash|reflex)/i.test(modelOverride);
+  const tier = isReflex ? 'reflex' : 'pro';
+  const stratum = isReflex ? 'reflex' : 'standard';
+
+  return {
+    ok: true,
+    isMutation: false,
+    provider: 'mistral-vibe',
+    tier,
+    stratum,
+    detail: `mistral-vibe:${stratum}:${modelOverride || 'default'}`,
+  };
+}
+
+let quorumNotice = '';
+try {
+  const raw = fs.readFileSync(0, 'utf8');
+  const payload = raw.trim() ? JSON.parse(raw) : {};
+  const convId = String(payload.conversationId || '');
+  if (!convId) {
+    process.stdout.write('{}');
+    process.exit(0);
+  }
+  const cwd = String(payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : '') || '');
+
+  const tc = payload.toolCall || {};
+  const toolName = String(tc.name || '').toLowerCase();
+  const args = tc.args || tc.arguments || {};
+  const policy = readActivePairConfig(cwd);
+  let target;
+  const hasError = Boolean(payload.error);
+  const rawStep = Number(payload.stepIdx || 0);
+
+  updateStateLocked(convId, (state) => {
+    let changed = reconcilePendingBackgroundAudits(convId, state, policy);
+    let auditEvaluated = changed;
+    const prevProMut = Number(state.lastProMutationStep || 0);
+    const prevProAudit = Math.max(Number(state.lastSecondBrainProStep || 0), Number(state.lastDshProStep || 0));
+    const prevMax = Math.max(
+      Number(state.lastMutationStep || 0),
+      Number(state.lastSecondBrainStep || 0),
+      Number(state.lastDshStep || 0),
+      Number(state.lastCasebookTouchStep || 0),
+      Number(state.lastFixIncidentStep || 0),
+    );
+    const stepIdx = rawStep > prevMax ? rawStep : prevMax + 1;
+
+    const noteProMutation = () => {
+      if (prevProAudit > 0 && prevProAudit >= prevProMut) {
+        state.metrics.postAuditReworks += 1;
+        state.metrics.reworkStreak = (state.metrics.reworkStreak || 0) + 1;
+        state.lastFixIncidentStep = Math.max(Number(state.lastFixIncidentStep || 0), stepIdx);
+        state.lastFixIncidentSummary = `post-audit rework (step ${stepIdx})`;
+      }
+      state.metrics.codeMutations += 1;
+    };
+
+    const recordAudit = (audit, outputInfo = { provided: false, text: '' }) => {
+      auditEvaluated = true;
+      applyAuditOutcome(state, policy, audit, outputInfo, {
+        hasError,
+        stepIdx,
+        snap: target,
+        prevProMut,
+        prevProAudit,
+      });
+    };
+
+function extractToolOutputInfo(payload) {
+  const candidates = [
+    payload?.toolResponse,
+    payload?.tool_response,
+    payload?.toolResult,
+    payload?.tool_result,
+    payload?.result,
+    payload?.response,
+    payload?.output,
+    payload?.toolOutput,
+  ];
+  let provided = false;
+  for (const c of candidates) {
+    if (c === undefined || c === null) continue;
+    provided = true;
+    let text = '';
+    if (typeof c === 'string') {
+      text = c;
+    } else if (typeof c === 'object') {
+      const fields = [c.output, c.stdout, c.text, c.content, c.result];
+      const hit = fields.find((v) => typeof v === 'string' && v.length > 0);
+      text = hit || '';
+    }
+    if (text) return { provided: true, text };
+  }
+  // Antigravity PostToolUse may omit stdout (or send only metadata like { exitCode: 0 });
+  // fall back to the host-written step output file on disk when conversationId and stepIdx are present.
+  const cid = String(payload?.conversationId || '').trim();
+  const sIdx = Number(payload?.stepIdx || 0);
+  if (cid && /^[A-Za-z0-9_-]{8,128}$/.test(cid) && Number.isInteger(sIdx) && sIdx > 0) {
+    const stepOutPath = path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity',
+      'brain',
+      cid,
+      '.system_generated',
+      'steps',
+      String(sIdx),
+      'output.txt',
+    );
+    try {
+      if (fs.existsSync(stepOutPath)) {
+        const diskText = fs.readFileSync(stepOutPath, 'utf8');
+        return { provided: true, text: diskText };
+      }
+    } catch {
+      // ignore disk read errors
+    }
+  }
+  return { provided, text: '' };
+}
+
+function extractToolOutputText(payload) {
+  return extractToolOutputInfo(payload).text;
+}
+
+// A structured council reports actual participants. Never infer votes for skipped
+// members or interpret the zero-valued BLOCK counter in a valid envelope as a veto.
+function parseCouncil(args, output, isBackgrounded = false) {
+  const tokens = parseArgTokens(args).tokens.map(t => t.value);
+  if (!tokens.some(t => t === '--symmetric' || t === '--symmetric=true')) return { ok: false };
+  const members = option(tokens, ['--members']) ?? null;
+  const pair = policy;
+  const requested = members === null ? (pair.council.defaultMembers || pair.verifiers) : members.split(',').map(s => s.trim());
+  const tierOverride = option(tokens, ['--tier']) ?? null;
+  if (isBackgrounded) {
+    return {
+      ok: true,
+      council: true,
+      blocked: false,
+      audits: [],
+      councilMeta: { requestedMembers: requested, tierOverride },
+    };
+  }
+  let results;
+  let verdictText = output.trim();
+  let blocked = false;
+  let failed = false;
+  if (verdictText.startsWith('{')) {
+    let envelope;
+    try { envelope = JSON.parse(verdictText); } catch { return { ok: false }; }
+    failed = Boolean(envelope.error) || envelope.status === 'STRATUM_0_ONLY';
+    if (Array.isArray(envelope.results)) {
+      results = envelope.results;
+      failed ||= results.some(r => !r || r.error || r.status === 'failed');
+      blocked = envelope.deviationMatrix?.verdictCounts?.BLOCK > 0;
+      verdictText = [envelope.verdict, ...results.map(r => JSON.stringify(r?.output ?? r?.verdict))].join('\n');
+    }
+  }
+  blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
+  if (blocked) return { ok: true, council: true, blocked };
+  if (failed || /\b(?:error|failed|STRATUM_0_ONLY)\b/i.test(verdictText)) return { ok: false };
+  const audits = [];
+  for (const provider of pair.verifiers) {
+    if (!requested.includes(provider)) continue;
+    const matching = results?.filter(r => r.adapter === provider);
+    if (matching?.length !== 1 || matching[0].status !== 'ok') continue;
+    const result = matching[0];
+    const memberOut = [result.verdict, result.output].filter(v => v !== undefined && v !== null && String(v).trim()).map(String).join('\n');
+    if (!memberOut) continue;
+    if (/\b(?:CONCERN|UNPARSED|NO\s+EVALUADO|SKIPPED)\b/i.test(memberOut)) continue;
+    const requestedTier = tierOverride ?? pair.council.memberTiers?.[provider]
+      ?? (provider === 'dsh' ? 'reflex' : 'standard');
+    const tier = proTier(requestedTier) && proTier(result.tier ?? requestedTier) &&
+      !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
+    audits.push({ provider, tier, detail: 'council --symmetric' });
+  }
+  return { ok: true, council: true, blocked, audits };
+}
+
+function parseBrainCoordinatorAudit(cmd, outputText = '', isBackgrounded = false) {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed || SHELL_BG_END_RE.test(masked.trim())) return { ok: false };
+  if (hasUnsafeAuditShell(cmd)) return { ok: false };
+  const m = BRAIN_AUDIT_INVOCATION_RE.exec(masked);
+  if (!m) return { ok: false };
+  const binToken = m[1] || '';
+  const base = path.posix.basename(binToken);
+  if (!isTrustedBinary(binToken, base)) return { ok: false };
+  const args = (m[2] || '').trim();
+  if (/(?:^|\s)(?:--help|-h|--version|-V)\b/.test(args)) return { ok: false };
+  const action = base === 'agent-governor' ? args.replace(/^brain\s+/, '') : args;
+  if (base === 'agent-governor' && action === args) return { ok: false };
+  if (/^council(?:\s|$)/.test(action)) return parseCouncil(action, outputText, isBackgrounded);
+  if (!/^audit(?:\s|$)/.test(action)) return { ok: false };
+  const tokens = parseArgTokens(action).tokens.map(t => t.value);
+  const provider = option(tokens, ['--auditor']) ?? policy.auditor;
+  const tier = proTier(option(tokens, ['--tier']) ?? 'frontier') ? 'pro' : 'reflex';
+  if (!policy.verifiers.includes(provider)) return { ok: false };
+  if (!isBackgrounded && /STRATUM_0_ONLY/.test(outputText)) return { ok: false };
+  return { ok: true, isBrainAudit: true, provider, tier, detail: `${base}:audit(${provider}/${tier})` };
+}
+
+function proTier(value) {
+  return /^(?:auto:)?(?:standard|frontier)$/i.test(value);
+}
+
+function option(tokens, names) {
+  const matches = [];
+  for (const [i, token] of tokens.entries()) {
+    if (token === '--') return '';
+    for (const name of names) {
+      if (token === name) matches.push(tokens[i + 1] || '');
+      if (token.startsWith(name + '=')) matches.push(token.slice(name.length + 1));
+    }
+  }
+  return matches.length > 1 ? '' : matches[0];
+}
+
+function auditTarget(cmd, base) {
+  const { masked, unclosed } = maskQuotedShellMetachars(cmd);
+  if (unclosed) return null;
+  let dir = base;
+  const resolveDir = value => {
+    if (!value || /[`$]/.test(value) || value === '-' || (!dir && !path.isAbsolute(value))) return '';
+    return path.resolve(dir || '.', value.replace(/^~(?=\/|$)/, os.homedir()));
+  };
+  let offset = 0;
+  for (const separator of masked.matchAll(/&&|\|\||[;|\n]/g)) {
+    const part = parseArgTokens(cmd.slice(offset, separator.index)).tokens.map(t => t.value);
+    if (part[0] === 'cd' && separator[0] === '&&' && part.length === 2) dir = resolveDir(part[1]);
+    else if (part[0] === 'git' && part[1] === '-C' && separator[0] === '|') dir = resolveDir(part[2]);
+    else return null;
+    if (!dir) return null;
+    offset = separator.index + separator[0].length;
+  }
+  const tokens = parseArgTokens(cmd.slice(offset)).tokens.map(t => t.value);
+  const explicit = option(tokens, ['--repo', '--cd', '-C', '--workdir']);
+  if (explicit !== undefined) dir = resolveDir(explicit);
+  return auditSnapshot(dir);
+}
+
+    if (toolName === 'run_command') {
+      const cmd = String(args.CommandLine || args.command || args.cmd || '').trim();
+      const outInfo = extractToolOutputInfo(payload);
+      const isBgBanner = isBackgroundTaskOutput(outInfo.text);
+      const bgRef = !hasError && isBgBanner ? extractBackgroundTaskRef(convId, outInfo.text) : null;
+      const dshAudit = parseDshAudit(cmd);
+      const observedModel = extractObservedCodexModel(payload);
+      const codexRes = dshAudit.ok ? { ok: false, isMutation: false } : parseCodexCommand(cmd, observedModel);
+      const vibeAudit = dshAudit.ok || codexRes.ok ? { ok: false, isMutation: false } : parseMistralVibeAudit(cmd);
+      const brainAudit =
+        dshAudit.ok || codexRes.ok || vibeAudit.ok
+          ? { ok: false }
+          : parseBrainCoordinatorAudit(cmd, outInfo.text, isBgBanner);
+
+      let forceReflex = false;
+      if (dshAudit.ok || codexRes.ok || vibeAudit.ok || brainAudit.ok) {
+        target = auditTarget(cmd.trim(), args.Cwd || args.cwd || cwd);
+        const flags = parseArgTokens(cmd).tokens.map(t => t.value);
+        if (flags.some(t => /(?:^|[=/:_-])(?:flash|reflex)(?:\.ya?ml)?$/i.test(t))) {
+          forceReflex = true;
+          for (const audit of [dshAudit, codexRes, vibeAudit, brainAudit, ...(brainAudit.audits || [])]) audit.tier = 'reflex';
+        }
+      }
+
+      const matchedAudit = dshAudit.ok
+        ? dshAudit
+        : codexRes.ok
+          ? codexRes
+          : vibeAudit.ok
+            ? vibeAudit
+            : brainAudit.ok
+              ? brainAudit
+              : null;
+
+      if (matchedAudit && isBgBanner) {
+        // Fail-closed: never fall through to synchronous credit if a background banner has an invalid/foreign taskId.
+        if (bgRef) {
+          const pendingAudit = matchedAudit.council
+            ? {
+                council: true,
+                councilMeta: { ...(matchedAudit.councilMeta || {}), forceReflex },
+              }
+            : {
+                provider: matchedAudit.provider,
+                tier: matchedAudit.tier,
+                overlay: matchedAudit.overlay || '',
+                detail: matchedAudit.detail,
+                isBrainAudit: Boolean(matchedAudit.isBrainAudit),
+              };
+          enqueuePendingBackgroundAudit(state, {
+            taskId: bgRef.taskId,
+            logPath: bgRef.logPath,
+            transcriptOffset: bgRef.transcriptOffset,
+            stepIdx,
+            prevProMut,
+            prevProAudit,
+            audit: pendingAudit,
+            target,
+            createdAt: new Date().toISOString(),
+          });
+          changed = true;
+        }
+      } else if (dshAudit.ok) {
+        recordAudit(dshAudit, outInfo);
+        changed = true;
+      } else if (codexRes.ok) {
+        recordAudit(codexRes, outInfo);
+        changed = true;
+      } else if (vibeAudit.ok) {
+        recordAudit(vibeAudit, outInfo);
+        changed = true;
+      } else if (brainAudit.council) {
+        if (brainAudit.blocked) {
+          // A veto invalidates all prior clearances and arms the Casebook once.
+          recordAudit({ provider: 'council', tier: 'pro', blocked: true }, outInfo);
+        } else if (!hasError && (!outInfo.provided || outInfo.text.trim())) {
+          for (const audit of brainAudit.audits) recordAudit(audit, outInfo);
+        }
+        changed = true;
+      } else if (brainAudit.ok) {
+        recordAudit(brainAudit, outInfo);
+        changed = true;
+      } else if (!hasError) {
+        const maskedCmd = maskQuotedStringsForShellScan(cmd);
+        const isFixCommit =
+          /\bgit(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))?\s+commit\b/i.test(cmd) &&
+          !/\s--dry-run\b/i.test(maskedCmd) &&
+          /(?:\s-(?:[a-zA-Z]*m)|--message(?:=|\s+))\s*["']?(?:fix|hotfix)(?:\([^)]*\))?[:!]/i.test(cmd);
+        if (isFixCommit) {
+          state.lastFixIncidentStep = Math.max(Number(state.lastFixIncidentStep || 0), stepIdx);
+          state.lastFixIncidentSummary = `fix commit: ${cmd.slice(0, 90)}`;
+          changed = true;
+        }
+        const isPureCommitOrUpload =
+          !/\s(?:-[a-zA-Z]*a[a-zA-Z]*|--all)\b/.test(maskedCmd) &&
+          /^\s*(?:gdrive\s+mutate\s+upload\b[^;&|\n><]*|(?:cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*)?git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))?\s+(?:commit|push)\b[^;&|\n><]*(?:\s*&&\s*git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))?\s+push\b[^;&|\n><]*)?)$/i.test(cmd);
+        if (
+          isPureCommitOrUpload &&
+          /\bgit\b.*\bcommit\b/i.test(maskedCmd) &&
+          !/\bgit\b.*\badd\b/i.test(maskedCmd) &&
+          target?.root &&
+          target?.rev
+        ) {
+          // Carry forward already-verified pro quorum across a pure git commit (no new files staged
+          // in the same command; HEAD advances without changing audited content).
+          const lastProMutNow = Number(state.lastProMutationStep || 0);
+          if (state.lastProAuditRoot === target.root && Number(state.lastSecondBrainProStep || 0) > lastProMutNow) {
+            state.lastProAuditRevision = target.rev;
+            changed = true;
+          }
+          if (state.byProvider && typeof state.byProvider === 'object') {
+            for (const ps of Object.values(state.byProvider)) {
+              if (ps && ps.lastProAuditRoot === target.root && Number(ps.lastProStep || 0) > lastProMutNow) {
+                ps.lastProAuditRevision = target.rev;
+                changed = true;
+              }
+            }
+          }
+        }
+        if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || SHELL_MUTATION_RE.test(maskShellForMutationScan(cmd)))) {
+          noteProMutation();
+          state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+          state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          state.lastMutationSummary = `run_command: ${cmd.slice(0, 90)}`;
+          changed = true;
+        }
+      }
+    } else if (FILE_WRITE_TOOLS.has(toolName)) {
+      const targetPath = String(args.Path || args.TargetFile || args.file_path || args.path || '');
+      if (!hasError && !SCRATCH_AUDIT_PROMPT_RE.test(targetPath)) {
+        const isPostmortemFile =
+          isLowRiskDocPath(targetPath) &&
+          /(?:^|\/)docs\/ENGINEERING_POSTMORTEMS\.md$/i.test(targetPath.replace(/\\/g, '/'));
+        if (isPostmortemFile) {
+          // Casebook entries are already validated deterministically by casebook-tier0-guard.mjs + verify-casebook.mjs;
+          // updating lastCasebookTouchStep without re-arming lastMutationStep prevents cascading double Stop-Gate loops.
+          state.lastCasebookTouchStep = Math.max(Number(state.lastCasebookTouchStep || 0), stepIdx);
+        } else {
+          state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+          if (isLowRiskDocPath(targetPath)) {
+            state.metrics.docMutations += 1;
+          } else {
+            noteProMutation();
+            state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          }
+          state.lastMutationSummary = `${toolName}: ${path.basename(targetPath) || targetPath}`;
+          if (targetPath) {
+            try {
+              const absTarget = path.resolve(cwd || process.cwd(), targetPath);
+              let mutDir = fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory() ? absTarget : path.dirname(absTarget);
+              while (mutDir && !fs.existsSync(mutDir)) {
+                const parent = path.dirname(mutDir);
+                if (parent === mutDir) break;
+                mutDir = parent;
+              }
+              if (mutDir && fs.existsSync(mutDir)) {
+                const mutSnap = auditSnapshot(mutDir);
+                if (mutSnap && mutSnap.rev && mutSnap.root) {
+                  state.lastMutationRoot = mutSnap.root;
+                }
+              }
+            } catch {
+              // non-fatal: synthetic or non-existent target path
+            }
+          }
+        }
+        changed = true;
+      }
+    } else if (DELEGATION_TOOLS.has(toolName)) {
+      const swarmAction = String(args.action || '').toLowerCase();
+      if (toolName === 'swarm' && SWARM_READONLY_ACTIONS.has(swarmAction)) {
+        return false;
+      }
+      const subagentType = String(args.TypeName || args.typeName || '').toLowerCase();
+      if (toolName === 'invoke_subagent' && SUBAGENT_READONLY_TYPES.has(subagentType)) {
+        return false;
+      }
+      state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+      if (toolName === 'swarm' || toolName === 'run_workflow') {
+        noteProMutation();
+        state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+      } else {
+        state.metrics.docMutations += 1;
+      }
+      state.lastMutationSummary = `${toolName}: ${String(args.Role || args.Description || args.Recipient || args.action || 'delegated')}`;
+      changed = true;
+    }
+
+    if (auditEvaluated && Number(state.lastProMutationStep || 0) > 0) {
+      const cwdSnap = auditSnapshot(cwd);
+      const effSnap =
+        cwdSnap && !cwdSnap.rev && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
+          ? auditSnapshot(state.lastMutationRoot) || cwdSnap
+          : cwdSnap;
+      const view = getEffectiveAuditView(state, policy, effSnap, Number(state.lastProMutationStep || 0));
+      const repoLabel = path.basename((effSnap && effSnap.root) || cwd || 'workspace');
+      quorumNotice = view.satisfied
+        ? `[QUORUM OK] ${view.count}/${policy.minIndependentVerifiers} independent families verified for ${repoLabel} — safe to deliver final reply.`
+        : `[QUORUM PENDING] ${view.count}/${policy.minIndependentVerifiers} verified for ${repoLabel} — run ${Math.max(1, policy.minIndependentVerifiers - view.count)} more independent family audit(s) BEFORE writing your final reply.`;
+    }
+
+    if (changed) {
+      state.lastToolSeen = toolName;
+      state.updatedAt = new Date().toISOString();
+      return true;
+    }
+    return false;
+  });
+} catch {
+  // Never fail tool pipeline
+}
+
+process.stdout.write(quorumNotice ? JSON.stringify({ systemMessage: quorumNotice }) : '{}');
