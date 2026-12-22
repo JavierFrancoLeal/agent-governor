@@ -335,7 +335,7 @@ if (isDirectEntrypoint) {
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "agent-governor", version: "1.0.0" },
+            serverInfo: { name: "agent-governor", version: "1.1.1" },
           },
         });
         return;

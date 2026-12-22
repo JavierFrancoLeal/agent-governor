@@ -290,7 +290,25 @@ export function runGovernorCheck({
             continue;
           }
           const abs = path.resolve(resolvedRoot, trimmed);
-          if (!abs.startsWith(resolvedRoot + path.sep) || !fs.existsSync(abs)) {
+          const workspaceParent = path.dirname(resolvedRoot);
+          const inRepo = abs.startsWith(resolvedRoot + path.sep);
+          const siblingMatch = /^\.\.\/([^/\\]+)\/.+/.exec(trimmed.replace(/\\/g, "/"));
+          const siblingRoot = siblingMatch ? path.join(workspaceParent, siblingMatch[1]) : null;
+          const inSiblingRepo =
+            Boolean(siblingRoot) &&
+            abs.startsWith(siblingRoot + path.sep) &&
+            fs.existsSync(path.join(siblingRoot, ".git"));
+          let isRegularFile = false;
+          if ((inRepo || inSiblingRepo) && fs.existsSync(abs)) {
+            try {
+              const realAbs = fs.realpathSync(abs);
+              const realBase = fs.realpathSync(inRepo ? resolvedRoot : siblingRoot);
+              isRegularFile = realAbs.startsWith(realBase + path.sep) && fs.statSync(realAbs).isFile();
+            } catch {
+              isRegularFile = false;
+            }
+          }
+          if (!isRegularFile) {
             missingFiles.push(trimmed);
             continue;
           }
