@@ -1501,3 +1501,37 @@ test('P1: another family keeps the fail-closed block when its unparsed audit rep
   assert.deepEqual(events.filter((e) => e.eventType === 'AUDIT_VERDICT').map((e) => e.verdict), ['BLOCK']);
 });
 
+test('R8: normalizeMinimaxReview turns unperformed pass reviews into UNPARSED', async () => {
+  const { normalizeMinimaxReview } = await import('../src/brain/adapters.mjs');
+  const raw = JSON.stringify({
+    output: {
+      type: 'review.result',
+      verdict: 'pass',
+      summary: 'Review could not be performed: every read-only investigation path was denied in this run. No file content, git diff, or test output could be inspected.',
+      findings: [],
+    },
+  });
+  const rendered = normalizeMinimaxReview(raw);
+  assert.match(rendered, /\nVERDICT: UNPARSED$/);
+  assert.doesNotMatch(rendered, /VERDICT: PASS/);
+
+  // A legitimate PASS that merely quotes the error message must stay PASS.
+  const quoted = JSON.stringify({
+    output: {
+      type: 'review.result',
+      verdict: 'pass',
+      summary: 'Verified the regression test for the message "Review could not be performed". All checks passed.',
+      findings: [],
+    },
+  });
+  assert.match(normalizeMinimaxReview(quoted), /\nVERDICT: PASS$/);
+});
+
+test('R8: mistral-vibe adapter uses bounded read-only smart-approve headless flags', () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'src', 'brain', 'adapters.mjs'), 'utf8');
+  assert.match(src, /'--approval-policy',\s*'smart-approve'/);
+  assert.match(src, /'--enabled-tools',\s*'read_file'/);
+  assert.match(src, /'--max-turns',\s*'10'/);
+  assert.match(src, /'--time-limit',\s*'90'/);
+});
+

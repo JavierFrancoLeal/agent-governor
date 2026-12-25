@@ -99,7 +99,7 @@ function run(mode, payload, root) {
     input: JSON.stringify(payload),
     encoding: 'utf8',
     timeout: 30000,
-    env: { ...process.env, HOME, AGENT_GOVERNOR_ROOT: root, MINIMAX_HOOKS_DATA: DATA },
+    env: { ...process.env, HOME, AGENT_GOVERNOR_ROOT: root, MINIMAX_HOOKS_DATA: DATA, MINIMAX_STRICT_NO_PTC: '0' },
   });
   return { status: res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
 }

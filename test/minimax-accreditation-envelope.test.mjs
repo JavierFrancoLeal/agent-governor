@@ -134,7 +134,7 @@ function runAdapter(mode, payload, { root, extraEnv = {} } = {}) {
     input: JSON.stringify(payload),
     encoding: 'utf8',
     timeout: 30000,
-    env: { ...process.env, HOME, AGENT_GOVERNOR_ROOT: root, MINIMAX_HOOKS_DATA: DATA, ...extraEnv },
+    env: { ...process.env, HOME, AGENT_GOVERNOR_ROOT: root, MINIMAX_HOOKS_DATA: DATA, MINIMAX_STRICT_NO_PTC: '0', ...extraEnv },
   });
   return { status: res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
 }
@@ -1052,5 +1052,246 @@ test('R6-I18: recordUncreditableAudit overwrites stale lastAuditDecision', () =>
   assert.equal(state.lastAuditDecisionReason, 'no-identifiable-output');
 });
 
+test('R7-F03: command/builtin prefixed cd inside substitution is refused; command -v cd is allowed', () => {
+  const repo = mkRepo('r7-f03');
+  const root = mkFakeRoot('r7-f03-root', path.join(TMP, 'r7-f03-tracker.jsonl'));
+  const bad = [
+    'echo "$(command cd /tmp && pwd)"',
+    'echo "$(command -- cd /tmp && pwd)"',
+    'echo "$(command "cd" /tmp && pwd)"',
+    'echo "$(FOO="one two" command cd /tmp && pwd)"',
+    'echo "$(builtin cd /tmp && pwd)"',
+    'echo "$(time -f %e cd /tmp && pwd)"',
+    'echo "$(' + 'time '.repeat(13) + 'cd /tmp && pwd)"',
+  ];
+  for (const command of bad) {
+    const r = runAdapter(
+      'pretool',
+      { hook_event_name: 'PreToolUse', session_id: 'r7-f03', cwd: repo, tool_name: 'bash', tool_input: { command } },
+      { root },
+    );
+    assert.equal(r.status, 2, 'prefixed cd in substitution must be refused: ' + command + ' -> ' + r.stderr);
+    assert.match(r.stderr, /substitution|directory/);
+  }
+  const ok = runAdapter(
+    'pretool',
+    { hook_event_name: 'PreToolUse', session_id: 'r7-f03-ok', cwd: repo, tool_name: 'bash', tool_input: { command: 'echo "$(command -v cd)"' } },
+    { root },
+  );
+  assert.equal(ok.status, 0, 'command -v cd is read-only lookup and must not be refused: ' + ok.stderr);
+});
 
+test('R7-F04: voided DSH vote does not resurrect across normalizeState()', () => {
+  const state = coreState.defaultState();
+  state.lastMutationStep = 3;
+  state.lastProMutationStep = 0;
+  coreState.applyAuditOutcome(state, POLICY, { provider: 'dsh', tier: 'pro', detail: 'd' }, PASS_OUT, {
+    hasError: false, stepIdx: 5, snap: SNAP, origin: 'direct',
+  });
+  assert.equal(state.lastDshStep, 5);
+  coreState.applyAuditOutcome(
+    state,
+    POLICY,
+    { provider: 'codex', tier: 'pro', detail: 'd', isBrainAudit: true },
+    { provided: true, text: 'VERDICT: REJECT' },
+    { hasError: false, stepIdx: 6, snap: SNAP, origin: 'direct' },
+  );
+  assert.equal(state.lastDshStep, 0, 'legacy lastDshStep mirror must be cleared when DSH vote is voided');
+  const reloaded = coreState.normalizeState(JSON.parse(JSON.stringify(state)));
+  assert.equal(reloaded.byProvider.dsh.lastStep, 0, 'reloading state must not resurrect voided DSH vote');
+  const view = coreState.getEffectiveAuditView(reloaded, POLICY, SNAP);
+  assert.equal(view.lastAuditStep, 0, 'voided DSH vote must not pass Stop Gate after reload');
+
+  // Reflex vote on the same root must also be cleared by a veto.
+  const rState = coreState.defaultState();
+  rState.lastMutationStep = 3;
+  rState.lastProMutationStep = 0;
+  coreState.applyAuditOutcome(rState, POLICY, { provider: 'dsh', tier: 'reflex', detail: 'd' }, PASS_OUT, {
+    hasError: false, stepIdx: 5, snap: SNAP, origin: 'direct',
+  });
+  coreState.applyAuditOutcome(
+    rState,
+    POLICY,
+    { provider: 'codex', tier: 'pro', detail: 'd', isBrainAudit: true },
+    { provided: true, text: 'VERDICT: REJECT' },
+    { hasError: false, stepIdx: 6, snap: SNAP, origin: 'direct' },
+  );
+  assert.equal(coreState.getEffectiveAuditView(rState, POLICY, SNAP, 0).lastAuditStep, 0, 'veto must clear reflex vote on same root');
+
+  // Pro vote on a DIFFERENT revision (SNAP2) must survive a veto on SNAP.
+  const crossRev = coreState.defaultState();
+  crossRev.lastMutationStep = 3;
+  crossRev.lastProMutationStep = 0;
+  coreState.applyAuditOutcome(crossRev, POLICY, { provider: 'dsh', tier: 'pro', detail: 'd' }, PASS_OUT, {
+    hasError: false, stepIdx: 6, snap: SNAP2, origin: 'direct',
+  });
+  coreState.applyAuditOutcome(
+    crossRev,
+    POLICY,
+    { provider: 'codex', tier: 'pro', detail: 'd', isBrainAudit: true },
+    { provided: true, text: 'VERDICT: REJECT' },
+    { hasError: false, stepIdx: 7, snap: SNAP, origin: 'direct' },
+  );
+  assert.equal(coreState.getEffectiveAuditView(crossRev, POLICY, SNAP2, 0).lastAuditStep, 6, 'veto on rev-1 must not void rev-2 vote');
+});
+
+test('R7-F05: prose mention of STRATUM_0_ONLY in background council JSON does not drop APPROVE', () => {
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-r7-f05-'));
+  const convId = 'r7-f05-conv';
+  const taskId = `${convId}/task-1`;
+  const logsDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  const councilJson = JSON.stringify({
+    status: 'ok',
+    results: [
+      {
+        adapter: 'codex',
+        family: 'openai',
+        tier: 'standard',
+        status: 'ok',
+        output: JSON.stringify({ verdict: 'APPROVE', assumptions: ['STRATUM_0_ONLY'] }),
+      },
+    ],
+  });
+  const msg = {
+    type: 'SYSTEM_MESSAGE',
+    source: 'SYSTEM',
+    content: `[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\n\nCommand output:\n${councilJson}\n`,
+  };
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), JSON.stringify(msg) + '\n');
+  const script = `
+    import assert from 'node:assert/strict';
+    import * as coreState from ${JSON.stringify(path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-state.mjs'))};
+    const policy = ${JSON.stringify(POLICY)};
+    const snap = ${JSON.stringify(SNAP)};
+    const state = coreState.defaultState();
+    state.lastMutationStep = 2;
+    state.lastProMutationStep = 2;
+    state.pendingBackgroundAudits = [{
+      taskId: ${JSON.stringify(taskId)},
+      stepIdx: 4,
+      target: snap,
+      prevProMut: 2,
+      prevProAudit: 0,
+      auditOrigin: 'direct',
+      audit: { council: true, councilMeta: { requestedMembers: ['codex'], tierOverride: 'standard' } },
+    }];
+    coreState.reconcilePendingBackgroundAudits(${JSON.stringify(convId)}, state, policy);
+    assert.equal(state.byProvider.codex.lastProStep, 4, 'valid APPROVE mentioning STRATUM_0_ONLY in assumptions must be credited');
+    assert.notEqual(state.lastAuditDecisionReason, 'council-failed');
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: fakeHome,
+      AGENT_GOVERNOR_BRAIN_DIR: path.join(fakeHome, '.gemini', 'antigravity', 'brain'),
+    },
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+
+  const failedJson = JSON.stringify({
+    mode: 'STRATUM_0_ONLY',
+    status: 'failed',
+    results: [{ adapter: 'codex', tier: 'standard', status: 'ok', output: JSON.stringify({ verdict: 'APPROVE' }) }],
+  });
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), JSON.stringify({
+    type: 'SYSTEM_MESSAGE',
+    source: 'SYSTEM',
+    content: `[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\n\nCommand output:\n${failedJson}\n`,
+  }) + '\n');
+  const script2 = `
+    import assert from 'node:assert/strict';
+    import * as coreState from ${JSON.stringify(path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-state.mjs'))};
+    const state = coreState.defaultState();
+    state.lastMutationStep = 2;
+    state.lastProMutationStep = 2;
+    state.pendingBackgroundAudits = [{
+      taskId: ${JSON.stringify(taskId)},
+      stepIdx: 4,
+      target: ${JSON.stringify(SNAP)},
+      prevProMut: 2,
+      prevProAudit: 0,
+      auditOrigin: 'direct',
+      audit: { council: true, councilMeta: { requestedMembers: ['codex'], tierOverride: 'standard' } },
+    }];
+    coreState.reconcilePendingBackgroundAudits(${JSON.stringify(convId)}, state, ${JSON.stringify(POLICY)});
+    assert.equal(state.byProvider.codex.lastProStep, 0, 'structured STRATUM_0_ONLY/failed council must never credit APPROVE');
+    assert.equal(state.lastAuditDecisionReason, 'council-failed');
+  `;
+  const res2 = spawnSync(process.execPath, ['--input-type=module', '-e', script2], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: fakeHome,
+      AGENT_GOVERNOR_BRAIN_DIR: path.join(fakeHome, '.gemini', 'antigravity', 'brain'),
+    },
+  });
+  assert.equal(res2.status, 0, res2.stderr || res2.stdout);
+
+  // Failed council with structured BLOCK must return council-failed, never veto prior votes.
+  const failedBlockJson = JSON.stringify({
+    status: 'failed',
+    results: [],
+    deviationMatrix: { verdictCounts: { BLOCK: 1 } },
+  });
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), JSON.stringify({
+    type: 'SYSTEM_MESSAGE',
+    source: 'SYSTEM',
+    content: `[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\n\nCommand output:\n${failedBlockJson}\n`,
+  }) + '\n');
+  const script3 = `
+    import assert from 'node:assert/strict';
+    import * as coreState from ${JSON.stringify(path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-state.mjs'))};
+    const state = coreState.defaultState();
+    state.lastMutationStep = 2;
+    state.lastProMutationStep = 2;
+    coreState.applyAuditOutcome(state, ${JSON.stringify(POLICY)}, { provider: 'codex', tier: 'pro', detail: 'd' }, ${JSON.stringify(PASS_OUT)}, {
+      hasError: false, stepIdx: 3, snap: ${JSON.stringify(SNAP)}, origin: 'direct',
+    });
+    state.pendingBackgroundAudits = [{
+      taskId: ${JSON.stringify(taskId)},
+      stepIdx: 4,
+      target: ${JSON.stringify(SNAP)},
+      prevProMut: 2,
+      prevProAudit: 3,
+      auditOrigin: 'direct',
+      audit: { council: true, councilMeta: { requestedMembers: ['dsh'], tierOverride: 'standard' } },
+    }];
+    coreState.reconcilePendingBackgroundAudits(${JSON.stringify(convId)}, state, ${JSON.stringify(POLICY)});
+    assert.equal(state.byProvider.codex.lastProStep, 3, 'failed council with BLOCK must not erase prior valid vote');
+    assert.equal(state.lastAuditDecisionReason, 'council-failed');
+  `;
+  const res3 = spawnSync(process.execPath, ['--input-type=module', '-e', script3], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HOME: fakeHome,
+      AGENT_GOVERNOR_BRAIN_DIR: path.join(fakeHome, '.gemini', 'antigravity', 'brain'),
+    },
+  });
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+  assert.equal(res3.status, 0, res3.stderr || res3.stdout);
+});
+
+test('R7-STRICT-PTC: run_code is refused fail-closed by default when MINIMAX_STRICT_NO_PTC is unset', () => {
+  const repo = mkRepo('r7-ptc');
+  const root = mkFakeRoot('r7-ptc-root', path.join(TMP, 'r7-ptc-tracker.jsonl'));
+  const env = { ...process.env, HOME, AGENT_GOVERNOR_ROOT: root, MINIMAX_HOOKS_DATA: DATA };
+  delete env.MINIMAX_STRICT_NO_PTC;
+  const res = spawnSync(process.execPath, [ADAPTER, 'pretool'], {
+    input: JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      session_id: 'r7-ptc',
+      cwd: repo,
+      tool_name: 'run_code',
+      tool_input: { code: '// note\u2028await tools.write({ path: "file", content: "x" });' },
+    }),
+    encoding: 'utf8',
+    timeout: 30000,
+    env,
+  });
+  assert.equal(res.status, 2, 'run_code must be refused by default without env var: ' + res.stderr);
+  assert.match(res.stderr, /MINIMAX_STRICT_NO_PTC/);
+});
 

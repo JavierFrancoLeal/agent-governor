@@ -558,7 +558,11 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
   if (verdictText.startsWith('{')) {
     let envelope;
     try { envelope = JSON.parse(verdictText); } catch { return { ok: false, blocked: false, audits: [], reason: 'unparseable-output' }; }
-    failed = Boolean(envelope.error) || envelope.status === 'STRATUM_0_ONLY';
+    failed =
+      Boolean(envelope.error) ||
+      envelope.mode === 'STRATUM_0_ONLY' ||
+      envelope.status === 'STRATUM_0_ONLY' ||
+      (typeof envelope.status === 'string' && envelope.status !== 'ok');
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
       // A member that cannot answer the request is not a failure of the council: the votes the
@@ -568,11 +572,12 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
       verdictText = [envelope.verdict, ...results.map(r => JSON.stringify(r?.output ?? r?.verdict))].join('\n');
     }
   }
-  blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
-  if (blocked) return { ok: true, blocked: true, audits: [] };
-  if (failed || /\b(?:error|failed|STRATUM_0_ONLY)\b/i.test(verdictText)) {
+  // Only the structured envelope decides: a failed/Stratum-0 council envelope is never a veto or a vote.
+  if (failed) {
     return { ok: false, blocked: false, audits: [], reason: 'council-failed' };
   }
+  blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
+  if (blocked) return { ok: true, blocked: true, audits: [] };
   const requested = Array.isArray(councilMeta?.requestedMembers)
     ? councilMeta.requestedMembers
     : (policy.council?.defaultMembers || policy.verifiers);
@@ -900,16 +905,24 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
           state.lastProAuditRevision = '';
           state.lastSecondBrainProStep = 0;
         }
-        let voidedDsh = false;
         for (const [id, ps] of Object.entries(state.byProvider || {})) {
           if (!ps || typeof ps !== 'object') continue;
-          if (!sameAuditedRoot(ps.lastProAuditRoot, snap.root) || ps.lastProAuditRevision !== snap.rev) continue;
-          ps.lastProStep = 0;
-          ps.lastStep = 0;
-          if (id === 'dsh') voidedDsh = true;
+          const matchesPro = sameAuditedRoot(ps.lastProAuditRoot, snap.root) && ps.lastProAuditRevision === snap.rev;
+          const matchesOtherProRev = sameAuditedRoot(ps.lastProAuditRoot, snap.root) && Boolean(ps.lastProAuditRevision) && ps.lastProAuditRevision !== snap.rev;
+          const matchesRoot = sameAuditedRoot(ps.lastRoot, snap.root);
+          if (matchesPro) {
+            ps.lastProStep = 0;
+            ps.lastStep = 0;
+            // The legacy mirrors are restored into byProvider.dsh on read, so both must be voided with the vote.
+            if (id === 'dsh') {
+              state.lastDshProStep = 0;
+              state.lastDshStep = 0;
+            }
+          } else if (matchesRoot && !matchesOtherProRev) {
+            ps.lastStep = 0;
+            if (id === 'dsh') state.lastDshStep = 0;
+          }
         }
-        // The legacy mirror is restored into byProvider.dsh on read, so it must be voided with the vote.
-        if (voidedDsh) state.lastDshProStep = 0;
       } else {
         state.lastProAuditRevision = '';
         state.lastSecondBrainProStep = 0;

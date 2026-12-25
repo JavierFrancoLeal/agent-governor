@@ -943,11 +943,11 @@ function toCoreToolCalls(payload) {
     };
   }
   if (name !== 'run_code') return { ops: [{ name, args: input }], meta: [] };
-  // Escape hatch from lexical JS scanning: when MINIMAX_STRICT_NO_PTC=1 is set, refuse run_code
-  // deterministically and govern only direct structured tool calls (bash, read, edit, write).
-  if (process.env.MINIMAX_STRICT_NO_PTC === '1') {
+  // Fail-closed default: refuse arbitrary JS run_code (PTC) instead of relying on lexical regex
+  // scanning. Set MINIMAX_STRICT_NO_PTC=0 only for explicit legacy scanner compatibility/tests.
+  if (process.env.MINIMAX_STRICT_NO_PTC !== '0') {
     return {
-      deny: DENY_PREFIX + 'run_code (PTC) is disabled by MINIMAX_STRICT_NO_PTC=1. Use direct tool calls (bash, read, edit, write) or launch mcode with --no-ptc.',
+      deny: DENY_PREFIX + 'run_code (PTC) is disabled by default (MINIMAX_STRICT_NO_PTC=1). Use direct tool calls (bash, read, edit, write) or launch mcode with --no-ptc.',
     };
   }
 
@@ -1332,9 +1332,96 @@ function stripGroupOpeners(text) {
   }
 }
 
+function unquoteLeadingWord(text) {
+  const t = String(text || '').trimStart();
+  const m = /^((?:\\.|"[^"\\]*"|'[^']*'|[^\s\t"'\\])+)(?=[ \t]|$)/.exec(t);
+  if (!m) return t;
+  const raw = m[1];
+  const unquoted = raw.replace(/"([^"\\]*)"|'([^']*)'|\\(.)/g, (_, dq, sq, esc) => dq ?? sq ?? esc ?? '');
+  return unquoted + t.slice(raw.length);
+}
+
+function stripCommandPrefixes(text) {
+  let t = stripGroupOpeners(text);
+  for (let guard = 0; guard < 12; guard += 1) {
+    // Strip leading POSIX env assignments (FOO="a b" cmd ...) BEFORE unquoting so quoted spaces stay intact.
+    const assign = t.match(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s\t]*)(?:[ \t]+|$)/);
+    if (assign) {
+      t = stripGroupOpeners(t.slice(assign[0].length));
+      continue;
+    }
+    t = unquoteLeadingWord(t);
+    if (startsWithWord(t, 'command')) {
+      let rest = t.slice('command'.length).trimStart();
+      let lookupOnly = false;
+      while (rest.startsWith('-')) {
+        const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
+        if (!tok) break;
+        const flag = tok[1];
+        rest = rest.slice(tok[0].length);
+        if (flag === '--') break;
+        if (flag === '-v' || flag === '-V' || (/^-[pVv]+$/.test(flag) && /[vV]/.test(flag))) {
+          lookupOnly = true;
+          break;
+        }
+        if (flag !== '-p' && !/^-[p]+$/.test(flag)) break;
+      }
+      if (lookupOnly) return t;
+      t = stripGroupOpeners(rest);
+      continue;
+    }
+    if (startsWithWord(t, 'builtin')) {
+      let rest = t.slice('builtin'.length).trimStart();
+      if (rest.startsWith('--')) rest = rest.replace(/^--(?:[ \t]+|$)/, '');
+      t = stripGroupOpeners(rest);
+      continue;
+    }
+    if (startsWithWord(t, 'exec')) {
+      let rest = t.slice('exec'.length).trimStart();
+      while (rest.startsWith('-')) {
+        const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
+        if (!tok) break;
+        const flag = tok[1];
+        rest = rest.slice(tok[0].length);
+        if (flag === '--') break;
+        if (flag === '-a') {
+          const arg = rest.match(/^\S+(?:[ \t]+|$)/);
+          if (arg) rest = rest.slice(arg[0].length);
+        }
+      }
+      t = stripGroupOpeners(rest);
+      continue;
+    }
+    if (startsWithWord(t, 'noglob') || startsWithWord(t, 'nocorrect')) {
+      const kw = startsWithWord(t, 'noglob') ? 'noglob' : 'nocorrect';
+      t = stripGroupOpeners(t.slice(kw.length));
+      continue;
+    }
+    if (startsWithWord(t, 'time')) {
+      let rest = t.slice('time'.length).trimStart();
+      while (rest.startsWith('-')) {
+        const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
+        if (!tok) break;
+        const flag = tok[1];
+        rest = rest.slice(tok[0].length);
+        if (flag === '--') break;
+        if (flag === '-f' || flag === '--format' || flag === '-o' || flag === '--output') {
+          const arg = rest.match(/^\S+(?:[ \t]+|$)/);
+          if (arg) rest = rest.slice(arg[0].length);
+        }
+      }
+      t = stripGroupOpeners(rest);
+      continue;
+    }
+    return t;
+  }
+  // Fail closed when prefix nesting exceeds the guard limit.
+  return 'cd';
+}
+
 // True when one command segment changes the directory it runs in.
 function segmentChangesScope(segment) {
-  const t = stripGroupOpeners(segment);
+  const t = stripCommandPrefixes(segment);
   if (startsWithWord(t, 'cd')) return true;
   if (startsWithWord(t, 'git')) {
     const afterGit = t.slice(3).trim();
@@ -1379,7 +1466,7 @@ function resolveCommandDir(commandLine, baseDir) {
   }
   const segments = split.segments;
   for (let i = 0; i < segments.length; i += 1) {
-    const seg = stripGroupOpeners(segments[i]);
+    const seg = stripCommandPrefixes(segments[i]);
     if (startsWithWord(seg, 'cd')) return { ok: false, reason: 'later-directory-change' };
     if (!startsWithWord(seg, 'git')) continue;
     const afterGit = seg.slice(3).trim();

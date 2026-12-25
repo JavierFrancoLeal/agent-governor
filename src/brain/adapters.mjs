@@ -88,15 +88,21 @@ export function normalizeMinimaxReview(raw) {
   const verdictText = structured ? String(result.verdict || '').trim() : '';
   const positive = /^(?:pass|approve|approved|ok)$/i.test(verdictText);
   const negative = /^(?:changes_requested|change_requested|request_changes|needs_changes|needs_change|reject|rejected|fail|failed|block|blocked)$/i.test(verdictText);
+  const summary = structured ? String(result.summary || '').trim() : '';
+  // Guard against false-green reviews: when MINIMAX_STRICT_NO_PTC=1 blocks run_code inside
+  // `mcode exec review`, the reviewer can still emit verdict="pass" while opening its summary by
+  // admitting the review could not be performed. Anchor to start of summary so a PASS that merely
+  // quotes that message (e.g., discussing a regression test) stays PASS.
+  const unperformed = /^\s*review could not be performed\s*[:.—-]/i.test(summary) &&
+    /(?:every read-only investigation path was denied|no file content,\s*git diff,\s*or test output could be inspected|could not inspect any (?:file|diff|change))/i.test(summary);
   // An unrecognised or inconclusive verdict is never a veto and never a vote: it is rendered as
   // UNPARSED, so the Core records a refusal instead of erasing the votes other families already
   // cast for this candidate.
   // A blocking finding may only turn a positive verdict into a rejection: an inconclusive review
   // that reports a preliminary finding must never become a veto.
-  const verdict = !structured ? 'UNPARSED' : (negative ? 'REJECT' : (positive ? (blocking ? 'REJECT' : 'PASS') : 'UNPARSED'));
+  const verdict = !structured ? 'UNPARSED' : (negative ? 'REJECT' : (positive ? (unperformed ? 'UNPARSED' : (blocking ? 'REJECT' : 'PASS')) : 'UNPARSED'));
 
   const parts = [];
-  const summary = structured ? String(result.summary || '').trim() : '';
   if (summary) parts.push(summary);
   if (findings.length) parts.push('FINDINGS:\n' + JSON.stringify(findings, null, 2));
   const body = parts.length ? parts.join('\n\n') : text;
@@ -376,14 +382,22 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       throw new Error('Mistral Vibe adapter is read-only in Brain Coordinator');
     }
     const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
-    writeFileSync(tmpPrompt, String(prompt || ''), { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(
+      tmpPrompt,
+      `[READ-ONLY TOOL NOTE: shell/bash is disabled in this silo. Inspect files directly using read_file only — do NOT call bash.]\n\n${String(prompt || '')}`,
+      { encoding: 'utf8', mode: 0o600 },
+    );
     const args = [
       '--output',
       'text',
       '--approval-policy',
-      'ask',
+      'smart-approve',
       '--enabled-tools',
       'read_file',
+      '--max-turns',
+      '10',
+      '--time-limit',
+      '90',
       '--workdir',
       root,
       '--prompt-file',
@@ -394,6 +408,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     try {
       return await runSubprocess(bin, args, {
         cwd: root,
+        timeoutMs: 110_000,
         env: {
           DUAL_BRAIN_ORIGIN: 'mistral-vibe',
         },

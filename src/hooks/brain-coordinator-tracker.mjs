@@ -1184,7 +1184,11 @@ function parseCouncil(args, output, isBackgrounded = false) {
   if (verdictText.startsWith('{')) {
     let envelope;
     try { envelope = JSON.parse(verdictText); } catch { return { ok: false, council: true, unusable: true, reason: 'unparseable-output', councilMeta }; }
-    failed = Boolean(envelope.error) || envelope.status === 'STRATUM_0_ONLY';
+    failed =
+      Boolean(envelope.error) ||
+      envelope.mode === 'STRATUM_0_ONLY' ||
+      envelope.status === 'STRATUM_0_ONLY' ||
+      (typeof envelope.status === 'string' && envelope.status !== 'ok');
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
       // A member that cannot answer the request is not a failure of the council: the votes the
@@ -1194,13 +1198,12 @@ function parseCouncil(args, output, isBackgrounded = false) {
       verdictText = [envelope.verdict, ...results.map(r => JSON.stringify(r?.output ?? r?.verdict))].join('\n');
     }
   }
-  blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
-  if (blocked) return { ok: true, council: true, blocked };
-  // Only the structured envelope decides: a member whose prose mentions an error or a Stratum-0 gate
-  // must not discard the approvals the other members produced.
+  // A failed/Stratum-0 council envelope is never a veto or a vote.
   if (failed) {
     return { ok: false, council: true, unusable: true, reason: 'council-failed', councilMeta };
   }
+  blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
+  if (blocked) return { ok: true, council: true, blocked };
   const audits = [];
   for (const provider of pair.verifiers) {
     if (!requested.includes(provider)) continue;
