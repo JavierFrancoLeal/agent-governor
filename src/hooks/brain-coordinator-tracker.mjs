@@ -489,13 +489,13 @@ function parseCodexCommand(cmd, observedOutputModel = '') {
   let sub = '';
   let subIdx = -1;
   const globalValOpts = new Set([
-    '-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd',
+    '-c', '--config', '-m', '--model', '--effort', '-p', '--profile', '-C', '--cd',
     '-s', '--sandbox', '--enable', '--disable', '-i', '--image', '--add-dir',
   ]);
   for (let i = 0; i < toks.length; i += 1) {
     const v = toks[i].value;
     if (globalValOpts.has(v)) {
-      i += 1;
+      if (i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) i += 1;
       continue;
     }
     if (v.startsWith('-')) continue;
@@ -528,7 +528,7 @@ function parseCodexCommand(cmd, observedOutputModel = '') {
   let hasPositionalPromptOrStdin = false;
 
   const valOpts = new Set([
-    '-c', '--config', '-m', '--model', '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
+    '-c', '--config', '-m', '--model', '--effort', '-p', '--profile', '-C', '--cd', '-s', '--sandbox',
     '--enable', '--disable', '-i', '--image', '--add-dir', '--base', '--commit', '--title',
     '-o', '--output-last-message', '--output-schema', '--color', '--remote', '--remote-auth-token-env',
     '--local-provider', '--thread-source', '--cyber-access-program',
@@ -588,6 +588,18 @@ function parseCodexCommand(cmd, observedOutputModel = '') {
     if (value.startsWith('-m') && value.length > 2 && !dqExpand) {
       const rawM = value.slice(2);
       modelOverride = stripTomlQuotes(rawM.startsWith('=') ? rawM.slice(1) : rawM);
+      continue;
+    }
+
+    if (value === '--effort') {
+      if (i + 1 < toks.length && !toks[i + 1].value.startsWith('-')) {
+        effortOverride = stripTomlQuotes(toks[i + 1].value).toLowerCase();
+        i += 1;
+      }
+      continue;
+    }
+    if (value.startsWith('--effort=') && !dqExpand) {
+      effortOverride = stripTomlQuotes(value.slice('--effort='.length)).toLowerCase();
       continue;
     }
 
