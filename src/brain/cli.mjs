@@ -33,8 +33,24 @@ import {
 import { executeRelay } from './relay.mjs';
 import { appendTaskEvent } from './task-ledger.mjs';
 
-function extractAuditVerdict(output) {
+// The family of the session that invoked this CLI. A MiniMax Code session exports its own app
+// markers into every tool call it runs, so an audit that fails over to MiniMax from a MiniMax
+// session is a self-audit even when the checkpoint belongs to another family.
+function callerFamily(env = process.env) {
+  const explicit = String(env.BRAIN_CALLER_FAMILY || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  if (String(env.MCODE_APP_SCHEME || '').trim().toLowerCase() === 'minimax') return 'minimax';
+  if (String(env.__CFBundleIdentifier || '').trim().toLowerCase() === 'com.minimax.agent') return 'minimax';
+  return '';
+}
+
+function extractAuditVerdict(output, family = '') {
   const text = String(output || '');
+  // The minimax adapter renders exactly one authoritative verdict line and never lets prose become a
+  // verdict, so a [P0]/[P1] mentioned in its summary must not turn that line into a block: the ledger
+  // would erase the quorum while the tracker credits the vote. Every other family keeps the
+  // fail-closed prose heuristic.
+  const normalizedFamily = /^(?:minimax|mcode)$/i.test(String(family || '').trim());
   const re = /(?:^|\n)\s*(?:\*{0,2})(?:VERDICT|VEREDICTO)(?:\*{0,2}):\s*(?:\*{0,2})\s*(PASS|APPROVE|APPROVED|APROBADO|OK|REJECT|RECHAZADO|BLOCK|BLOQUEADO|FAIL|FALLO|REQUEST_CHANGES|SOLICITAR\s+CAMBIOS|CAMBIOS\s+REQUERIDOS)(?:\*{0,2})\s*\.?\s*(?=\n|$)/gi;
   const matches = [...text.matchAll(re)];
   if (matches.length > 0) {
@@ -44,10 +60,16 @@ function extractAuditVerdict(output) {
         return 'REJECT';
       }
     }
-    if (/\[P[01]\]/i.test(text)) return 'BLOCK';
+    if (!normalizedFamily && /\[P[01]\]/i.test(text)) return 'BLOCK';
     return 'PASS';
   }
-  if (/\[P[01]\]/i.test(text)) return 'BLOCK';
+  // An explicit non-verdict line is final for the normalized minimax adapter only: the [P0]/[P1]
+  // heuristic must never turn its unparsed or inconclusive review into a block (a mention of an
+  // already fixed finding is not a veto). Every other family keeps the fail-closed heuristic.
+  if (normalizedFamily && /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})(?:VERDICT|VEREDICTO):\s*(?:\*{0,2})\s*(?:UNPARSED|NO\s+EVALUADO|NO\s+EVALUATED|INCOMPLETE|INCOMPLETO|SKIPPED|UNKNOWN|DESCONOCIDO)\b/i.test(text)) {
+    return 'UNPARSED';
+  }
+  if (!normalizedFamily && /\[P[01]\]/i.test(text)) return 'BLOCK';
   return 'UNPARSED';
 }
 
@@ -69,6 +91,10 @@ function safeAppendTaskEvent(ledgerPath, event) {
 }
 
 const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save']);
+
+// P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
+// instruction and a global --append-system-prompt breaks it, so the verdict is read from the
+// structured review.result that --output-format json returns.
 
 function parseFlags(argv) {
   const flags = {};
@@ -141,11 +167,17 @@ async function runWithFallback(
       recordSuccess(chosen.id);
       return { id: chosen.id, spec: chosen.spec, output, roles };
     } catch (error) {
-      const recorded = recordFailure(chosen.id, error.message, {
-        errorClass: error.errorClass,
-        revision: rev,
-      });
-      failures.push({ adapter: chosen.id, errorClass: recorded.errorClass, promoteTo3R: recorded.promoteTo3R });
+      if (error?.notProviderFailure === true) {
+        // The request was incompatible with this adapter, not a provider failure: it must not open
+        // the circuit that would exclude the family from the next compatible audit.
+        failures.push({ adapter: chosen.id, errorClass: error.errorClass || 'UNSUPPORTED_REQUEST', promoteTo3R: false });
+      } else {
+        const recorded = recordFailure(chosen.id, error.message, {
+          errorClass: error.errorClass,
+          revision: rev,
+        });
+        failures.push({ adapter: chosen.id, errorClass: recorded.errorClass, promoteTo3R: recorded.promoteTo3R });
+      }
       if (error.quotaExhausted || error.failoverEligible) {
         tried.push(chosen.id);
         continue;
@@ -155,7 +187,61 @@ async function runWithFallback(
   }
 }
 
+const NOOP_FLAGS = new Set(['--help', '-h', '--version', '-V']);
+
+function findNoopFlag(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    // A no-op flag is always an option: a value that looks like one is skipped below and never
+    // reached here, so a leading --help can never be swallowed as another flag's value.
+    if (NOOP_FLAGS.has(a)) return a;
+    if (a.startsWith('--') && !a.includes('=')) {
+      const key = a.slice(2);
+      const next = args[i + 1];
+      // Mirror parseFlags: only a non-boolean option consumes the next element, so a boolean
+      // flag such as --verify never swallows the argument that follows it.
+      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
+        i += 1;
+        continue;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    return String(pkg.version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function printBrainHelp() {
+  console.log(
+    [
+      'Usage: agent-governor brain <action> [options]',
+      '',
+      'Actions:',
+      '  status | capsule | context | audit | council | arbitrate | resume | lock-status | recover',
+      '  models | route | health | policy | commitments | budget | radar | relay | deviations',
+      '',
+      'No-op flags (never invoke an adapter, never run an audit):',
+      '  --help, -h      print this help and exit',
+      '  --version, -V   print the agent-governor version and exit',
+    ].join('\n'),
+  );
+}
+
 export async function runBrainCli(argv = process.argv.slice(2)) {
+  // P6: --help/-h/--version must never execute anything, in any subcommand.
+  const noopFlag = findNoopFlag(argv);
+  if (noopFlag) {
+    if (noopFlag === '--version' || noopFlag === '-V') console.log(readVersion());
+    else printBrainHelp();
+    return;
+  }
   const [action, ...rest] = argv;
   const { flags, positional } = parseFlags(rest);
 
@@ -381,13 +467,16 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
               };
             })
             .catch(error => {
-              recordFailure(id, error.message, { errorClass: error.errorClass });
+              // An operation this adapter cannot answer is not a provider failure: recording one
+              // would open its circuit and exclude it from the next compatible audit.
+              const unsupported = error?.notProviderFailure === true;
+              if (!unsupported) recordFailure(id, error.message, { errorClass: error.errorClass });
               ordered[idx] = {
                 adapter: id,
                 family: effectiveFamily,
                 tier: memberTier,
                 model: resolved.model,
-                status: 'failed',
+                status: unsupported ? 'unsupported' : 'failed',
                 error: error.message,
               };
             }),
@@ -540,10 +629,22 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         ? { isolation: 'silo', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes }
         : { isolation: 'shared', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes, dialogue: capsule.continuity?.dialogue || null };
 
-    const prompt =
+    // A versioned audit contract, when the repository carries one, is the yardstick the auditor must
+    // judge against: without the pointer an auditor re-derives the intent and reports advisory
+    // preferences as blocking defects.
+    const contractFile = join(root, 'docs', 'prompts', 'minimax-wiring-pendientes.md');
+    const contractHint = existsSync(contractFile)
+      ? 'Before judging, read the section AUDIT CONTRACT in docs/prompts/minimax-wiring-pendientes.md: ' +
+        'it defines the audited scope, the admissibility rule for a blocking finding, the severity ladder, ' +
+        'the verdict format and the round cap. A finding that does not satisfy its admissibility rule is advisory.\n'
+      : '';
+    const basePrompt =
       `Independent cross-family read-only audit (${isolation === 'silo' ? 'CLEAN-ROOM SILO: judge ONLY from real files/diff/tests' : 'SHARED CONTEXT'}). ` +
       'Inspect the current staged, unstaged and untracked changes and relevant tests. Report findings with concrete file:line evidence.\n' +
+      contractHint +
       JSON.stringify(promptPayload);
+    // P4: `mcode exec review` builds its own reviewer prompt and never receives this one, so every
+    // family gets the same prompt and the minimax verdict comes from the structured review.result.
 
     try {
       const res = await runWithFallback(
@@ -556,7 +657,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           tier,
           rev: auditedRevision,
         },
-        (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt, tier }),
+        (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt: basePrompt, tier }),
       );
       if (revision(root) !== auditedRevision) {
         throw new Error('Worktree changed during audit; audit is invalid');
@@ -568,6 +669,27 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         (recordedExecutorSpec
           ? inferFamilyFromModel(resolveModelForAdapter(recordedExecutorSpec, 'frontier').model, recordedExecutorSpec.family)
           : undefined);
+      // Independence before persistence: a verdict produced by the family that executed the work,
+      // or by the family that owns the checkpoint, must never be counted as an independent verifier.
+      const auditorFamily = String(res.spec.effectiveFamily || res.spec.family || '');
+      // The verdict is computed once, from the output of the auditor that really ran: the ledger
+      // and the printed envelope must never disagree about it.
+      const auditVerdict = extractAuditVerdict(res.output, auditorFamily);
+      const caller = callerFamily();
+      const cpAppFamily = (cp) => {
+        const app = String(cp?.app || cp?.source || '').trim().toLowerCase();
+        return app ? String(policy.adapters?.[app]?.family || '') : '';
+      };
+      const cpExecutorFamily = (cp) => (cp?.revision === auditedRevision ? String(cp?.executorFamily || '') : '');
+      // The checkpoint can be rewritten while the auditor runs, so the decision is taken from the
+      // freshest read at record time: a verdict produced by the family that owns the checkpoint then
+      // is never counted as an independent verifier.
+      const selfAuditWith = (cp) =>
+        Boolean(auditorFamily) &&
+        [priorExecutorFamily, recordedExecutorFamily, cpAppFamily(cp), cpExecutorFamily(cp), caller].some(
+          (f) => f && f === auditorFamily,
+        );
+      let selfAudit = selfAuditWith(priorCp);
       const freshCpPath = join(dir, 'handoff.json');
       const freshCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : priorCp;
       const auditTaskId = deriveTaskId({
@@ -580,6 +702,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       try {
         cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
         const lockedCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp;
+        selfAudit = selfAuditWith(lockedCp);
         if (lockedCp?.phase !== 'executor-running' && revision(root) === auditedRevision) {
           saveCheckpoint(root, {
             ...(lockedCp || {}),
@@ -625,8 +748,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             policyVersion: policy.version || 2,
             actor: res.id,
             family: res.spec.effectiveFamily || res.spec.family || '',
-            eventType: 'AUDIT_VERDICT',
-            verdict: extractAuditVerdict(res.output),
+            eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
+            verdict: auditVerdict,
           });
           ledgerRecorded = true;
         }
@@ -636,6 +759,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         if (cpRelease) cpRelease();
       }
       if (!ledgerRecorded && revision(root) === auditedRevision) {
+        selfAudit = selfAuditWith(existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp);
         safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
           taskId: auditTaskId,
           worktree: root,
@@ -643,21 +767,30 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           policyVersion: policy.version || 2,
           actor: res.id,
           family: res.spec.effectiveFamily || res.spec.family || '',
-          eventType: 'AUDIT_VERDICT',
-          verdict: extractAuditVerdict(res.output),
+          eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
+          verdict: auditVerdict,
         });
       }
       const requestedAuditor = typeof flags.auditor === 'string' && flags.auditor.trim()
         ? flags.auditor.trim()
         : (policy.roles?.auditor || '');
       const didFailover = Boolean(requestedAuditor && res.id !== requestedAuditor);
+      // The envelope carries the verdict, the scope and the provenance that really ran as fields:
+      // the tracker must not re-derive any of them from the audit text.
+      const effectiveModel = resolveModelForAdapter(res.spec, tier);
       console.log(
         JSON.stringify(
           {
             auditor: res.id,
+            ...(selfAudit ? { selfAudit: true } : {}),
             ...(didFailover ? { failover: true, failoverFrom: requestedAuditor } : {}),
             family: res.spec.effectiveFamily || res.spec.family,
+            tier: effectiveModel.tier || tier,
+            model: effectiveModel.model || '',
+            status: 'ok',
+            verdict: auditVerdict,
             isolation,
+            root,
             revision: auditedRevision,
             audit: res.output,
           },
@@ -879,6 +1012,21 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         }),
     );
 
+    // Independence before persistence: a verdict produced by the family that executed the work, by
+    // the family that owns the checkpoint, or by the family that invoked this CLI must never be
+    // counted as an independent verifier.
+    const auditorFamily = String(auditRes.spec.effectiveFamily || auditRes.spec.family || '');
+    const activeExecutorSpec = policy.adapters?.[activeExecutor];
+    const activeExecutorFamily =
+      resumeExecFamily ||
+      (activeExecutorSpec
+        ? String(inferFamilyFromModel(resolveModelForAdapter(activeExecutorSpec, 'frontier').model, activeExecutorSpec.family) || '')
+        : '');
+    const checkpointApp = String(resumeCp?.app || resumeCp?.source || prior?.app || prior?.source || '').trim().toLowerCase();
+    const checkpointAppFamily = checkpointApp ? String(policy.adapters?.[checkpointApp]?.family || '') : '';
+    const selfAudit = Boolean(auditorFamily) &&
+      [activeExecutorFamily, checkpointAppFamily, callerFamily()].some((f) => f && f === auditorFamily);
+
     // Briefly re-acquire writer.lock atomically (<5ms) to eliminate TOCTOU when persisting review-returned + finishHandoff.
     const finalizeRelease = acquireWriter(root, currentOwner, undefined, { app: activeExecutor, phase: 'finalize-review' });
     try {
@@ -896,6 +1044,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         executorFamily: resumeExecFamily || undefined,
         auditor: auditRes.id,
         auditorFamily: auditRes.spec.effectiveFamily || auditRes.spec.family,
+        ...(selfAudit ? { selfAudit: true } : {}),
         phase: 'review-returned',
         revision: auditedRevision,
         report,
@@ -910,8 +1059,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         policyVersion: policy.version || 2,
         actor: auditRes.id,
         family: auditRes.spec.effectiveFamily || auditRes.spec.family || '',
-        eventType: 'AUDIT_VERDICT',
-        verdict: extractAuditVerdict(auditRes.output),
+        eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
+        verdict: extractAuditVerdict(auditRes.output, auditRes.spec.effectiveFamily || auditRes.spec.family || ''),
       });
       if (transferred) finishHandoff(context, currentOwner);
     } finally {
@@ -922,6 +1071,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         {
           executor: activeExecutor,
           auditor: auditRes.id,
+          ...(selfAudit ? { selfAudit: true } : {}),
           arbiter: auditRes.roles.arbiter.id || 'vacant',
           isolation: 'silo',
           revision: auditedRevision,

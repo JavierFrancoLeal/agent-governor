@@ -5,10 +5,56 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { parseStructuredCouncilOutput } from '../brain/symmetric.mjs';
+import { normalizeMinimaxReview } from '../brain/adapters.mjs';
 
 export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(os.homedir(), '.agent-governor', 'state'));
 export const POLICY_PATH = path.join(os.homedir(), '.agent-governor', 'policy.json');
+// A minimax vote only ever arrives as the explicit VERDICT line its adapter renders; review prose
+// that merely ends in PASS must never be read as a vote for that family.
+const EXPLICIT_POSITIVE_VERDICT_RE = /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:PASS|APPROVE|APPROVED|OK)\b/i;
+// A council member only votes when the council's own classifier reads APPROVE in its structured
+// output. Both consumers must agree with a council-generated envelope: a text verdict line, a match
+// inside invalid JSON or any prose is UNPARSED for the council, so it can never be a vote here.
+export function memberExplicitlyApproves(memberOut) {
+  const text = String(memberOut || '');
+  if (!text.trim()) return false;
+  return parseStructuredCouncilOutput(text).verdict === 'APPROVE';
+}
 export const BRAIN_DIR = path.resolve(process.env.AGENT_GOVERNOR_BRAIN_DIR || path.join(os.homedir(), '.gemini', 'antigravity', 'brain'));
+// A Stratum-0 refusal is a structured status the Core writes, never a keyword in the audit text: an
+// audit whose prose merely mentions STRATUM_0_ONLY must keep its verdict, and only the field may refuse
+// the audit.
+export function isStratum0OnlyOutput(text) {
+  // The refusal is a field of a complete envelope, never a word inside a larger text: a quoted
+  // fragment in an audit that carries a verdict must not be read as the state of the Core.
+  const trimmed = String(text || '').trim();
+  if (!trimmed.startsWith('{')) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  return parsed.mode === 'STRATUM_0_ONLY' || parsed.status === 'STRATUM_0_ONLY';
+}
+
+// The audited root is a field of the envelope, compared with the snapshot. A path that differs only
+// by a symlink is the same worktree, so both sides are resolved before they are compared; a root
+// that is not declared cannot be compared and is not a finding.
+function sameAuditedRoot(a, b) {
+  const x = String(a || '').trim();
+  const y = String(b || '').trim();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  try {
+    return fs.realpathSync(x) === fs.realpathSync(y);
+  } catch {
+    return path.resolve(x) === path.resolve(y);
+  }
+}
+
 export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax']);
 export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax', 'swarm-worker', 'brain-coordinator']);
 
@@ -48,6 +94,13 @@ export function defaultState() {
     lastSecondBrainDetail: '',
     lastProAuditRevision: '',
     lastProAuditRoot: '',
+    lastAuditOrigin: '',
+    lastUncreditableAudit: null,
+    // The decision of the last outcome is a closed enum: vote, veto, failure, uncreditable,
+    // out-of-scope or ignored. An envelope shape the table does not know is telemetry, never a vote.
+    lastAuditDecision: '',
+    lastAuditDecisionReason: '',
+    lastUnknownEnvelopeShape: null,
     secondBrainFailedCount: 0,
     byProvider: {
       dsh: defaultProviderState(),
@@ -77,6 +130,10 @@ export function defaultState() {
       codexAudits: 0,
       mistralVibeAudits: 0,
       minimaxAudits: 0,
+      uncreditableAudits: 0,
+      unknownEnvelopeShapes: 0,
+      runCodeAudits: 0,
+      directAudits: 0,
       overprovisionedProAudits: 0,
       postAuditReworks: 0,
       overprovisionedStreak: 0,
@@ -199,14 +256,19 @@ export function getEffectiveAuditView(state, cfg, target, since) {
   let pinned = !strictProvider;
   let lastAuditStep = 0;
   let lastProAuditStep = 0;
+  const writerFam = String(writerFamily || '').trim().toLowerCase();
   for (const id of cfg.verifiers) {
-    const family = cfg.families[id];
     const vote = state.byProvider?.[id];
-    if (!family || family === writerFamily || !target || !vote) continue;
-    if (vote.lastRoot === target.root && vote.lastFamily === family && (!strictProvider || id === strictProvider)) {
+    if (!target || !vote) continue;
+    // The family that counts is the one the vote recorded: an envelope that declares a family
+    // decides its own family, so two envelopes that declare the same family can never satisfy a
+    // two-family quorum. A vote that recorded no family falls back to the family of policy.
+    const family = String(vote.family || cfg.families[id] || '').trim().toLowerCase();
+    if (!family || family === writerFam) continue;
+    if (sameAuditedRoot(vote.lastRoot, target.root) && vote.lastFamily === family && (!strictProvider || id === strictProvider)) {
       lastAuditStep = Math.max(lastAuditStep, vote.lastStep || 0);
     }
-    if (vote.lastProAuditRoot !== target.root || vote.lastProAuditRevision !== target.rev ||
+    if (!sameAuditedRoot(vote.lastProAuditRoot, target.root) || vote.lastProAuditRevision !== target.rev ||
         vote.family !== family || !(vote.lastProStep > since)) continue;
     verified.add(family);
     if (id === strictProvider) pinned = true;
@@ -492,20 +554,25 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
   let verdictText = String(output || '').trim();
   let blocked = false;
   let failed = false;
+  if (!verdictText) return { ok: false, blocked: false, audits: [], reason: 'no-identifiable-output' };
   if (verdictText.startsWith('{')) {
     let envelope;
-    try { envelope = JSON.parse(verdictText); } catch { return { ok: false, blocked: false, audits: [] }; }
+    try { envelope = JSON.parse(verdictText); } catch { return { ok: false, blocked: false, audits: [], reason: 'unparseable-output' }; }
     failed = Boolean(envelope.error) || envelope.status === 'STRATUM_0_ONLY';
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
-      failed ||= results.some(r => !r || r.error || r.status === 'failed');
+      // A member that cannot answer the request is not a failure of the council: the votes the
+      // other members produced must survive.
+      failed ||= results.some(r => !r || (r.error && r.status !== 'unsupported') || r.status === 'failed');
       blocked = envelope.deviationMatrix?.verdictCounts?.BLOCK > 0;
       verdictText = [envelope.verdict, ...results.map(r => JSON.stringify(r?.output ?? r?.verdict))].join('\n');
     }
   }
   blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
   if (blocked) return { ok: true, blocked: true, audits: [] };
-  if (failed || /\b(?:error|failed|STRATUM_0_ONLY)\b/i.test(verdictText)) return { ok: false, blocked: false, audits: [] };
+  if (failed || /\b(?:error|failed|STRATUM_0_ONLY)\b/i.test(verdictText)) {
+    return { ok: false, blocked: false, audits: [], reason: 'council-failed' };
+  }
   const requested = Array.isArray(councilMeta?.requestedMembers)
     ? councilMeta.requestedMembers
     : (policy.council?.defaultMembers || policy.verifiers);
@@ -518,12 +585,18 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
     const result = matching[0];
     const memberOut = [result.verdict, result.output].filter(v => v !== undefined && v !== null && String(v).trim()).map(String).join('\n');
     if (!memberOut) continue;
-    if (/\b(?:CONCERN|UNPARSED|NO\s+EVALUADO|SKIPPED)\b/i.test(memberOut)) continue;
     const requestedTier = councilMeta?.tierOverride ?? policy.council?.memberTiers?.[provider]
       ?? (provider === 'dsh' ? 'reflex' : 'standard');
     const tier = proTierRe.test(requestedTier) && proTierRe.test(result.tier ?? requestedTier) &&
       !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
-    audits.push({ provider, tier: councilMeta?.forceReflex ? 'reflex' : tier, detail: 'council --symmetric' });
+    const effectiveTier = councilMeta?.forceReflex ? 'reflex' : tier;
+    if (!memberExplicitlyApproves(memberOut)) {
+      // The member produced no approval the council itself recognises: it is neither a vote nor a
+      // failure, and it stays visible in telemetry.
+      audits.push({ provider, tier: effectiveTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      continue;
+    }
+    audits.push({ provider, tier: effectiveTier, detail: 'council --symmetric' });
   }
   return { ok: true, blocked: false, audits };
 }
@@ -536,10 +609,27 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
       dsh: defaultProviderState(),
       codex: defaultProviderState(),
       'mistral-vibe': defaultProviderState(),
+      minimax: defaultProviderState(),
     };
   }
+  // Every exit records the decision it took, so telemetry can tell the classes apart without
+  // re-deriving them from the audit text.
+  const noteDecision = (decision, reason = '') => {
+    state.lastAuditDecision = decision;
+    state.lastAuditDecisionReason = String(reason || '');
+  };
 
-  const trimmedOut = String(outputInfo?.text || '').trim();
+  // The minimax family's verdict channel is the structured review.result its adapter renders. A direct
+  // mcode exec review call reaches the ledger with its raw output, so the same normaliser decides here:
+  // prose can neither become a vote nor a veto. A Core envelope keeps its own channel, because the
+  // adapter that produced it already normalised the review.
+  const rawOut = String(outputInfo?.text || '');
+  const minimaxChannel =
+    !audit.isBrainAudit &&
+    rawOut.trim() !== '' &&
+    (/^(?:minimax|mcode)$/i.test(String(audit.provider || '')) ||
+      String(policy?.families?.[audit.provider] || '').toLowerCase() === 'minimax');
+  const trimmedOut = (minimaxChannel ? normalizeMinimaxReview(rawOut) : rawOut).trim();
   let parsedJsonAudit = null;
   if (trimmedOut.startsWith('{')) {
     try {
@@ -547,29 +637,162 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     } catch {}
   }
 
-  // Failover attribution guard (P0): when a trusted brain-coordinator audit JSON reports an
-  // effective auditor different from the requested one (explicit failover OR an auditor that
-  // already holds a vote in this cycle), attribute the vote to the effective auditor so failover
-  // to the same family can NEVER fabricate a 2/2 independent quorum.
-  if (audit.isBrainAudit && parsedJsonAudit && typeof parsedJsonAudit.auditor === 'string') {
-    const reported = parsedJsonAudit.auditor.trim();
-    if (
+  // P2: telemetry must tell a run_code (PTC) audit apart from a direct bash audit. The origin is
+  // counted before every early return, so a decision that never reaches a vote is still one audit.
+  const auditOrigin = ctx?.origin === 'run_code' ? 'run_code' : 'direct';
+  state.lastAuditOrigin = auditOrigin;
+  if (!state.metrics) state.metrics = { ...defaultState().metrics };
+  if (auditOrigin === 'run_code') {
+    state.metrics.runCodeAudits = (state.metrics.runCodeAudits || 0) + 1;
+  } else {
+    state.metrics.directAudits = (state.metrics.directAudits || 0) + 1;
+  }
+
+  // The fields of a Core envelope are the only channel for identity, scope, provenance and
+  // transport state. Record malformed data now. A confirmed transport failure
+  // still counts, but a malformed response cannot deliver a vote or veto.
+  const envelope = audit.isBrainAudit && parsedJsonAudit && typeof parsedJsonAudit === 'object' && !Array.isArray(parsedJsonAudit)
+    ? parsedJsonAudit
+    : null;
+  let malformed = false;
+  if (envelope) {
+    const ENVELOPE_FIELD_TYPES = {
+      auditor: 'string',
+      selfAudit: 'boolean',
+      failover: 'boolean',
+      failoverFrom: 'string',
+      family: 'string',
+      tier: 'string',
+      model: 'string',
+      status: 'string',
+      verdict: 'string',
+      isolation: 'string',
+      root: 'string',
+      revision: 'string',
+      audit: 'string',
+    };
+    for (const [field, type] of Object.entries(ENVELOPE_FIELD_TYPES)) {
+      if (!Object.hasOwn(envelope, field)) continue;
+      if (typeof envelope[field] === type) continue;
+      state.metrics.unknownEnvelopeShapes = (state.metrics.unknownEnvelopeShapes || 0) + 1;
+      state.lastUnknownEnvelopeShape = {
+        field,
+        value: JSON.stringify(envelope[field]).slice(0, 80),
+        stepIdx: Number(ctx?.stepIdx) || 0,
+        at: new Date().toISOString(),
+      };
+      malformed = true;
+      break;
+    }
+  }
+
+  // An audit that names a revision other than the candidate's is out of scope: it can neither vote
+  // nor veto, and it must never void a vote another family cast on the candidate.
+  const reportedRevision =
+    parsedJsonAudit && typeof parsedJsonAudit.revision === 'string' ? parsedJsonAudit.revision.trim() : '';
+  if (snap && reportedRevision && reportedRevision !== snap.rev) {
+    recordUncreditableAudit(state, audit, { origin: ctx?.origin, reason: 'stale-revision', stepIdx, originCounted: true });
+    noteDecision('out-of-scope', 'stale-revision');
+    return;
+  }
+  // The audited root is a field of the envelope too: an audit that names another worktree is out
+  // of scope, whatever revision it names.
+  const reportedRoot =
+    parsedJsonAudit && typeof parsedJsonAudit.root === 'string' ? parsedJsonAudit.root.trim() : '';
+  if (snap && reportedRoot && !sameAuditedRoot(reportedRoot, snap.root)) {
+    recordUncreditableAudit(state, audit, { origin: ctx?.origin, reason: 'stale-root', stepIdx, originCounted: true });
+    noteDecision('out-of-scope', 'stale-root');
+    return;
+  }
+
+  // A failed call is telemetry for its actual provider. Never attribute it to
+  // the requested provider if the envelope names a different one. Unknown
+  // names affect the aggregate only and must not create arbitrary state keys.
+  const named = Boolean(envelope && Object.hasOwn(envelope, 'auditor'));
+  const reported = typeof envelope?.auditor === 'string' ? envelope.auditor.trim() : '';
+  const safeName = Boolean(reported) && !Object.hasOwn(Object.prototype, reported);
+  const eligible = safeName && Array.isArray(policy?.verifiers) && policy.verifiers.includes(reported);
+  const transportFailed = hasError || (typeof envelope?.status === 'string' && envelope.status.trim().toLowerCase() !== 'ok');
+  if (transportFailed) {
+    const failedProvider = named ? reported : audit.provider;
+    const known = safeName && (reported === policy?.primaryBrain || Object.hasOwn(policy?.families || {}, reported));
+    if (!named || eligible || known) {
+      const failedState = state.byProvider[failedProvider] ||= defaultProviderState();
+      failedState.failedCount = (failedState.failedCount || 0) + 1;
+      if (failedProvider === 'dsh') state.dshFailedCount = failedState.failedCount;
+    }
+    state.secondBrainFailedCount = (state.secondBrainFailedCount || 0) + 1;
+    noteDecision('failure', hasError ? 'transport-error' : 'envelope-status');
+    return;
+  }
+
+  if (malformed) {
+    recordUncreditableAudit(state, audit, {
+      origin: ctx?.origin, reason: 'malformed-envelope', stepIdx, originCounted: true,
+    });
+    return;
+  }
+
+  // Legacy responses may omit the auditor. A named but ineligible auditor
+  // cannot borrow the requested provider's authority.
+  if (named && !eligible) {
+    recordUncreditableAudit(state, audit, {
+      origin: ctx?.origin, reason: 'ineligible-auditor', stepIdx, originCounted: true,
+    });
+    return;
+  }
+
+  // The Core already decided this verdict is not an independent verifier (the auditor family is
+  // the executor family, or the family that owns the checkpoint): never credit it and never count
+  // it as an auditor failure.
+  if (envelope && envelope.selfAudit === true) {
+    recordUncreditableAudit(state, audit, {
+      origin: ctx?.origin,
+      reason: 'self-audit',
+      stepIdx: ctx?.stepIdx,
+      originCounted: true,
+    });
+    return;
+  }
+
+  // Provenance is a field of the envelope: the auditor, the family and the tier that really ran.
+  // An envelope that names another auditor than the one that was queued is attributed to the
+  // auditor it names, at the tier it declares, so a failover can neither fabricate a 2/2
+  // independent quorum nor inherit the tier of the command that was queued. An envelope that names
+  // another auditor without declaring the tier it ran at is not credited at all. The tier and the
+  // family the envelope declares decide for the auditor it names as well: a declared reflex tier
+  // can never inherit the pro tier of the command that was queued, and two envelopes that declare
+  // the same family can never satisfy a two-family quorum.
+  let effectiveFamily = String(policy?.families?.[audit.provider] || '').trim().toLowerCase();
+  if (envelope) {
+    const reported = typeof envelope.auditor === 'string' ? envelope.auditor.trim() : '';
+    const namesOther = Boolean(
       reported &&
       reported !== audit.provider &&
       !Object.hasOwn(Object.prototype, reported) &&
       Array.isArray(policy?.verifiers) &&
-      policy.verifiers.includes(reported)
-    ) {
-      const explicitFailover = Boolean(
-        parsedJsonAudit.failover === true ||
-        parsedJsonAudit.failoverFrom ||
-        parsedJsonAudit.fallbackFrom,
-      );
-      const alreadyVoted = Number(state.byProvider[reported]?.lastProStep || 0) > prevProMut;
-      if (explicitFailover || alreadyVoted) {
-        audit = { ...audit, provider: reported };
-      }
+      policy.verifiers.includes(reported),
+    );
+    const envelopeTier = typeof envelope.tier === 'string' ? envelope.tier.trim() : '';
+    const envelopeModel = typeof envelope.model === 'string' ? envelope.model.trim() : '';
+    const tierKnown = /^(?:auto:)?(?:reflex|standard|frontier)$/i.test(envelopeTier);
+    const declaredTier = !tierKnown
+      ? ''
+      : (/^(?:auto:)?(?:standard|frontier)$/i.test(envelopeTier) && !/reflex|flash/i.test(envelopeModel) ? 'pro' : 'reflex');
+    if (namesOther && !declaredTier) {
+      recordUncreditableAudit(state, { ...audit, provider: reported }, {
+        origin: ctx?.origin,
+        reason: 'failover-provenance-unknown',
+        stepIdx: ctx?.stepIdx,
+        originCounted: true,
+      });
+      noteDecision('uncreditable', 'failover-provenance-unknown');
+      return;
     }
+    if (namesOther) audit = { ...audit, provider: reported };
+    if (declaredTier) audit = { ...audit, tier: declaredTier };
+    const declaredFamily = typeof envelope.family === 'string' ? envelope.family.trim().toLowerCase() : '';
+    effectiveFamily = declaredFamily || String(policy?.families?.[audit.provider] || '').trim().toLowerCase();
   }
 
   const pState = state.byProvider[audit.provider] || defaultProviderState();
@@ -579,36 +802,74 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     parsedJsonAudit && typeof parsedJsonAudit.audit === 'string' ? parsedJsonAudit.audit.trim() : trimmedOut;
   const jsonRawVerdict =
     parsedJsonAudit && typeof parsedJsonAudit.verdict === 'string' ? parsedJsonAudit.verdict.trim().toUpperCase() : '';
-  const jsonBlockingVerdict = /^(?:REJECT|BLOCK|FAIL|REQUEST_CHANGES)$/.test(jsonRawVerdict);
+  const jsonBlockingVerdict = /^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES|CHANGES_REQUESTED|NEEDS_CHANGES|NEED_CHANGES)$/.test(jsonRawVerdict);
   const jsonRefusalVerdict = /^(?:NO\s+EVALUADO|UNPARSED|SKIPPED|INCOMPLETE|UNKNOWN|ERROR|N\/A|CONCERN)$/.test(jsonRawVerdict);
-  const hasBlockingVerdict = Boolean(audit.blocked) ||
-    jsonBlockingVerdict ||
-    /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:REJECT|BLOCK|FAIL|REQUEST_CHANGES)\b/i.test(auditTextForVerdict);
-  const hasRefusalVerdict =
-    jsonRefusalVerdict ||
-    /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:NO\s+EVALUADO|UNPARSED|SKIPPED|INCOMPLETE|UNKNOWN|ERROR|N\/A|CONCERN)\b/i.test(auditTextForVerdict);
-  const isStructuredCouncilVote = audit.detail === 'council --symmetric';
   const jsonPositiveVerdict =
     Boolean(jsonRawVerdict) && /^(?:PASS|APPROVE|APPROVED|OK)$/.test(jsonRawVerdict);
+  // When the Core envelope carries a verdict field, that field is the only verdict channel: a
+  // second parser over the same prose is what lets the ledger and the tracker disagree.
+  const verdictFieldAuthoritative = Boolean(
+    audit.isBrainAudit && parsedJsonAudit && Object.hasOwn(parsedJsonAudit, 'verdict'),
+  );
+  const jsonVerdictKnown = jsonBlockingVerdict || jsonRefusalVerdict || jsonPositiveVerdict;
+  if (verdictFieldAuthoritative && !jsonVerdictKnown) {
+    // A shape the table does not know is telemetry, never a vote and never a veto.
+    if (!state.metrics) state.metrics = { ...defaultState().metrics };
+    state.metrics.unknownEnvelopeShapes = (state.metrics.unknownEnvelopeShapes || 0) + 1;
+    state.lastUnknownEnvelopeShape = {
+      field: 'verdict',
+      value: String(parsedJsonAudit.verdict ?? '').slice(0, 80),
+      stepIdx: Number(ctx?.stepIdx) || 0,
+      at: new Date().toISOString(),
+    };
+  }
+  const proseVerdictAllowed = !verdictFieldAuthoritative;
+  // A veto must come from the output of the auditor, never from the state of the transport: a
+  // failed call is a provider failure and it never voids a vote.
+  const hasBlockingVerdict = !hasError && (Boolean(audit.blocked) ||
+    jsonBlockingVerdict ||
+    (proseVerdictAllowed &&
+      /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:REJECT|BLOCK|FAIL|REQUEST_CHANGES)\b/i.test(auditTextForVerdict)));
+  const hasRefusalVerdict =
+    jsonRefusalVerdict ||
+    (verdictFieldAuthoritative && !jsonVerdictKnown) ||
+    (proseVerdictAllowed &&
+      /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:NO\s+EVALUADO|UNPARSED|SKIPPED|INCOMPLETE|UNKNOWN|ERROR|N\/A|CONCERN)\b/i.test(auditTextForVerdict));
+  const isStructuredCouncilVote = audit.detail === 'council --symmetric';
+  const requiresExplicitVerdictLine =
+    /^(?:minimax|mcode)$/i.test(String(audit.provider || '')) ||
+    String(policy?.families?.[audit.provider] || '').toLowerCase() === 'minimax';
+  const explicitPositiveVerdict = proseVerdictAllowed && EXPLICIT_POSITIVE_VERDICT_RE.test(auditTextForVerdict);
+  const barePositiveVerdict =
+    proseVerdictAllowed &&
+    /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})(?:PASS|APPROVE|APPROVED)\b\s*$/i.test(auditTextForVerdict);
   const hasPositiveVerdict =
     isStructuredCouncilVote ||
     jsonPositiveVerdict ||
-    /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})(?:VERDICT:\s*(?:PASS|APPROVE|APPROVED|OK)\b|(?:PASS|APPROVE|APPROVED)\b\s*$)/i.test(auditTextForVerdict);
+    explicitPositiveVerdict ||
+    (!requiresExplicitVerdictLine && barePositiveVerdict);
   const hasMissingOutput = !isStructuredCouncilVote && !outputInfo?.provided;
   const hasUnparsedOutput =
     Boolean(outputInfo?.provided) && !isStructuredCouncilVote && (hasRefusalVerdict || !hasPositiveVerdict);
-  const hasExplicitEmptyOutput =
+  // A field verdict is the only verdict channel of a Core envelope: an empty audit text can never
+  // turn a verdict the envelope declares into a transport failure.
+  const verdictFieldDecides = verdictFieldAuthoritative && jsonVerdictKnown;
+  const hasExplicitEmptyOutput = !verdictFieldDecides && (
     (Boolean(outputInfo?.provided) && trimmedOut.length === 0) ||
-    (parsedJsonAudit !== null && typeof parsedJsonAudit.audit === 'string' && parsedJsonAudit.audit.trim().length === 0);
-  const hasStaleRevision = Boolean(
-    snap &&
-    parsedJsonAudit &&
-    typeof parsedJsonAudit.revision === 'string' &&
-    parsedJsonAudit.revision &&
-    parsedJsonAudit.revision !== snap.rev,
-  );
+    (parsedJsonAudit !== null && typeof parsedJsonAudit.audit === 'string' && parsedJsonAudit.audit.trim().length === 0));
 
-  if (hasError || hasBlockingVerdict || hasExplicitEmptyOutput || hasMissingOutput || hasStaleRevision || hasUnparsedOutput) {
+  // An uncreditable refusal (an inconclusive or unstructured review) is not a provider failure: the
+  // family answered and produced no vote. Counting it would punish a family for a refusal and skew
+  // the reliability priors, so it stays visible as uncreditable instead.
+  const isUncreditableRefusal =
+    hasUnparsedOutput && !hasError && !hasBlockingVerdict && !hasExplicitEmptyOutput && !hasMissingOutput;
+  if (isUncreditableRefusal) {
+    recordUncreditableAudit(state, audit, { origin: ctx?.origin, reason: 'unparsed-output', stepIdx, originCounted: true });
+    noteDecision('uncreditable', 'unparsed-output');
+    return;
+  }
+
+  if (hasError || hasBlockingVerdict || hasExplicitEmptyOutput || hasMissingOutput || hasUnparsedOutput) {
     if (hasBlockingVerdict) {
       pState.failedCount = 0;
       state.secondBrainFailedCount = 0;
@@ -626,14 +887,36 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     }
     const isStaleOutOfOrderFailure =
       stepIdx > 0 && stepIdx < Number(state.lastSecondBrainProStep || 0);
-    if (!isStaleOutOfOrderFailure && (hasBlockingVerdict || (hasExplicitEmptyOutput && !hasError) || hasStaleRevision)) {
-      state.lastProAuditRevision = '';
-      state.lastSecondBrainProStep = 0;
-      state.lastSecondBrainStep = 0;
-      state.lastDshProStep = 0;
-      state.lastDshStep = 0;
-      if (state.byProvider && typeof state.byProvider === 'object') {
-        for (const ps of Object.values(state.byProvider)) {
+    // A veto is scoped by the revision it names: a late veto of the candidate still voids the votes
+    // cast on it, whatever order the results arrive in. Only an audit whose target could not be
+    // resolved keeps the out-of-order guard, because it cannot be scoped.
+    const scopedVeto = Boolean(snap && snap.rev);
+    if (hasBlockingVerdict && (scopedVeto || !isStaleOutOfOrderFailure)) {
+      // Only an explicit veto voids a vote, and it voids the votes cast on the revision it rejected:
+      // a vote another family cast on a different revision is about different content and survives.
+      // An audit whose target could not be resolved cannot be scoped, so it keeps the fail-closed reset.
+      if (snap && snap.rev) {
+        if (sameAuditedRoot(state.lastProAuditRoot, snap.root) && state.lastProAuditRevision === snap.rev) {
+          state.lastProAuditRevision = '';
+          state.lastSecondBrainProStep = 0;
+        }
+        let voidedDsh = false;
+        for (const [id, ps] of Object.entries(state.byProvider || {})) {
+          if (!ps || typeof ps !== 'object') continue;
+          if (!sameAuditedRoot(ps.lastProAuditRoot, snap.root) || ps.lastProAuditRevision !== snap.rev) continue;
+          ps.lastProStep = 0;
+          ps.lastStep = 0;
+          if (id === 'dsh') voidedDsh = true;
+        }
+        // The legacy mirror is restored into byProvider.dsh on read, so it must be voided with the vote.
+        if (voidedDsh) state.lastDshProStep = 0;
+      } else {
+        state.lastProAuditRevision = '';
+        state.lastSecondBrainProStep = 0;
+        state.lastSecondBrainStep = 0;
+        state.lastDshProStep = 0;
+        state.lastDshStep = 0;
+        for (const ps of Object.values(state.byProvider || {})) {
           if (ps && typeof ps === 'object') {
             ps.lastProStep = 0;
             ps.lastStep = 0;
@@ -641,16 +924,21 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
         }
       }
     }
+    noteDecision(hasBlockingVerdict ? 'veto' : 'failure', hasBlockingVerdict ? 'blocking-verdict' : 'transport-or-missing-output');
     return;
   }
 
-  if (!snap || !policy.verifiers.includes(audit.provider)) return;
+  if (!snap || !policy.verifiers.includes(audit.provider)) {
+    noteDecision('ignored', 'no-snapshot-or-not-a-verifier');
+    return;
+  }
+  noteDecision('vote', '');
   pState.failedCount = 0;
   state.secondBrainFailedCount = 0;
   // Never overwrite a newer audit root/revision with an older out-of-order completion.
   if (stepIdx >= Number(pState.lastStep || 0)) {
     pState.lastRoot = snap.root;
-    pState.lastFamily = policy.families[audit.provider];
+    pState.lastFamily = effectiveFamily;
     pState.lastStep = stepIdx;
     pState.lastTier = audit.tier;
     pState.lastDetail = audit.detail;
@@ -672,18 +960,23 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     state.metrics.codexAudits = (state.metrics.codexAudits || 0) + 1;
   } else if (audit.provider === 'mistral-vibe') {
     state.metrics.mistralVibeAudits = (state.metrics.mistralVibeAudits || 0) + 1;
+  } else if (audit.provider === 'minimax') {
+    state.metrics.minimaxAudits = (state.metrics.minimaxAudits || 0) + 1;
   }
 
   if (audit.tier === 'pro') {
-    const auditFamily = policy.families[audit.provider];
-    const writerFamily = policy.families[policy.primaryBrain] || policy.families.antigravity || 'google';
+    const auditFamily = effectiveFamily;
+    const writerFamily = String(policy.families[policy.primaryBrain] || policy.families.antigravity || 'google').trim().toLowerCase();
     const verifiedBefore = new Set();
     for (const id of policy.verifiers) {
-      const fam = policy.families[id];
       const vote = state.byProvider?.[id];
-      if (!fam || fam === writerFamily || !vote) continue;
+      if (!vote) continue;
+      // The family that counts is the one the vote recorded, which is the family the envelope
+      // declared when it declared one: two envelopes of the same family are one family.
+      const fam = String(vote.family || policy.families[id] || '').trim().toLowerCase();
+      if (!fam || fam === writerFamily) continue;
       if (
-        vote.lastProAuditRoot === snap.root &&
+        sameAuditedRoot(vote.lastProAuditRoot, snap.root) &&
         vote.lastProAuditRevision === snap.rev &&
         vote.family === fam &&
         Number(vote.lastProStep || 0) > prevProMut
@@ -704,7 +997,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     }
     state.metrics.proAudits += 1;
     if (stepIdx >= Number(pState.lastProStep || 0)) {
-      pState.family = policy.families[audit.provider];
+      pState.family = effectiveFamily;
       pState.lastProAuditRoot = snap.root;
       pState.lastProAuditRevision = snap.rev;
       pState.lastProStep = stepIdx;
@@ -725,11 +1018,74 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   }
 }
 
+// P2: an audit whose output cannot be attributed to the audited command (a PTC/run_code call
+// with an aggregated or unidentified result) is neither credited nor counted as an auditor
+// failure. Recording it keeps "not creditable" distinguishable from "auditor failed".
+export function recordUncreditableAudit(state, audit, ctx = {}) {
+  if (!state || typeof state !== 'object' || !audit || typeof audit !== 'object') return;
+  const origin = ctx.origin === 'run_code' ? 'run_code' : 'direct';
+  if (!state.metrics) state.metrics = { ...defaultState().metrics };
+  state.metrics.uncreditableAudits = (state.metrics.uncreditableAudits || 0) + 1;
+  // An outcome decided inside applyAuditOutcome was already counted once by origin there: counting it
+  // again would report two audits for a single call.
+  if (!ctx.originCounted) {
+    if (origin === 'run_code') {
+      state.metrics.runCodeAudits = (state.metrics.runCodeAudits || 0) + 1;
+    } else {
+      state.metrics.directAudits = (state.metrics.directAudits || 0) + 1;
+    }
+    state.lastAuditOrigin = origin;
+  }
+  state.lastUncreditableAudit = {
+    provider: String(audit.provider || ''),
+    tier: String(audit.tier || ''),
+    detail: String(audit.detail || ''),
+    origin,
+    reason: String(ctx.reason || ''),
+    stepIdx: Number(ctx.stepIdx) || 0,
+    at: new Date().toISOString(),
+  };
+  state.lastAuditDecision = 'uncreditable';
+  state.lastAuditDecisionReason = String(ctx.reason || '');
+}
+
 export function enqueuePendingBackgroundAudit(state, entry) {
   if (!Array.isArray(state.pendingBackgroundAudits)) state.pendingBackgroundAudits = [];
-  const filtered = state.pendingBackgroundAudits.filter(e => e && e.taskId !== entry.taskId);
-  filtered.push(entry);
-  state.pendingBackgroundAudits = filtered.slice(-MAX_PENDING_BG_AUDITS);
+  const existing = state.pendingBackgroundAudits.find(e => e && e.taskId === entry.taskId);
+  if (existing) {
+    // A task id identifies one background task. A second entry for the same task with another audited
+    // target or auditor would make the reconciliation apply one task's result to another operation's
+    // snapshot, so it is refused and stays visible instead of replacing the first entry.
+    const sameIdentity =
+      existing.target?.root === entry.target?.root &&
+      existing.target?.rev === entry.target?.rev &&
+      existing.audit?.provider === entry.audit?.provider &&
+      existing.audit?.tier === entry.audit?.tier;
+    if (!sameIdentity) {
+      recordUncreditableAudit(state, entry.audit || {}, {
+        origin: entry.auditOrigin,
+        reason: 'task-id-collision',
+        stepIdx: Number(entry.stepIdx || 0),
+      });
+      // A refused entry is a decision like any other: telemetry must be able to tell it apart
+      // without re-deriving it from the audit text.
+      state.lastAuditDecision = 'uncreditable';
+      state.lastAuditDecisionReason = 'task-id-collision';
+    }
+    return;
+  }
+  state.pendingBackgroundAudits = [...state.pendingBackgroundAudits, entry].slice(-MAX_PENDING_BG_AUDITS);
+}
+
+// The auditor a finished background task names in its own result. A result that names MiniMax is
+// this brain's own verdict and is never credited from the reconciliation path.
+function auditorNamedInOutput(text, policy) {
+  const m = /"auditor"\s*:\s*"([^"]+)"/i.exec(String(text || ''));
+  const named = m ? String(m[1]).trim() : '';
+  if (!named || Object.hasOwn(Object.prototype, named)) return '';
+  if (/^(?:minimax|mcode)$/i.test(named)) return '';
+  if (!Array.isArray(policy?.verifiers) || !policy.verifiers.includes(named)) return '';
+  return named;
 }
 
 export function reconcilePendingBackgroundAudits(convId, state, policy) {
@@ -756,6 +1112,38 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
       continue;
     }
     changed = true;
+    if (entry.outputAttribution && entry.outputAttribution !== 'attributable') {
+      // A banner that could not be attributed may still name its auditor once the task finishes: the
+      // vote would otherwise be lost. A self-audit is never credited, and an output that names no
+      // auditor stays uncreditable.
+      const named = res.ok && String(entry.outputAttributionReason || '') !== 'self-audit'
+        ? auditorNamedInOutput(res.outputText, policy)
+        : '';
+      // The tier and the audited target of the queued entry belong to the command that produced the
+      // banner. A result that names a different auditor would inherit both, so it is never credited.
+      const queuedProvider = String(entry.audit?.provider || '');
+      const namedMismatch = Boolean(named) && Boolean(queuedProvider) && named !== queuedProvider;
+      if (named && !namedMismatch) {
+        entry.audit = { ...(entry.audit || {}), provider: named, isBrainAudit: true };
+      } else {
+        // The banner could not be attributed when it was queued: the result must never be credited,
+        // but it must stay visible in telemetry.
+        const label = entry.audit?.council
+          ? { provider: 'council', tier: 'pro', detail: 'council --symmetric' }
+          : {
+              provider: entry.audit?.provider || 'council',
+              tier: entry.audit?.tier || 'pro',
+              detail: entry.audit?.detail,
+              isBrainAudit: Boolean(entry.audit?.isBrainAudit),
+            };
+        recordUncreditableAudit(state, label, {
+          origin: entry.auditOrigin,
+          reason: namedMismatch ? 'unattributable-auditor-mismatch' : String(entry.outputAttributionReason || 'unattributable'),
+          stepIdx: Number(entry.stepIdx || 0),
+        });
+        continue;
+      }
+    }
     const outInfo = { provided: true, text: res.outputText || '' };
     const snap = entry.target || null;
     const stepIdx = Number(entry.stepIdx || 0);
@@ -765,18 +1153,35 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
     if (entry.audit?.council) {
       if (!res.ok) {
         applyAuditOutcome(state, policy, { provider: 'council', tier: 'pro' }, outInfo, {
-          hasError: true, stepIdx, snap, prevProMut, prevProAudit,
+          hasError: true, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
         });
       } else {
         const evaluated = evaluateCouncilOutput(entry.audit.councilMeta, res.outputText, policy);
+        const councilAudit = { provider: 'council', tier: 'pro', detail: 'council --symmetric' };
         if (evaluated.blocked) {
-          applyAuditOutcome(state, policy, { provider: 'council', tier: 'pro', blocked: true }, outInfo, {
-            hasError: false, stepIdx, snap, prevProMut, prevProAudit,
+          applyAuditOutcome(state, policy, { ...councilAudit, blocked: true }, outInfo, {
+            hasError: false, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
           });
-        } else if (evaluated.ok) {
+        } else if (!evaluated.ok) {
+          // An unusable council envelope must stay visible: it is neither a vote nor a failure.
+          recordUncreditableAudit(state, councilAudit, {
+            origin: entry.auditOrigin, reason: evaluated.reason || 'unusable-council-output', stepIdx,
+          });
+        } else {
+          if (evaluated.audits.length === 0) {
+            recordUncreditableAudit(state, councilAudit, {
+              origin: entry.auditOrigin, reason: 'no-identifiable-output', stepIdx,
+            });
+          }
           for (const a of evaluated.audits) {
+            if (a.uncreditableReason) {
+              recordUncreditableAudit(state, a, {
+                origin: entry.auditOrigin, reason: a.uncreditableReason, stepIdx,
+              });
+              continue;
+            }
             applyAuditOutcome(state, policy, a, outInfo, {
-              hasError: false, stepIdx, snap, prevProMut, prevProAudit,
+              hasError: false, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
             });
           }
         }
@@ -791,13 +1196,14 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
         effectiveAudit.tier = 'reflex';
       }
     }
-    const stratum0Fallback = Boolean(effectiveAudit.isBrainAudit && /STRATUM_0_ONLY/.test(res.outputText || ''));
+    const stratum0Fallback = Boolean(effectiveAudit.isBrainAudit && isStratum0OnlyOutput(res.outputText));
     applyAuditOutcome(state, policy, effectiveAudit, outInfo, {
       hasError: !res.ok || stratum0Fallback,
       stepIdx,
       snap,
       prevProMut,
       prevProAudit,
+      origin: entry.auditOrigin,
     });
   }
 

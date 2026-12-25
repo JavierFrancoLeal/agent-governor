@@ -13,6 +13,38 @@ import { auditColorPair } from "./engines/contrast-guard.mjs";
 import { runBrainCli } from "./brain/cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const NOOP_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
+// Options that consume the next argv element, per subcommand: its value must never be read as a
+// flag, and an option of another subcommand must never hide a --help request either.
+const VALUE_OPTS_BY_SUB = {
+  init: new Set(["--repo"]),
+  check: new Set(["--repo", "--max-tier0"]),
+  "red-first": new Set(["--repo", "--base", "--oracle", "--cmd", "--symbol"]),
+  "red-to-green": new Set(["--repo", "--base", "--head", "--oracle", "--cmd", "--symbol"]),
+  "source-pin": new Set(["--file", "--quote"]),
+  "browser-click": new Set(["--selector", "--label", "--href"]),
+  contrast: new Set(["--fg", "--bg"]),
+  cockpit: new Set(["--repo", "--host", "--port"]),
+  // `brain` delegates to the brain CLI, which scans its own options.
+  brain: new Set([]),
+};
+
+function findNoopFlag(args, sub = "") {
+  const valueOpts = VALUE_OPTS_BY_SUB[sub] || new Set();
+  for (let i = 0; i < args.length; i += 1) {
+    if (valueOpts.has(args[i])) {
+      // A long option is never a value: `check --max-tier0 --help` must print help instead of
+      // running check with a flag it cannot parse. A short token such as -h stays a value, so a
+      // real quote or selector that looks like a flag is never hijacked.
+      const next = args[i + 1];
+      if (next !== undefined && next.startsWith("--")) continue;
+      i += 1;
+      continue;
+    }
+    if (NOOP_FLAGS.has(args[i])) return args[i];
+  }
+  return undefined;
+}
 
 function getFlag(args, name, fallback = null) {
   for (let i = 0; i < args.length; i += 1) {
@@ -59,6 +91,21 @@ async function main() {
 
   if (sub === "--version" || sub === "-v") {
     console.log("1.1.1");
+    process.exit(0);
+  }
+
+  // P6: --help/-h/--version must never execute anything, in any subcommand.
+  const noopFlag = findNoopFlag(args.slice(1), sub);
+  if (noopFlag) {
+    if (sub === "brain") {
+      await runBrainCli(args.slice(1));
+      return;
+    }
+    if (noopFlag === "--version" || noopFlag === "-V") {
+      console.log("1.1.1");
+      process.exit(0);
+    }
+    printHelp();
     process.exit(0);
   }
 

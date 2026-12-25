@@ -243,7 +243,7 @@ export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, s
   });
 }
 
-export function releaseSessionStep(cwd, owner, sessionId, stepId = 'turn') {
+export function releaseSessionStep(cwd, owner, sessionId, stepId = 'turn', options = {}) {
   if (!owner || !sessionId) return false;
   const { dir } = project(cwd);
   const lockPath = join(dir, 'writer.lock');
@@ -253,6 +253,21 @@ export function releaseSessionStep(cwd, owner, sessionId, stepId = 'turn') {
   return withControlLock(dir, () => {
     if (!existsSync(ticketPath)) return false;
     const refPath = join(lockPath, refFileFor(stepId));
+    // A step whose own reference does not exist was never acquired: its hook may still be in flight,
+    // so nothing was released for it and the caller must not record it as released.
+    if (!existsSync(refPath)) return false;
+    // A reference created after the caller started belongs to a hook that is still in flight: it must
+    // survive, or a second writer could enter the worktree while the tool call runs.
+    const notBefore = Number(options?.notBefore || 0);
+    if (notBefore > 0) {
+      try {
+        // A reference created in the same millisecond the release started is still in flight: the
+        // filesystem keeps sub-millisecond precision that Date.now() truncates.
+        if (statSync(refPath).mtimeMs >= notBefore) return false;
+      } catch {
+        return false;
+      }
+    }
     try {
       unlinkSync(refPath);
     } catch (error) {

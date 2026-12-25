@@ -2,7 +2,7 @@
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +14,97 @@ function localBin(name) {
   if (existsSync(local)) return local;
   const res = spawnSync('which', [name], { encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : '';
+}
+
+// P4: `mcode exec review` builds its own reviewer prompt and ignores an appended instruction
+// (verified: the review text never carried the requested verdict line), and a global
+// --append-system-prompt makes the review fail with "code review result in an invalid format".
+// The flag is therefore never passed. The verdict comes from the structured review.result that
+// --output-format json returns, and deriveMinimaxVerdict only normalises what is already there: it
+// is never produced by a second agent run (untrusted review text must not reach a process that
+// could act on it), and the ledger already treats [P0]/[P1] as blocking, so the tracker must never
+// see a PASS for a text that carries a blocking finding.
+// Only a verdict line the adapter itself rendered can carry a verdict. Free text is never scanned: an
+// inconclusive review that mentions an already fixed [P1], or a summary that prints its own FINDINGS
+// heading, must not become a veto, and prose that merely ends in PASS must not become a vote.
+// Blocking findings are decided on the structured review.result, never on rendered text.
+// A line may start with any Unicode space, not only ASCII: the Core reads a verdict out of a line
+// that begins with a non-breaking space, so the stripper must be at least as wide as the reader.
+const POSITIVE_VERDICT_LINE = /^[^\S\n]*(?:#{1,6}[^\S\n]*|[-*+][^\S\n]*)?\*{0,2}(?:VERDICT|VEREDICTO)\*{0,2}[^\S\n]*:[^\S\n]*\*{0,2}[^\S\n]*(?:PASS|APPROVE|APPROVED|OK)\b/im;
+const NEGATIVE_VERDICT_LINE = /^[^\S\n]*(?:#{1,6}[^\S\n]*|[-*+][^\S\n]*)?\*{0,2}(?:VERDICT|VEREDICTO)\*{0,2}[^\S\n]*:[^\S\n]*\*{0,2}[^\S\n]*(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES|CHANGES_REQUESTED)\b/im;
+// Every line shape the Core can read a verdict out of: an explicit VERDICT/VEREDICTO line (any
+// value, so neither a vote nor a veto can be smuggled) and a bare verdict token line, which the
+// tracker accepts as a positive vote when it ends the text.
+const CORE_READABLE_VERDICT_LINE =
+  /^[^\S\n]*(?:#{1,6}[^\S\n]*|[-*+][^\S\n]*)?\*{0,2}(?:(?:VERDICT|VEREDICTO)\*{0,2}[^\S\n]*:[^\n]*|(?:PASS|APPROVE|APPROVED|OK|REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES|CHANGES_REQUESTED)\b[^\S\n]*\*{0,2}[^\S\n]*)$/gim;
+// No approval phrase is recognised. Reading an approval out of free text produced false
+// positives ("Not approved", "no blocking issues could be ruled out"), and a false positive here
+// is a vote the ledger would count.
+
+export function deriveMinimaxVerdict(reviewText) {
+  const text = String(reviewText || '');
+  if (!text.trim()) return text;
+  // An explicit rejection line is final: normalizeMinimaxReview renders exactly one verdict line,
+  // so nothing else may contradict it.
+  if (NEGATIVE_VERDICT_LINE.test(text)) return text;
+  // Never invent a vote and never invent a veto: text with no positive line is left exactly as the
+  // adapter rendered it (including an explicit UNPARSED line, which the Core records as unparsed).
+  if (!POSITIVE_VERDICT_LINE.test(text)) return text;
+  // A positive line is final: the adapter already rejected any structured review whose findings carry
+  // a blocking marker, and rendered text — including a FINDINGS heading the summary may print — is
+  // never a verdict.
+  return text;
+}
+
+// P4: `mcode exec review` never writes a verdict line into its text, but with --output-format json
+// it returns a structured review.result carrying its own verdict field. That structured verdict is
+// the auditor's own judgement, so it is rendered as the final VERDICT line the Core parses. Any
+// other shape — prose, an envelope without a verdict, an unrecognised verdict — is rendered as
+// VERDICT: UNPARSED, so the Core can never read a vote or a veto out of it.
+export function normalizeMinimaxReview(raw) {
+  const text = String(raw || '');
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  const result = parsed && typeof parsed === 'object'
+    ? (parsed.output && typeof parsed.output === 'object' ? parsed.output : parsed)
+    : null;
+  // Only the structured review.result can carry a verdict. Anything else is inconclusive.
+  const structured = Boolean(result) && result.type === 'review.result' && typeof result.verdict === 'string';
+
+  const findings = structured && Array.isArray(result.findings) ? result.findings : [];
+  const blocking = findings.some((f) => {
+    if (!f || typeof f !== 'object') return false;
+    if (f.blocking === true) return true;
+    // Any severity-shaped field counts: a finding may carry the level in severity, priority or
+    // level, and reading only the first one let a P1 through as "high".
+    // A marker inside any string field counts too: a finding whose title still carries [P1] is a
+    // blocking finding the structured verdict must not be able to override.
+    return Object.values(f).some((v) => typeof v === 'string' && (/^\s*P[01]\s*$/i.test(v) || /\[\s*P[01]\s*\]/i.test(v)));
+  });
+  const verdictText = structured ? String(result.verdict || '').trim() : '';
+  const positive = /^(?:pass|approve|approved|ok)$/i.test(verdictText);
+  const negative = /^(?:changes_requested|change_requested|request_changes|needs_changes|needs_change|reject|rejected|fail|failed|block|blocked)$/i.test(verdictText);
+  // An unrecognised or inconclusive verdict is never a veto and never a vote: it is rendered as
+  // UNPARSED, so the Core records a refusal instead of erasing the votes other families already
+  // cast for this candidate.
+  // A blocking finding may only turn a positive verdict into a rejection: an inconclusive review
+  // that reports a preliminary finding must never become a veto.
+  const verdict = !structured ? 'UNPARSED' : (negative ? 'REJECT' : (positive ? (blocking ? 'REJECT' : 'PASS') : 'UNPARSED'));
+
+  const parts = [];
+  const summary = structured ? String(result.summary || '').trim() : '';
+  if (summary) parts.push(summary);
+  if (findings.length) parts.push('FINDINGS:\n' + JSON.stringify(findings, null, 2));
+  const body = parts.length ? parts.join('\n\n') : text;
+  // The Core reads a verdict out of the review body and the ledger prefers a rejection over an
+  // approval, so a verdict line quoted in the summary would override the structured verdict. Every
+  // readable verdict line is removed and only the normalised one is rendered.
+  const cleanBody = body.replace(CORE_READABLE_VERDICT_LINE, '').replace(/\n{3,}/g, '\n\n').trimEnd();
+  return (cleanBody ? cleanBody + '\n\n' : '') + 'VERDICT: ' + verdict;
 }
 
 function resolveDshOverlay(filename) {
@@ -312,6 +403,9 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     }
   }
 
+  // The minimax verdict is derived at module level by deriveMinimaxVerdict(): no second agent
+  // run ever sees the untrusted review text.
+
   if (spec.app === 'mcode') {
     const bin = localBin('mcode');
     if (!bin) throw new Error('mcode binary not found');
@@ -321,19 +415,37 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     // Security: NEVER pass `--permission off` or `full` (both disable permission checks in mcode).
     // Audit mode strictly uses `mcode exec review` (read-only diff review) with `--permission smart`.
     const args = isAudit
-      ? ['exec', 'review', '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model]
+      ? ['exec', 'review', '--cwd', root, '--output-format', 'json', '--permission', 'smart', '--model', model]
       : ['exec', '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model];
     if (!/MiniMax-M3(?:$|[^.])/i.test(model)) {
       args.push('--effort', effort);
     }
     if (isAudit) {
-      if (prompt) args.push('--append-system-prompt', String(prompt));
-      return runSubprocess(bin, args, {
+      // `mcode exec review` reviews the diff and never receives this prompt, so it can only answer
+      // an audit request. A council question or an arbitration would come back as a generic diff
+      // review that the Core would publish as this family's verdict: refuse instead of guessing.
+      const asked = String(prompt || '').trim();
+      if (!/^Independent (?:cross-family )?read-only audit\b/.test(asked)) {
+        const err = new Error(
+          'MINIMAX_PROMPT_UNSUPPORTED: mcode exec review only reviews the diff, so it cannot answer this request; name another family.',
+        );
+        err.errorClass = classifyAdapterError(err.message);
+        err.failoverEligible = true;
+        // The incompatibility belongs to the requested operation, not to the provider: recording a
+        // health failure here would open its circuit and exclude it from the next compatible audit.
+        err.notProviderFailure = true;
+        throw err;
+      }
+      // The review builds its own prompt, and a global --append-system-prompt makes it fail with
+      // "code review result in an invalid format", so the capsule prompt is never passed: the
+      // verdict comes from the structured review.result that --output-format json returns.
+      const review = await runSubprocess(bin, args, {
         cwd: root,
         env: {
           DUAL_BRAIN_ORIGIN: 'minimax',
         },
       });
+      return deriveMinimaxVerdict(normalizeMinimaxReview(review));
     }
     args.push('--input', '-');
     return runSubprocess(bin, args, {

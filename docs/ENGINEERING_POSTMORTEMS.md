@@ -14,6 +14,7 @@ tags:
   - governance-hooks
   - fase0-regulators
   - credit-failover
+  - cli-test-isolation
 ---
 
 # Engineering Postmortems (`Agent Governor`)
@@ -69,6 +70,23 @@ tags:
   - **Root Cause:** Legacy dual-brain scalar `prevProAudit` penalized the mandatory 2nd independent family audit as `overprovisionedProAudits`, raw-string `>` / `.dsh` regexes caused read-only false positives, credit classification diverged from `trasunto-dev-harness`, and no chronological per-task ledger existed.
   - **Permanent Fix:** Updated `brain-coordinator-tracker.mjs` to credit newly required quorum families without overprovisioning penalties, made `isReadOnlyShellCommand` and `commit-guard` quote-aware, unified `RATE_LIMIT` vs `QUOTA_EXHAUSTED` + `refreshAt` + `AUTH_ERROR` precedence in `src/brain/health.mjs`, and added hash-chained `src/brain/task-ledger.mjs` + monotonic `writerEpoch` wired into `src/brain/cli.mjs`.
   - **Executable Oracle:** `test/fase0-regulators.test.mjs` (`30/30` repo tests + `41/41` hook tests + `agent-governor check: PASS`).
+
+- **CASE-012** `[cli-test-isolation, ci-drift]` · `2026-12-24` · `status: compiled`
+  - Seven MiniMax tests imported the CLI before choosing a temporary home. Role selection depended on the operator's cached policy and available binaries. A clean environment could produce no verdict, while an installed fallback could start a real assistant.
+  - Each of these tests now starts the CLI with the fixture home and a search path limited to Git and local test doubles. It checks which auditor ran. The structured approval test passes the CLI envelope through the tracker and compares the revision to the task ledger.
+  - The regression suite lives in `test/minimax-wiring-core.test.mjs`.
+
+- **CASE-013** `[verifier-quorum, credit-failover]` · `2026-12-24` · `status: compiled`
+  - An ineligible auditor or an invalid declared tier could inherit the requested provider's authority. Missing evidence could increment the failure counter. A refusal could leave an earlier vote in the decision field.
+  - Check scope before assigning failures, separate transport errors from missing evidence and reject invalid declared provenance. Use the same decision record for direct and deferred refusals.
+  - Apply the same physical root comparison to scope checks, quorum reads and vetoes. Record malformed fields as telemetry even when an explicit transport failure decides the outcome.
+  - The regression cases in `test/minimax-accreditation-envelope.test.mjs` start with a valid vote and check both the decision and the surviving quorum.
+
+- **CASE-014** `[governance-hooks]` · `2026-12-24` · `status: compiled`
+  - The MiniMax adapter treated indirect evaluation and access through the global object as ordinary read-only programs when there was no direct tool reference.
+  - Refuse executable references to dynamic evaluators, constructor selection and global access before extracting tool operations. Keep ordinary data keys, comments, strings, and regular expression bodies inert.
+  - The scanner now distinguishes additive signs before regular expressions from paired update operators followed by division.
+  - The paired classifier tests in `test/minimax-dispatch-class.test.mjs` exercise the reported forms and ordinary read-only examples. The classifier covers a restricted subset of JavaScript and cannot provide runtime isolation.
 
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->

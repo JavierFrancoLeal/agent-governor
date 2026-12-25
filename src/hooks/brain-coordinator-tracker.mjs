@@ -16,11 +16,17 @@ import {
   extractBackgroundTaskRef,
   enqueuePendingBackgroundAudit,
   reconcilePendingBackgroundAudits,
+  recordUncreditableAudit,
+  memberExplicitlyApproves,
+  isStratum0OnlyOutput,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 
+// An environment assignment in front of the binary (PATH=/tmp/evil codex ...) decides which program
+// really runs, while the token these regexes capture would still be the bare trusted name. A recognised
+// audit is therefore never preceded by one, and env is not an accepted wrapper either.
 const CMD_PREFIX =
-  '(?:^|(?:&&|\\|\\||[;|\\n(])\\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*)(?:(?:nohup|time|\\/usr\\/bin\\/time(?:\\s+-[a-z]+)*|command|\\/usr\\/bin\\/env|env)\\s+)*';
+  '(?:^|(?:&&|\\|\\||[;|\\n(])\\s*)(?:(?:nohup|time|\\/usr\\/bin\\/time(?:\\s+-[a-z]+)*|command)\\s+)*';
 
 // BLOCKER 2 fix: capture exact binary token so untrusted shims like /tmp/evil/codex are rejected
 const DSH_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?dsh)\\s+([^;&|\\n]+)`);
@@ -28,6 +34,11 @@ const CODEX_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\
 const VIBE_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?vibe)\\s+([^;&|\\n]+)`);
 const MCODE_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?mcode)\\s+([^;&|\\n]+)`);
 const BRAIN_AUDIT_INVOCATION_RE = new RegExp(`${CMD_PREFIX}((?:(?:\\/|~\\/)[^\\s;&|]*\\/)?(?:brain-coordinator|agent-governor|trasunto-brain))\\s+([^;&|\\n]+)`);
+// An audit command that carries an environment prefix is refused by the invocation regexes; it must
+// stay visible in telemetry instead of disappearing, because the binary that would run is not the
+// trusted one.
+const ENV_PREFIXED_AUDIT_RE =
+  /(?:^|(?:&&|\|\||[;|\n(])\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)+|(?:(?:\/usr\/bin\/)?env\s+)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)((?:(?:\/|~\/)[^\s;&|]*\/)?(?:dsh|codex|vibe|mcode|brain-coordinator|agent-governor|trasunto-brain))\s/;
 
 const HOME_LOCAL_BIN = path.join(os.homedir(), '.local', 'bin');
 const HOME_BIN = path.join(os.homedir(), 'bin');
@@ -1060,6 +1071,9 @@ try {
       state.metrics.codeMutations += 1;
     };
 
+    const auditOrigin = String(payload?.origin || '').toLowerCase() === 'run_code' ? 'run_code' : 'direct';
+    const outputAttribution = String(payload?.outputAttribution || '').toLowerCase();
+
     const recordAudit = (audit, outputInfo = { provided: false, text: '' }) => {
       auditEvaluated = true;
       applyAuditOutcome(state, policy, audit, outputInfo, {
@@ -1068,6 +1082,7 @@ try {
         snap: target,
         prevProMut,
         prevProAudit,
+        origin: auditOrigin,
       });
     };
 
@@ -1150,20 +1165,30 @@ function parseCouncil(args, output, isBackgrounded = false) {
   let verdictText = output.trim();
   let blocked = false;
   let failed = false;
+  const councilMeta = { requestedMembers: requested, tierOverride };
+  // A council with no output, an unparseable envelope or a failed one can never be a vote, and it
+  // must not vanish from telemetry either: it is reported as unusable.
+  if (!verdictText) return { ok: false, council: true, unusable: true, reason: 'no-identifiable-output', councilMeta };
   if (verdictText.startsWith('{')) {
     let envelope;
-    try { envelope = JSON.parse(verdictText); } catch { return { ok: false }; }
+    try { envelope = JSON.parse(verdictText); } catch { return { ok: false, council: true, unusable: true, reason: 'unparseable-output', councilMeta }; }
     failed = Boolean(envelope.error) || envelope.status === 'STRATUM_0_ONLY';
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
-      failed ||= results.some(r => !r || r.error || r.status === 'failed');
+      // A member that cannot answer the request is not a failure of the council: the votes the
+      // other members produced must survive.
+      failed ||= results.some(r => !r || (r.error && r.status !== 'unsupported') || r.status === 'failed');
       blocked = envelope.deviationMatrix?.verdictCounts?.BLOCK > 0;
       verdictText = [envelope.verdict, ...results.map(r => JSON.stringify(r?.output ?? r?.verdict))].join('\n');
     }
   }
   blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
   if (blocked) return { ok: true, council: true, blocked };
-  if (failed || /\b(?:error|failed|STRATUM_0_ONLY)\b/i.test(verdictText)) return { ok: false };
+  // Only the structured envelope decides: a member whose prose mentions an error or a Stratum-0 gate
+  // must not discard the approvals the other members produced.
+  if (failed) {
+    return { ok: false, council: true, unusable: true, reason: 'council-failed', councilMeta };
+  }
   const audits = [];
   for (const provider of pair.verifiers) {
     if (!requested.includes(provider)) continue;
@@ -1172,14 +1197,33 @@ function parseCouncil(args, output, isBackgrounded = false) {
     const result = matching[0];
     const memberOut = [result.verdict, result.output].filter(v => v !== undefined && v !== null && String(v).trim()).map(String).join('\n');
     if (!memberOut) continue;
-    if (/\b(?:CONCERN|UNPARSED|NO\s+EVALUADO|SKIPPED)\b/i.test(memberOut)) continue;
     const requestedTier = tierOverride ?? pair.council.memberTiers?.[provider]
       ?? (provider === 'dsh' ? 'reflex' : 'standard');
     const tier = proTier(requestedTier) && proTier(result.tier ?? requestedTier) &&
       !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
+    // A member only votes when its own output carries an explicit approval the council recognises:
+    // prose that merely ends in PASS is never a vote, and the member stays visible as uncreditable.
+    if (!memberExplicitlyApproves(memberOut)) {
+      audits.push({ provider, tier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      continue;
+    }
     audits.push({ provider, tier, detail: 'council --symmetric' });
   }
   return { ok: true, council: true, blocked, audits };
+}
+
+// The effective auditor of a bare audit is the one its own output names: the repository policy
+// may select a different family than the one this session expects.
+function reportedAuditor(outputText) {
+  const text = String(outputText || '').trim();
+  if (!text.startsWith('{')) return '';
+  try {
+    const parsed = JSON.parse(text);
+    const id = typeof parsed?.auditor === 'string' ? parsed.auditor.trim() : '';
+    return id && !Object.hasOwn(Object.prototype, id) ? id : '';
+  } catch {
+    return '';
+  }
 }
 
 function parseBrainCoordinatorAudit(cmd, outputText = '', isBackgrounded = false) {
@@ -1198,10 +1242,10 @@ function parseBrainCoordinatorAudit(cmd, outputText = '', isBackgrounded = false
   if (/^council(?:\s|$)/.test(action)) return parseCouncil(action, outputText, isBackgrounded);
   if (!/^audit(?:\s|$)/.test(action)) return { ok: false };
   const tokens = parseArgTokens(action).tokens.map(t => t.value);
-  const provider = option(tokens, ['--auditor']) ?? policy.auditor;
+  const provider = option(tokens, ['--auditor']) || reportedAuditor(outputText) || policy.auditor;
   const tier = proTier(option(tokens, ['--tier']) ?? 'frontier') ? 'pro' : 'reflex';
   if (!policy.verifiers.includes(provider)) return { ok: false };
-  if (!isBackgrounded && /STRATUM_0_ONLY/.test(outputText)) return { ok: false };
+  if (!isBackgrounded && isStratum0OnlyOutput(outputText)) return { ok: false };
   return { ok: true, isBrainAudit: true, provider, tier, detail: `${base}:audit(${provider}/${tier})` };
 }
 
@@ -1280,9 +1324,13 @@ function auditTarget(cmd, base) {
               : brainAudit.ok
                 ? brainAudit
                 : null;
+      const envPrefixedAudit = !matchedAudit && ENV_PREFIXED_AUDIT_RE.test(maskQuotedShellMetachars(cmd).masked);
 
       if (matchedAudit && isBgBanner) {
-        // Fail-closed: never fall through to synchronous credit if a background banner has an invalid/foreign taskId.
+        // A background banner carries no verdict yet: it must be queued so the reconciliation can read
+        // the result, even when the auditor could not be identified from this output. The attribution
+        // travels with the entry and is honoured at reconciliation time. Fail-closed: an invalid or
+        // foreign task id is never queued and never credited.
         if (bgRef) {
           const pendingAudit = matchedAudit.council
             ? {
@@ -1303,12 +1351,26 @@ function auditTarget(cmd, base) {
             stepIdx,
             prevProMut,
             prevProAudit,
+            auditOrigin,
+            outputAttribution,
+            outputAttributionReason: String(payload?.outputAttributionReason || ''),
             audit: pendingAudit,
             target,
             createdAt: new Date().toISOString(),
           });
           changed = true;
         }
+      } else if (matchedAudit && outputAttribution === 'unattributable' && !hasError) {
+        // P2: the adapter could not attribute the tool output to the audited command (aggregated
+        // run_code result, self-audit, or no identifiable output). Never credit it and never
+        // count it as an auditor failure: record it as uncreditable instead.
+        recordUncreditableAudit(state, matchedAudit, {
+          origin: auditOrigin,
+          reason: String(payload?.outputAttributionReason || ''),
+          stepIdx,
+        });
+        auditEvaluated = true;
+        changed = true;
       } else if (dshAudit.ok) {
         recordAudit(dshAudit, outInfo);
         changed = true;
@@ -1321,16 +1383,44 @@ function auditTarget(cmd, base) {
       } else if (minimaxAudit.ok) {
         recordAudit(minimaxAudit, outInfo);
         changed = true;
+      } else if (brainAudit.unusable) {
+        // A recognised symmetric council whose output cannot be attributed must never disappear
+        // from telemetry: it is neither a vote nor an auditor failure.
+        const unusableReason = outputAttribution === 'unattributable' && payload?.outputAttributionReason
+          ? String(payload.outputAttributionReason)
+          : String(brainAudit.reason || 'unusable-council-output');
+        recordUncreditableAudit(state, { provider: 'council', tier: 'pro', detail: 'council --symmetric' }, {
+          origin: auditOrigin, reason: unusableReason, stepIdx,
+        });
+        changed = true;
       } else if (brainAudit.council) {
         if (brainAudit.blocked) {
           // A veto invalidates all prior clearances and arms the Casebook once.
           recordAudit({ provider: 'council', tier: 'pro', blocked: true }, outInfo);
         } else if (!hasError && (!outInfo.provided || outInfo.text.trim())) {
-          for (const audit of brainAudit.audits) recordAudit(audit, outInfo);
+          if (brainAudit.audits.length === 0) {
+            recordUncreditableAudit(state, { provider: 'council', tier: 'pro', detail: 'council --symmetric' }, {
+              origin: auditOrigin, reason: 'no-identifiable-output', stepIdx,
+            });
+          }
+          for (const audit of brainAudit.audits) {
+            if (audit.uncreditableReason) {
+              recordUncreditableAudit(state, audit, {
+                origin: auditOrigin, reason: audit.uncreditableReason, stepIdx,
+              });
+            } else {
+              recordAudit(audit, outInfo);
+            }
+          }
         }
         changed = true;
       } else if (brainAudit.ok) {
         recordAudit(brainAudit, outInfo);
+        changed = true;
+      } else if (envPrefixedAudit) {
+        recordUncreditableAudit(state, { provider: 'unknown', tier: 'reflex', detail: 'env-prefixed-audit' }, {
+          origin: auditOrigin, reason: 'env-prefixed-audit', stepIdx,
+        });
         changed = true;
       } else if (!hasError) {
         const maskedCmd = maskQuotedStringsForShellScan(cmd);
