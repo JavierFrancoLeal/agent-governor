@@ -121,6 +121,22 @@ export const BRAIN_HOME = resolveGovernorHome();
 export const HEALTH_PATH = join(BRAIN_HOME, 'health.json');
 export const FAILURES_LOG_PATH = join(BRAIN_HOME, 'failures.jsonl');
 
+function defaultHealthPath() {
+  return join(resolveGovernorHome(), 'health.json');
+}
+
+function defaultFailuresLogPath() {
+  return join(resolveGovernorHome(), 'failures.jsonl');
+}
+
+function formatFailureExcerpt(message, { headLen = 200, tailLen = 600 } = {}) {
+  const redacted = String(message || '')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1<REDACTED>')
+    .replace(/\b(?:AKIA[0-9A-Z]{16}|sk[-_](?:live_|test_)?[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{20,}|AIza[a-zA-Z0-9_-]{20,})\b/g, '<REDACTED>');
+  if (redacted.length <= headLen + tailLen + 16) return redacted;
+  return `${redacted.slice(0, headLen)}\n... [middle truncated] ...\n${redacted.slice(-tailLen)}`;
+}
+
 const COOLDOWN_MS = {
   QUOTA_EXHAUSTED: 15 * 60 * 1000,
   RATE_LIMIT: 45 * 1000,
@@ -134,6 +150,8 @@ const COOLDOWN_MS = {
 
 const REFRESH_AT_RE =
   /refresh(?:es)?\s+on\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)/i;
+const TRY_AGAIN_AT_RE =
+  /try\s+again\s+at\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?)/i;
 const ANTIGRAVITY_CREDITS_RE = /need at least\s+\d+\s+ai\s+credits/i;
 const LIMIT_REACHED_RE =
   /(?:usage|weekly|daily|monthly|5-?\s*hour)\s+(?:usage\s+)?(?:limit|allowance)\s+(?:has\s+been\s+|was\s+|is\s+)?(?:reached|hit|exceeded|exhausted)|(?:reached|hit|exceeded|exhausted)\s+(?:your\s+)?(?:weekly\s+|5-?\s*hour\s+|daily\s+|monthly\s+)?(?:usage\s+)?(?:limit|allowance)/i;
@@ -142,9 +160,9 @@ const NEGATED_LIMIT_RE =
 const LONG_WINDOW_LIMIT_RE =
   /(?:weekly|daily|monthly|5-?\s*hour)\s+(?:usage\s+)?(?:limit|allowance)\s+(?:has\s+been\s+|was\s+|is\s+)?(?:reached|hit|exceeded|exhausted)|(?:reached|hit|exceeded|exhausted)\s+(?:your\s+)?(?:weekly|5-?\s*hour|daily|monthly)\s+(?:usage\s+)?(?:limit|allowance)/i;
 const HARD_QUOTA_RE =
-  /need at least\s+\d+\s+ai\s+credits|(?:out of|no|insufficient)[ _]credits|credits?[ _]exhausted|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota/i;
+  /need at least\s+\d+\s+ai\s+credits|account[ _]quota\s*:\s*insufficient\s+balance|insufficient\s+balance|(?:out of|no|insufficient)[ _]credits|credits?[ _]exhausted|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota/i;
 const GENERIC_QUOTA_RE =
-  /(?:out of|no|insufficient)[ _]credits|credits?[ _](?:exhausted|depleted)|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota|quota[ _](?:exhausted|exceeded|reached|depleted)|quota(?:\s+limit)?(?:\s+(?:has\s+been|was|is))?\s+(?:exhausted|exceeded|reached|hit|depleted)/i;
+  /account[ _]quota\s*:\s*insufficient\s+balance|insufficient\s+balance|(?:out of|no|insufficient)[ _]credits|credits?[ _](?:exhausted|depleted)|insufficient[ _]quota|exceeded\s+your\s+(?:current\s+)?quota|quota[ _](?:exhausted|exceeded|reached|depleted)|quota(?:\s+limit)?(?:\s+(?:has\s+been|was|is))?\s+(?:exhausted|exceeded|reached|hit|depleted)/i;
 const EXPLICIT_PER_WINDOW_RATE_RE =
   /(?:per[ _](?:minute|second)|\/min\b|\/sec\b|\brpm\b)/i;
 const TRANSIENT_RATE_RE =
@@ -154,7 +172,11 @@ const RETRY_HINT_RE =
 
 function parseRefreshAt(raw) {
   if (typeof raw !== 'string') return null;
-  const d = new Date(raw.trim().replace(' ', 'T'));
+  const cleaned = raw
+    .trim()
+    .replace(/(\d)(?:st|nd|rd|th)\b/gi, '$1')
+    .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/, '$1T$2');
+  const d = new Date(cleaned);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -167,12 +189,12 @@ function hasNonNegatedMatch(text, re) {
   return clauses.some(c => re.test(c) && !NEGATED_LIMIT_RE.test(c));
 }
 
-export function detectCreditExhaustion(text, { provider = '' } = {}) {
+export function detectCreditExhaustion(text, { provider = '', nowMs = Date.now() } = {}) {
   const t = String(text || '');
   if (!t.trim()) {
     return Object.freeze({ exhausted: false, transient: false, provider, refreshAt: null, windowHint: null, matched: Object.freeze([]) });
   }
-  const refreshM = REFRESH_AT_RE.exec(t);
+  const refreshM = REFRESH_AT_RE.exec(t) || TRY_AGAIN_AT_RE.exec(t);
   const refreshAt = refreshM ? parseRefreshAt(refreshM[1]) : null;
 
   const isHardQuota = hasNonNegatedMatch(t, HARD_QUOTA_RE) || hasNonNegatedMatch(t, LONG_WINDOW_LIMIT_RE);
@@ -186,11 +208,12 @@ export function detectCreditExhaustion(text, { provider = '' } = {}) {
   if (hasNonNegatedMatch(t, GENERIC_QUOTA_RE)) matched.push('generic-quota');
 
   if (matched.length > 0) {
+    const inferredWeekly = refreshAt && refreshAt.getTime() - nowMs > 24 * 3600 * 1000 ? 'weekly' : null;
     const windowHint = /5-?\s*hour/i.test(t) ? '5h'
       : /monthly/i.test(t) ? 'monthly'
       : /daily/i.test(t) ? 'daily'
       : /weekly/i.test(t) ? 'weekly'
-      : null;
+      : inferredWeekly;
     return Object.freeze({ exhausted: true, transient: false, provider, refreshAt, windowHint, matched: Object.freeze(matched) });
   }
 
@@ -203,11 +226,13 @@ export function detectCreditExhaustion(text, { provider = '' } = {}) {
 
 export function classifyAdapterError(message = '') {
   const m = String(message || '');
-  if (/\b(401|403|unauthorized|invalid.?api.?key|authentication failed|login required)\b/i.test(m)) {
-    return 'AUTH_ERROR';
-  }
+  // Check hard quota exhaustion before AUTH_ERROR so benign approval/auth warnings
+  // in CLI stderr banners never hide a real weekly/balance quota exhaustion.
   const credit = detectCreditExhaustion(m);
   if (credit.exhausted) return 'QUOTA_EXHAUSTED';
+  if (/\b(401|403|unauthorized|invalid.?api.?key|authentication failed|login required|not logged in)\b/i.test(m)) {
+    return 'AUTH_ERROR';
+  }
   if (TRANSIENT_RATE_RE.test(m) || /\b(429|rate.?limit|too many requests|overloaded)\b/i.test(m)) {
     return 'RATE_LIMIT';
   }
@@ -227,7 +252,7 @@ export function classifyAdapterError(message = '') {
   return 'UNKNOWN';
 }
 
-export function loadHealth(healthPath = HEALTH_PATH) {
+export function loadHealth(healthPath = defaultHealthPath()) {
   if (!existsSync(healthPath)) return { version: 1, adapters: {} };
   try {
     const parsed = JSON.parse(readFileSync(healthPath, 'utf8'));
@@ -237,7 +262,7 @@ export function loadHealth(healthPath = HEALTH_PATH) {
   }
 }
 
-export function saveHealth(health, healthPath = HEALTH_PATH) {
+export function saveHealth(health, healthPath = defaultHealthPath()) {
   mkdirSync(dirname(healthPath), { recursive: true, mode: 0o700 });
   const tmp = `${healthPath}.${randomUUID()}`;
   writeFileSync(tmp, JSON.stringify(health, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
@@ -252,6 +277,8 @@ function defaultEntry() {
     consecutiveFailures: 0,
     reliabilityPrior: 0.8,
     circuitOpenUntil: null,
+    quotaWindowHint: null,
+    quotaRefreshAt: null,
     lastErrorClass: null,
     lastErrorAt: null,
     lastSuccessAt: null,
@@ -270,13 +297,15 @@ export function isCircuitOpen(health, adapterId, nowMs = Date.now()) {
   return Number.isFinite(until) && until > nowMs;
 }
 
-export function recordSuccess(adapterId, { healthPath = HEALTH_PATH, nowMs = Date.now() } = {}) {
+export function recordSuccess(adapterId, { healthPath = defaultHealthPath(), nowMs = Date.now() } = {}) {
   return withHealthLock(healthPath, () => {
     const health = loadHealth(healthPath);
     const cur = { ...defaultEntry(), ...(health.adapters[adapterId] || {}) };
     cur.successes += 1;
     cur.consecutiveFailures = 0;
     cur.circuitOpenUntil = null;
+    cur.quotaWindowHint = null;
+    cur.quotaRefreshAt = null;
     cur.lastSuccessAt = new Date(nowMs).toISOString();
     cur.reliabilityPrior = computePrior(cur.successes, cur.failures);
     health.adapters[adapterId] = cur;
@@ -291,8 +320,8 @@ export function recordFailure(
   {
     errorClass = classifyAdapterError(message),
     revision = '',
-    healthPath = HEALTH_PATH,
-    failuresLogPath = FAILURES_LOG_PATH,
+    healthPath = defaultHealthPath(),
+    failuresLogPath = defaultFailuresLogPath(),
     nowMs = Date.now(),
     retryAfterMs = null,
   } = {},
@@ -306,7 +335,11 @@ export function recordFailure(
     cur.lastErrorAt = new Date(nowMs).toISOString();
     cur.reliabilityPrior = computePrior(cur.successes, cur.failures);
 
-    const creditInfo = errorClass === 'QUOTA_EXHAUSTED' ? detectCreditExhaustion(message, { provider: adapterId }) : null;
+    const creditInfo = errorClass === 'QUOTA_EXHAUSTED' ? detectCreditExhaustion(message, { provider: adapterId, nowMs }) : null;
+    if (errorClass === 'QUOTA_EXHAUSTED') {
+      cur.quotaWindowHint = creditInfo?.windowHint || null;
+      cur.quotaRefreshAt = creditInfo?.refreshAt ? creditInfo.refreshAt.toISOString() : null;
+    }
     if (retryAfterMs === null && creditInfo?.refreshAt && creditInfo.refreshAt.getTime() > nowMs) {
       cur.circuitOpenUntil = creditInfo.refreshAt.toISOString();
     } else {
@@ -320,7 +353,9 @@ export function recordFailure(
     saveHealth(health, healthPath);
 
     // Append-only failure journal + 2x recurrence promotion check (4R -> 3R).
+    // Preserve both head (200 chars) and tail (600 chars) so real errors after noisy banners stay visible.
     const patternKey = `${adapterId}:${errorClass}`;
+    const excerpt = formatFailureExcerpt(message);
     mkdirSync(dirname(failuresLogPath), { recursive: true, mode: 0o700 });
     const event = {
       ts: new Date(nowMs).toISOString(),
@@ -328,7 +363,9 @@ export function recordFailure(
       errorClass,
       patternKey,
       revision,
-      message: String(message || '').slice(0, 400),
+      windowHint: cur.quotaWindowHint,
+      refreshAt: cur.quotaRefreshAt,
+      message: excerpt,
     };
     appendFileSync(failuresLogPath, JSON.stringify(event) + '\n', { mode: 0o600 });
 
@@ -337,6 +374,8 @@ export function recordFailure(
     return {
       entry: cur,
       errorClass,
+      windowHint: cur.quotaWindowHint,
+      refreshAt: cur.quotaRefreshAt,
       patternKey,
       recurrenceCount: count,
       promoteTo3R: count >= 2,
@@ -344,7 +383,7 @@ export function recordFailure(
   });
 }
 
-export function countFailurePatterns(failuresLogPath = FAILURES_LOG_PATH) {
+export function countFailurePatterns(failuresLogPath = defaultFailuresLogPath()) {
   if (!existsSync(failuresLogPath)) return {};
   const counts = {};
   const lines = readFileSync(failuresLogPath, 'utf8').split('\n').filter(Boolean);
@@ -357,7 +396,7 @@ export function countFailurePatterns(failuresLogPath = FAILURES_LOG_PATH) {
   return counts;
 }
 
-export function resetAdapterHealth(adapterId, { healthPath = HEALTH_PATH } = {}) {
+export function resetAdapterHealth(adapterId, { healthPath = defaultHealthPath() } = {}) {
   return withHealthLock(healthPath, () => {
     const health = loadHealth(healthPath);
     if (adapterId === 'all') {
@@ -370,7 +409,7 @@ export function resetAdapterHealth(adapterId, { healthPath = HEALTH_PATH } = {})
   });
 }
 
-export function summarizeHealth({ healthPath = HEALTH_PATH, failuresLogPath = FAILURES_LOG_PATH, nowMs = Date.now() } = {}) {
+export function summarizeHealth({ healthPath = defaultHealthPath(), failuresLogPath = defaultFailuresLogPath(), nowMs = Date.now() } = {}) {
   const health = loadHealth(healthPath);
   const patterns = countFailurePatterns(failuresLogPath);
   const adapters = {};

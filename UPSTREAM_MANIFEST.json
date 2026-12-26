@@ -69,17 +69,20 @@
         "src/brain/policy.mjs",
         "src/brain/capsule.mjs",
         "src/brain/adapters.mjs",
+        "src/brain/doctor.mjs",
         "src/brain/budget.mjs",
         "src/brain/radar.mjs",
         "src/brain/relay.mjs",
         "src/brain/symmetric.mjs",
         "src/brain/task-ledger.mjs",
+        "src/brain/host-state.mjs",
+        "src/brain/conversation-index.mjs",
         "src/brain/cli.mjs"
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "5af2c1456212de34e2279ab0a4d7ea1902b1eb08e8c91e6dc9dfd3f8e2503b66",
-      "bytes": 176266
+      "sha256": "388391a4e9b8088c6a2a6708dd765ecc718235aab48bdf7ae64f96ed9ded17df",
+      "bytes": 268265
     }
   ]
 }

@@ -2,12 +2,187 @@
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveModelForAdapter } from './models.mjs';
 import { classifyAdapterError, resolveGovernorHome } from './health.mjs';
+
+// Horizontal Adapter Contract v2: explicit capability matrix so any caller or UI can probe
+// runtime limits and tool-calling shape without hardcoding vendor assumptions.
+export const ADAPTER_CAPABILITIES = Object.freeze({
+  antigravity: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 0, timeoutSec: 600 }),
+  codex: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 0, timeoutSec: 600 }),
+  dsh: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 0, timeoutSec: 600 }),
+  claude: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 0, timeoutSec: 600 }),
+  vibe: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 10, timeoutSec: 90 }),
+  mcode: Object.freeze({ supportsNoPtc: true, supportsStructuredJson: true, supportsFileRead: true, supportsDiffReview: true, maxTurns: 0, timeoutSec: 600 }),
+  ember: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: false, supportsDiffReview: false, maxTurns: 1, timeoutSec: 120 }),
+});
+
+export function getAdapterContract(appOrSpec) {
+  const key = typeof appOrSpec === 'string'
+    ? appOrSpec.trim().toLowerCase()
+    : String(appOrSpec?.app || '').trim().toLowerCase();
+  const base = ADAPTER_CAPABILITIES[key] || {
+    supportsNoPtc: false,
+    supportsStructuredJson: false,
+    supportsFileRead: false,
+    supportsDiffReview: false,
+    maxTurns: 0,
+    timeoutSec: 600,
+  };
+  return { app: key || 'unknown', ...base };
+}
+
+// Parse `beta.ptc` from MiniMax's config.yaml with zero external dependencies.
+// Handles both block-style (`beta:\n  ptc: true`) and flow-style (`beta: { ptc: true }`).
+export function readMinimaxBetaPtc(configPath = process.env.MINIMAX_CONFIG_PATH || join(homedir(), '.minimax', 'config.yaml')) {
+  try {
+    if (!existsSync(configPath)) return null;
+    const lines = readFileSync(configPath, 'utf8').split(/\r?\n/);
+    let betaIndent = -1;
+    for (const raw of lines) {
+      const stripped = raw.replace(/\s+#.*$/, '');
+      if (!stripped.trim() || stripped.trimStart().startsWith('#')) continue;
+      const indent = stripped.length - stripped.trimStart().length;
+      const flow = stripped.match(/^\s*beta\s*:\s*\{([^}]*)\}\s*$/i);
+      if (flow) {
+        const pm = flow[1].match(/(?:^|,)\s*["']?ptc["']?\s*:\s*(true|false)\s*(?:,|$)/i);
+        if (pm) return pm[1].toLowerCase() === 'true';
+        continue;
+      }
+      if (/^\s*beta\s*:\s*$/.test(stripped)) {
+        betaIndent = indent;
+        continue;
+      }
+      if (betaIndent >= 0) {
+        if (indent <= betaIndent) {
+          betaIndent = -1;
+          continue;
+        }
+        const m = stripped.match(/^\s+["']?ptc["']?\s*:\s*(true|false)\s*$/i);
+        if (m) return m[1].toLowerCase() === 'true';
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function detectMinimaxPtcConflict({
+  configPath = process.env.MINIMAX_CONFIG_PATH || join(homedir(), '.minimax', 'config.yaml'),
+  env = process.env,
+} = {}) {
+  const strictNoPtc = env?.MINIMAX_STRICT_NO_PTC !== '0';
+  const betaPtc = readMinimaxBetaPtc(configPath);
+  const conflict = Boolean(strictNoPtc && betaPtc === true);
+  return {
+    conflict,
+    strictNoPtc,
+    betaPtc,
+    configPath,
+    message: conflict
+      ? `[PREFLIGHT FAIL-FAST — PTC CONFLICT] ${configPath} sets beta.ptc: true while MINIMAX_STRICT_NO_PTC !== '0'. ` +
+        `MiniMax Desktop will hide direct tools (bash/read/edit/write/task_output) and the hook will deny every run_code call. ` +
+        `Fix: set beta.ptc: false in ${configPath} or launch CLI via mcode --no-ptc.`
+      : '',
+  };
+}
+
+const UNPERFORMED_REVIEW_RE = /^\s*review could not be performed\s*[:.—-]/i;
+const UNPERFORMED_REASON_RE = /(?:every read-only investigation path was denied|no file content,\s*git diff,\s*or test output could be inspected|could not inspect any (?:file|diff|change))/i;
+
+function isUnperformedReviewSummary(summary) {
+  const s = String(summary || '');
+  return UNPERFORMED_REVIEW_RE.test(s) && UNPERFORMED_REASON_RE.test(s);
+}
+
+function collectRepoDiffForMinimax(root, maxBytes = 120_000) {
+  const runGit = (gitArgs) => {
+    const res = spawnSync('git', ['-C', root, ...gitArgs], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+    return res.status === 0 ? String(res.stdout || '') : '';
+  };
+  const status = runGit(['status', '--short']).trim();
+  let diff = runGit(['diff', 'HEAD']);
+  if (!diff.trim()) diff = runGit(['diff']);
+  if (!diff.trim()) diff = runGit(['diff', '--cached']);
+
+  // Include untracked files so brand-new modules are never blind spots in diff-file fallback (P1-3).
+  const untrackedRaw = runGit(['ls-files', '--others', '--exclude-standard']);
+  const untrackedFiles = untrackedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const chunks = diff ? [diff] : [];
+  let used = diff.length;
+  for (const rel of untrackedFiles) {
+    if (used >= maxBytes) break;
+    const abs = join(root, rel);
+    try {
+      const st = lstatSync(abs);
+      // Never follow untracked symlinks (P1-2 exfiltration guard) or read huge files into memory.
+      if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes * 2) continue;
+      const content = readFileSync(abs, 'utf8');
+      const header = `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n`;
+      const room = Math.max(0, maxBytes - used - header.length);
+      const added = content.split(/\r?\n/).map((l) => `+${l}`).join('\n');
+      const slice = added.length > room ? added.slice(0, room) + '\n+... [file truncated]' : added;
+      const block = header + slice + '\n';
+      chunks.push(block);
+      used += block.length;
+    } catch {
+      // skip unreadable or binary untracked files
+    }
+  }
+  const combined = chunks.join('');
+  const truncated = combined.length > maxBytes;
+  const body = truncated ? combined.slice(0, maxBytes) + '\n... [diff truncated]\n' : combined;
+  return { status, diff: body, truncated, untrackedCount: untrackedFiles.length };
+}
+
+const MINIMAX_REVIEW_OUTPUT_SCHEMA = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  required: ['type', 'verdict', 'summary', 'findings'],
+  properties: {
+    type: { type: 'string', const: 'review.result' },
+    verdict: { type: 'string', enum: ['pass', 'changes_requested', 'inconclusive'] },
+    summary: { type: 'string' },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          severity: { type: 'string' },
+          blocking: { type: 'boolean' },
+          title: { type: 'string' },
+          location: { type: 'string' },
+          detail: { type: 'string' },
+        },
+      },
+    },
+  },
+});
+
+export function buildMinimaxDiffReviewPrompt({ root, status = '', diff = '', prompt = '' } = {}) {
+  return [
+    String(prompt || 'Independent cross-family read-only audit (CLEAN-ROOM SILO). Inspect the diff.').trim(),
+    '',
+    'NOTE: `mcode exec review` does not expose `--no-ptc` and PTC is disabled.',
+    'Review the unified git diff provided below directly without calling `run_code`.',
+    'Return ONLY a single JSON object matching the review.result schema:',
+    '{"type":"review.result","verdict":"pass"|"changes_requested"|"inconclusive","summary":"...","findings":[]}',
+    'Do NOT write free-text VERDICT lines inside summary.',
+    '',
+    `Repository: ${root}`,
+    status ? `Git status:\n${status}` : 'Git status: (clean or unavailable)',
+    '',
+    'Unified diff:',
+    '```diff',
+    diff || '(no uncommitted diff)',
+    '```',
+  ].join('\n');
+}
 
 function localBin(name) {
   const local = join(homedir(), '.local', 'bin', name);
@@ -382,9 +557,19 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       throw new Error('Mistral Vibe adapter is read-only in Brain Coordinator');
     }
     const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
+    const { status: vibeStatus, diff: vibeDiff } = collectRepoDiffForMinimax(root);
+    const vibePromptParts = [
+      vibeDiff.trim()
+        ? '[CLEAN-ROOM SILO: Do NOT call bash or any tools unless strictly necessary — the complete git status and unified diff are embedded verbatim below. Answer directly with concrete file:line findings and end with VERDICT: PASS or VERDICT: REJECT.]'
+        : '[READ-ONLY TOOL NOTE: shell/bash is disabled in this silo. Inspect files directly using read_file only — do NOT call bash.]',
+      '',
+      String(prompt || ''),
+      ...(vibeStatus ? ['', `Git status:\n${vibeStatus}`] : []),
+      ...(vibeDiff.trim() ? ['', 'Unified diff:', '```diff', vibeDiff, '```'] : []),
+    ];
     writeFileSync(
       tmpPrompt,
-      `[READ-ONLY TOOL NOTE: shell/bash is disabled in this silo. Inspect files directly using read_file only — do NOT call bash.]\n\n${String(prompt || '')}`,
+      vibePromptParts.join('\n'),
       { encoding: 'utf8', mode: 0o600 },
     );
     const args = [
@@ -427,11 +612,40 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     const model = resolved.model || (resolved.tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4');
     const effort = resolved.tier === 'reflex' ? 'low' : resolved.tier === 'standard' ? 'medium' : 'high';
     const isAudit = mode !== 'execute';
+    const strictNoPtc = process.env.MINIMAX_STRICT_NO_PTC !== '0';
+    const runDiffFileFallback = async (auditPrompt) => {
+      const { status, diff } = collectRepoDiffForMinimax(root);
+      // Run the fallback auditor in an isolated empty clean-room directory so direct tools
+      // enabled by `--no-ptc` cannot mutate the audited repository (P1-1).
+      // Enforce clause I2: request structured `review.result` JSON and ALWAYS pass through
+      // normalizeMinimaxReview() so prose or quoted VERDICT lines become UNPARSED, never votes/vetoes.
+      const siloDir = mkdtempSync(join(tmpdir(), 'ag-minimax-silo-'));
+      try {
+        const fallbackArgs = [
+          'exec', '--no-ptc', '--cwd', siloDir,
+          '--output-format', 'json',
+          '--output-schema', MINIMAX_REVIEW_OUTPUT_SCHEMA,
+          '--permission', 'smart', '--model', model,
+        ];
+        if (!/MiniMax-M3(?:$|[^.])/i.test(model)) fallbackArgs.push('--effort', effort);
+        fallbackArgs.push('--input', '-');
+        const fallbackOut = await runSubprocess(bin, fallbackArgs, {
+          cwd: siloDir,
+          input: buildMinimaxDiffReviewPrompt({ root, status, diff, prompt: auditPrompt }),
+          env: {
+            DUAL_BRAIN_ORIGIN: 'minimax',
+          },
+        });
+        return deriveMinimaxVerdict(normalizeMinimaxReview(fallbackOut));
+      } finally {
+        try { rmSync(siloDir, { recursive: true, force: true }); } catch {}
+      }
+    };
     // Security: NEVER pass `--permission off` or `full` (both disable permission checks in mcode).
-    // Audit mode strictly uses `mcode exec review` (read-only diff review) with `--permission smart`.
+    // Execute mode passes `--no-ptc` when MINIMAX_STRICT_NO_PTC !== '0' so direct tools stay active.
     const args = isAudit
       ? ['exec', 'review', '--cwd', root, '--output-format', 'json', '--permission', 'smart', '--model', model]
-      : ['exec', '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model];
+      : ['exec', ...(strictNoPtc ? ['--no-ptc'] : []), '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model];
     if (!/MiniMax-M3(?:$|[^.])/i.test(model)) {
       args.push('--effort', effort);
     }
@@ -451,6 +665,11 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
         err.notProviderFailure = true;
         throw err;
       }
+      // Explicit horizontal fallback (#loop-001): `mcode exec review` does not expose `--no-ptc`,
+      // so callers may bypass straight to `mcode exec --no-ptc` with the unified diff in stdin.
+      if (process.env.MINIMAX_REVIEW_DIFF_FALLBACK === '1') {
+        return runDiffFileFallback(asked);
+      }
       // The review builds its own prompt, and a global --append-system-prompt makes it fail with
       // "code review result in an invalid format", so the capsule prompt is never passed: the
       // verdict comes from the structured review.result that --output-format json returns.
@@ -460,6 +679,19 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
           DUAL_BRAIN_ORIGIN: 'minimax',
         },
       });
+      if (strictNoPtc) {
+        try {
+          const parsed = JSON.parse(String(review || ''));
+          const result = parsed && typeof parsed === 'object'
+            ? (parsed.output && typeof parsed.output === 'object' ? parsed.output : parsed)
+            : null;
+          if (result && result.type === 'review.result' && isUnperformedReviewSummary(result.summary)) {
+            return runDiffFileFallback(asked);
+          }
+        } catch {
+          // leave to normalizeMinimaxReview
+        }
+      }
       return deriveMinimaxVerdict(normalizeMinimaxReview(review));
     }
     args.push('--input', '-');

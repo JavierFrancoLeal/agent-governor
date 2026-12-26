@@ -59,6 +59,28 @@ export {
 export { buildCapsule } from "../brain/capsule.mjs";
 export { checkBackpackBudget, DEFAULT_BUDGET } from "../brain/budget.mjs";
 export { runCapabilityRadar, collectLocalCapabilitySnapshot, diffCapabilitySnapshots } from "../brain/radar.mjs";
+export {
+  HOST_STATE_SCHEMA_VERSION,
+  QUOTAS_SCHEMA_VERSION,
+  buildHostState,
+  refreshHostState,
+  loadCachedHostState,
+  setAdapterQuota,
+  clearAdapterQuota,
+  evaluateHostAlerts,
+  computeDeepSeekOffPeakState,
+} from "../brain/host-state.mjs";
+export {
+  CONVERSATION_INDEX_SCHEMA_VERSION,
+  buildConversationIndex,
+  indexConversations,
+  searchConversationIndex,
+  getConversationIndexStats,
+  queryRouterMemory,
+  resetConversationIndex,
+  sanitizeFtsQuery,
+  redactIndexText,
+} from "../brain/conversation-index.mjs";
 
 // Absorbed battle-tested guards from legacy dual-brain-guard v1:
 // 1) evasive git mutation detection, 2) anti-spoofing audit detection,

@@ -1295,3 +1295,164 @@ test('R7-STRICT-PTC: run_code is refused fail-closed by default when MINIMAX_STR
   assert.match(res.stderr, /MINIMAX_STRICT_NO_PTC/);
 });
 
+test('LOOP-006: council taskId collision is refused when provider/tier are omitted, and unknown tools fail closed', () => {
+  // 1. Two councils omitting provider/tier with different councilMeta on the same taskId/root/rev must collide.
+  const state = coreState.defaultState();
+  const base = {
+    taskId: 'conv/council-1',
+    logPath: '/tmp/c.log',
+    stepIdx: 5,
+    prevProMut: 0,
+    prevProAudit: 0,
+    auditOrigin: 'direct',
+    outputAttribution: 'attributable',
+    target: { root: '/r', rev: 'A' },
+    createdAt: new Date().toISOString(),
+  };
+  coreState.enqueuePendingBackgroundAudit(state, {
+    ...base,
+    audit: { council: true, councilMeta: { requestedMembers: ['codex'], tierOverride: 'standard', forceReflex: false } },
+  });
+  coreState.enqueuePendingBackgroundAudit(state, {
+    ...base,
+    audit: { council: true, councilMeta: { requestedMembers: ['dsh'], tierOverride: 'standard', forceReflex: false } },
+  });
+  assert.equal(state.lastAuditDecision, 'uncreditable');
+  assert.equal(state.lastAuditDecisionReason, 'task-id-collision');
+  assert.equal(state.pendingBackgroundAudits.length, 1);
+
+  // 2. Two councils omitting provider, tier, AND councilMeta must fail closed as a collision.
+  const state2 = coreState.defaultState();
+  coreState.enqueuePendingBackgroundAudit(state2, { ...base, audit: { council: true } });
+  coreState.enqueuePendingBackgroundAudit(state2, { ...base, audit: { council: true } });
+  assert.equal(state2.lastAuditDecision, 'uncreditable');
+  assert.equal(state2.lastAuditDecisionReason, 'task-id-collision');
+
+  // 3. Two identical councils with full councilMeta remain idempotent (not a collision).
+  const state3 = coreState.defaultState();
+  const sameCouncil = { council: true, councilMeta: { requestedMembers: ['dsh', 'codex'], tierOverride: 'standard', forceReflex: false } };
+  coreState.enqueuePendingBackgroundAudit(state3, { ...base, audit: sameCouncil });
+  coreState.enqueuePendingBackgroundAudit(state3, {
+    ...base,
+    audit: { council: true, councilMeta: { requestedMembers: ['codex', 'dsh'], tierOverride: 'standard', forceReflex: false } },
+  });
+  assert.notEqual(state3.lastAuditDecisionReason, 'task-id-collision');
+
+  // 4. Non-council entries omitting provider/tier also fail closed as collision.
+  const state4 = coreState.defaultState();
+  coreState.enqueuePendingBackgroundAudit(state4, { ...base, audit: {} });
+  coreState.enqueuePendingBackgroundAudit(state4, { ...base, audit: {} });
+  assert.equal(state4.lastAuditDecisionReason, 'task-id-collision');
+
+  // 5. Unknown top-level tool_name is refused fail-closed by minimax-dispatch allowlist; known read-only & MCP pass.
+  const repo = mkRepo('loop6-unk');
+  const root = mkFakeRoot('loop6-unk-root', path.join(TMP, 'loop6-unk-tracker.jsonl'));
+  const denyTools = ['unknown_tool', 'mcp__evil__write_file', 'apply_patch'];
+  for (const toolName of denyTools) {
+    const r = runAdapter(
+      'pretool',
+      { hook_event_name: 'PreToolUse', session_id: 'loop6-unk', cwd: repo, tool_name: toolName, tool_input: {} },
+      { root },
+    );
+    assert.equal(r.status, 2, `${toolName} must be refused fail-closed: ${r.stderr}`);
+    assert.match(r.stderr, /allowlist/i);
+  }
+  const allowTools = ['read', 'grep', 'glob', 'mcp__agent-governor__agent_governor_check'];
+  for (const toolName of allowTools) {
+    const r = runAdapter(
+      'pretool',
+      { hook_event_name: 'PreToolUse', session_id: 'loop6-ok', cwd: repo, tool_name: toolName, tool_input: {} },
+      { root },
+    );
+    assert.equal(r.status, 0, `${toolName} must be allowed: ${r.stderr}`);
+  }
+});
+
+test('LOOP-007: rev-1 pro + rev-2 reflex preserves rev-2 vote on rev-1 veto, and quoted command -- flags are caught', () => {
+  // 1. Provider casts pro vote on rev-1, then reflex vote on rev-2; veto on rev-1 voids pro only, keeping rev-2 reflex.
+  const state = coreState.defaultState();
+  state.lastMutationStep = 2;
+  state.lastProMutationStep = 0;
+  coreState.applyAuditOutcome(state, POLICY, { provider: 'dsh', tier: 'pro', detail: 'd' }, PASS_OUT, {
+    hasError: false, stepIdx: 5, snap: SNAP, origin: 'direct',
+  });
+  coreState.applyAuditOutcome(state, POLICY, { provider: 'dsh', tier: 'reflex', detail: 'd' }, PASS_OUT, {
+    hasError: false, stepIdx: 6, snap: SNAP2, origin: 'direct',
+  });
+  assert.equal(state.byProvider.dsh.lastProAuditRevision, SNAP.rev);
+  assert.equal(state.byProvider.dsh.lastRevision, SNAP2.rev);
+
+  coreState.applyAuditOutcome(
+    state,
+    POLICY,
+    { provider: 'codex', tier: 'pro', detail: 'c', isBrainAudit: true },
+    { provided: true, text: 'VERDICT: REJECT' },
+    { hasError: false, stepIdx: 7, snap: SNAP, origin: 'direct' },
+  );
+  assert.equal(state.byProvider.dsh.lastProStep, 0, 'rev-1 pro vote must be voided by rev-1 veto');
+  assert.equal(state.lastDshProStep, 0, 'legacy lastDshProStep mirror must be voided');
+  assert.equal(state.byProvider.dsh.lastStep, 6, 'rev-2 reflex vote must survive rev-1 veto');
+  assert.equal(state.lastDshStep, 6, 'legacy lastDshStep mirror must preserve rev-2 reflex vote');
+  assert.equal(coreState.getEffectiveAuditView(state, POLICY, SNAP2, 0).lastAuditStep, 6);
+
+  // 2. Quoted "--" flags after command/builtin/exec/time inside substitutions must still be refused.
+  const repo = mkRepo('loop7-qdd');
+  const root = mkFakeRoot('loop7-qdd-root', path.join(TMP, 'loop7-qdd-tracker.jsonl'));
+  const bad = [
+    'echo "$(command "--" cd /tmp && pwd)"',
+    'echo "$(command \'--\' "cd" /tmp && pwd)"',
+    'echo "$(command "-p" "--" cd /tmp && pwd)"',
+    'echo "$(builtin "--" cd /tmp && pwd)"',
+    'echo "$(exec "--" cd /tmp && pwd)"',
+    'echo "$(time "--" cd /tmp && pwd)"',
+  ];
+  for (const command of bad) {
+    const r = runAdapter(
+      'pretool',
+      { hook_event_name: 'PreToolUse', session_id: 'loop7-qdd', cwd: repo, tool_name: 'bash', tool_input: { command } },
+      { root },
+    );
+    assert.equal(r.status, 2, 'quoted -- flag must not bypass scope check: ' + command + ' -> ' + r.stderr);
+    assert.match(r.stderr, /substitution|directory/);
+  }
+
+  // 3. Tracker option() preserves flags BEFORE "--" and ignores flags AFTER "--".
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-loop7-opt-'));
+  const stateDir = path.join(fakeHome, '.agent-governor', 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, '.agent-governor'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.agent-governor', 'policy.json'), JSON.stringify(POLICY));
+  const convId = 'loop7-opt-conv';
+  const tracker = path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-tracker.mjs');
+  const envelope = JSON.stringify({
+    auditor: 'codex',
+    family: 'openai',
+    tier: 'standard',
+    model: 'gpt-6.2-sol',
+    status: 'ok',
+    root: repo,
+    verdict: 'PASS',
+    audit: 'VERDICT: PASS',
+  });
+  const tr = spawnSync(process.execPath, [tracker], {
+    input: JSON.stringify({
+      conversationId: convId,
+      cwd: repo,
+      stepIdx: 5,
+      origin: 'direct',
+      outputAttribution: 'attributable',
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: 'agent-governor brain audit --auditor codex --tier standard -- --tier reflex', Cwd: repo },
+      },
+      toolResponse: { output: envelope },
+    }),
+    encoding: 'utf8',
+    env: { ...process.env, HOME: fakeHome, AGENT_GOVERNOR_STATE_DIR: stateDir },
+  });
+  assert.equal(tr.status, 0, tr.stderr);
+  const saved = JSON.parse(fs.readFileSync(path.join(stateDir, `${convId}.json`), 'utf8'));
+  assert.equal(saved.byProvider.codex.lastTier, 'pro', 'option() must keep --auditor/--tier before -- and ignore --tier reflex after --');
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+});
+

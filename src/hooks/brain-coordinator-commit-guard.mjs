@@ -5,7 +5,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { reconcileAndReadState, readActivePairConfig, getEffectiveAuditView, shouldYieldForAuditor, STATE_DIR } from './brain-coordinator-state.mjs';
+import {
+  reconcileAndReadState,
+  readActivePairConfig,
+  getEffectiveAuditView,
+  shouldYieldForAuditor,
+  isRoundCapFrozen,
+  buildRoundCapEscalationCard,
+  STATE_DIR,
+} from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 const { runGovernorCheck } = await import("../governor.mjs");
 
@@ -345,6 +353,23 @@ try {
         }),
       );
       process.exit(0);
+    }
+    // Mechanical 2-round Round Cap (5R escalation freeze, #loop-002 / P1-2).
+    const writeConvId = String(payload.conversationId || '');
+    if (writeConvId) {
+      const writeCfg = readActivePairConfig(payload.cwd || '');
+      const { exists, state } = reconcileAndReadState(writeConvId, writeCfg);
+      if (exists && !state?.bypassRequested && isRoundCapFrozen(state)) {
+        const card = buildRoundCapEscalationCard(state);
+        const opts = card.options.map((o, i) => `${i + 1}) ${o.label}`).join(' | ');
+        process.stdout.write(
+          JSON.stringify({
+            decision: 'force_ask',
+            reason: `[BRAIN COORDINATOR ROUND CAP] ${card.summary} Options: ${opts}.`,
+          }),
+        );
+        process.exit(0);
+      }
     }
     process.stdout.write(JSON.stringify({ decision: 'allow' }));
     process.exit(0);

@@ -1271,7 +1271,7 @@ function proTier(value) {
 function option(tokens, names) {
   const matches = [];
   for (const [i, token] of tokens.entries()) {
-    if (token === '--') return '';
+    if (token === '--') break;
     for (const name of names) {
       if (token === name) matches.push(tokens[i + 1] || '');
       if (token.startsWith(name + '=')) matches.push(token.slice(name.length + 1));
@@ -1321,7 +1321,9 @@ function auditTarget(cmd, base) {
       let forceReflex = false;
       if (dshAudit.ok || codexRes.ok || vibeAudit.ok || minimaxAudit.ok || brainAudit.ok) {
         target = auditTarget(cmd.trim(), args.Cwd || args.cwd || cwd);
-        const flags = parseArgTokens(cmd).tokens.map(t => t.value);
+        const rawFlags = parseArgTokens(cmd).tokens.map(t => t.value);
+        const ddIdx = rawFlags.indexOf('--');
+        const flags = ddIdx >= 0 ? rawFlags.slice(0, ddIdx) : rawFlags;
         if (flags.some(t => /(?:^|[=/:_-])(?:flash|reflex)(?:\.ya?ml)?$/i.test(t))) {
           forceReflex = true;
           for (const audit of [dshAudit, codexRes, vibeAudit, minimaxAudit, brainAudit, ...(brainAudit.audits || [])]) audit.tier = 'reflex';

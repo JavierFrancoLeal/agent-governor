@@ -42,6 +42,8 @@ const READONLY_METHODS = new Set([
   'read', 'grep', 'glob', 'web_fetch', 'web_search', 'task_query', 'task_output',
   'task_stop', 'todowrite', 'sendDesktopNotification', 'self_reminder', 'ask_user',
 ]);
+const READONLY_TOOLS = new Set([...READONLY_METHODS].map((m) => m.toLowerCase()));
+const SAFE_MCP_READONLY_RE = /^mcp__agent-governor__agent_governor_(?:check|red_first|dual_brain_gate|source_pin|browser_gate|contrast_pair|brain_status|brain_capsule|brain_models|brain_health)$/;
 const MAX_INNER_OPS = 8;
 const GUARD_TIMEOUT_MS = 5000;
 const TRACKER_TIMEOUT_MS = 6000;
@@ -946,8 +948,10 @@ function toCoreToolCalls(payload) {
   // Fail-closed default: refuse arbitrary JS run_code (PTC) instead of relying on lexical regex
   // scanning. Set MINIMAX_STRICT_NO_PTC=0 only for explicit legacy scanner compatibility/tests.
   if (process.env.MINIMAX_STRICT_NO_PTC !== '0') {
+    const ptcNote = detectLocalMinimaxPtcConflict();
     return {
-      deny: DENY_PREFIX + 'run_code (PTC) is disabled by default (MINIMAX_STRICT_NO_PTC=1). Use direct tool calls (bash, read, edit, write) or launch mcode with --no-ptc.',
+      deny: DENY_PREFIX + 'run_code (PTC) is disabled by default (MINIMAX_STRICT_NO_PTC=1). Use direct tool calls (bash, read, edit, write) or launch mcode with --no-ptc.' +
+        (ptcNote ? ' ' + ptcNote : ''),
     };
   }
 
@@ -1068,24 +1072,50 @@ function toCoreToolCalls(payload) {
   return { ops, meta, innerCalls };
 }
 
+function resolveExistingDir(baseDir, rawTarget) {
+  let cur = path.resolve(baseDir, rawTarget);
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  try {
+    return fs.statSync(cur).isDirectory() ? cur : path.dirname(cur);
+  } catch {
+    return path.dirname(cur);
+  }
+}
+
 function targetDirForOp(payload, op) {
   const sessionDir = sessionDirOf(payload);
-  if (op.name === 'run_command') return String(op.args.Cwd || sessionDir);
+  if (op.name === 'run_command') {
+    return String(op.args.Cwd || sessionDir);
+  }
   const target = String(op.args.Path || '');
   if (target) {
-    let cur = path.resolve(sessionDir, target);
-    while (!fs.existsSync(cur)) {
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    try {
-      return fs.statSync(cur).isDirectory() ? cur : path.dirname(cur);
-    } catch {
-      return path.dirname(cur);
-    }
+    return resolveExistingDir(sessionDir, target);
   }
   return sessionDir;
+}
+
+function targetDirsForOp(payload, op) {
+  const primary = targetDirForOp(payload, op);
+  const dirs = [primary];
+  if (op.name === 'run_command') {
+    const cmd = String(op.args.CommandLine || '');
+    const dbRe = /(?:^|\s)--db(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/g;
+    if (/\bindex\b/i.test(cmd) && !/\b(?:audit|council)\b/i.test(cmd)) {
+      let m;
+      while ((m = dbRe.exec(cmd)) !== null) {
+        const rawDb = m[1] || m[2] || m[3] || '';
+        if (rawDb) dirs.push(resolveExistingDir(primary, rawDb));
+      }
+    }
+    if (/\bhost-state\b/i.test(cmd) && process.env.AGENT_GOVERNOR_HOME) {
+      dirs.push(resolveExistingDir(primary, process.env.AGENT_GOVERNOR_HOME));
+    }
+  }
+  return [...new Set(dirs)];
 }
 
 // The host injects the governor's own hook context into a tool result: the quorum notice the
@@ -1352,13 +1382,13 @@ function stripCommandPrefixes(text) {
     }
     t = unquoteLeadingWord(t);
     if (startsWithWord(t, 'command')) {
-      let rest = t.slice('command'.length).trimStart();
+      let rest = unquoteLeadingWord(t.slice('command'.length).trimStart());
       let lookupOnly = false;
       while (rest.startsWith('-')) {
         const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
         if (!tok) break;
         const flag = tok[1];
-        rest = rest.slice(tok[0].length);
+        rest = unquoteLeadingWord(rest.slice(tok[0].length));
         if (flag === '--') break;
         if (flag === '-v' || flag === '-V' || (/^-[pVv]+$/.test(flag) && /[vV]/.test(flag))) {
           lookupOnly = true;
@@ -1371,22 +1401,22 @@ function stripCommandPrefixes(text) {
       continue;
     }
     if (startsWithWord(t, 'builtin')) {
-      let rest = t.slice('builtin'.length).trimStart();
+      let rest = unquoteLeadingWord(t.slice('builtin'.length).trimStart());
       if (rest.startsWith('--')) rest = rest.replace(/^--(?:[ \t]+|$)/, '');
       t = stripGroupOpeners(rest);
       continue;
     }
     if (startsWithWord(t, 'exec')) {
-      let rest = t.slice('exec'.length).trimStart();
+      let rest = unquoteLeadingWord(t.slice('exec'.length).trimStart());
       while (rest.startsWith('-')) {
         const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
         if (!tok) break;
         const flag = tok[1];
-        rest = rest.slice(tok[0].length);
+        rest = unquoteLeadingWord(rest.slice(tok[0].length));
         if (flag === '--') break;
         if (flag === '-a') {
           const arg = rest.match(/^\S+(?:[ \t]+|$)/);
-          if (arg) rest = rest.slice(arg[0].length);
+          if (arg) rest = unquoteLeadingWord(rest.slice(arg[0].length));
         }
       }
       t = stripGroupOpeners(rest);
@@ -1398,16 +1428,16 @@ function stripCommandPrefixes(text) {
       continue;
     }
     if (startsWithWord(t, 'time')) {
-      let rest = t.slice('time'.length).trimStart();
+      let rest = unquoteLeadingWord(t.slice('time'.length).trimStart());
       while (rest.startsWith('-')) {
         const tok = rest.match(/^(\S+)(?:[ \t]+|$)/);
         if (!tok) break;
         const flag = tok[1];
-        rest = rest.slice(tok[0].length);
+        rest = unquoteLeadingWord(rest.slice(tok[0].length));
         if (flag === '--') break;
         if (flag === '-f' || flag === '--format' || flag === '-o' || flag === '--output') {
           const arg = rest.match(/^\S+(?:[ \t]+|$)/);
-          if (arg) rest = rest.slice(arg[0].length);
+          if (arg) rest = unquoteLeadingWord(rest.slice(arg[0].length));
         }
       }
       t = stripGroupOpeners(rest);
@@ -1714,8 +1744,48 @@ function modeProbe(payload, rawText = '') {
   process.exit(0);
 }
 
+// Turn-0 fail-fast check: warn immediately when ~/.minimax/config.yaml keeps beta.ptc: true
+// while MINIMAX_STRICT_NO_PTC !== '0' denies every run_code call.
+function detectLocalMinimaxPtcConflict() {
+  if (process.env.MINIMAX_STRICT_NO_PTC === '0') return '';
+  const cfgPath = process.env.MINIMAX_CONFIG_PATH || path.join(os.homedir(), '.minimax', 'config.yaml');
+  try {
+    if (!fs.existsSync(cfgPath)) return '';
+    const lines = fs.readFileSync(cfgPath, 'utf8').split(/\r?\n/);
+    let betaIndent = -1;
+    for (const raw of lines) {
+      const stripped = raw.replace(/\s+#.*$/, '');
+      if (!stripped.trim() || stripped.trimStart().startsWith('#')) continue;
+      const indent = stripped.length - stripped.trimStart().length;
+      const flow = stripped.match(/^\s*beta\s*:\s*\{([^}]*)\}\s*$/i);
+      const pm = flow ? flow[1].match(/(?:^|,)\s*["']?ptc["']?\s*:\s*(true|false)\s*(?:,|$)/i) : null;
+      if (pm) {
+        return pm[1].toLowerCase() === 'true'
+          ? `[PREFLIGHT FAIL-FAST — PTC CONFLICT] ${cfgPath} sets beta.ptc: true while MINIMAX_STRICT_NO_PTC !== '0'. ` +
+            `Do NOT retry run_code or spawn explore children; ask the operator to set beta.ptc: false in ${cfgPath} or launch CLI with mcode --no-ptc.`
+          : '';
+      }
+      if (/^\s*beta\s*:\s*$/.test(stripped)) { betaIndent = indent; continue; }
+      if (betaIndent >= 0) {
+        if (indent <= betaIndent) { betaIndent = -1; continue; }
+        const m = stripped.match(/^\s+["']?ptc["']?\s*:\s*(true|false)\s*$/i);
+        if (m) {
+          return m[1].toLowerCase() === 'true'
+            ? `[PREFLIGHT FAIL-FAST — PTC CONFLICT] ${cfgPath} sets beta.ptc: true while MINIMAX_STRICT_NO_PTC !== '0'. ` +
+              `Do NOT retry run_code or spawn explore children; ask the operator to set beta.ptc: false in ${cfgPath} or launch CLI with mcode --no-ptc.`
+            : '';
+        }
+      }
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 function modeContext() {
-  process.stdout.write(BRIEFING + '\n');
+  const conflict = detectLocalMinimaxPtcConflict();
+  process.stdout.write((conflict ? conflict + '\n\n' : '') + BRIEFING + '\n');
   process.exit(0);
 }
 
@@ -1802,7 +1872,14 @@ async function modePreTool(payload) {
   if (!toolName) {
     denyPreTool('the PreToolUse event carries no tool_name, so the call cannot be classified as mutating or read-only.');
   }
-  if (!MUTATING_TOOLS.has(toolName)) process.exit(0);
+  if (!MUTATING_TOOLS.has(toolName)) {
+    if (READONLY_TOOLS.has(toolName) || SAFE_MCP_READONLY_RE.test(toolName)) {
+      process.exit(0);
+    }
+    denyPreTool(
+      `the tool "${toolName}" is not in the governed mutating or read-only allowlist, so it was refused fail-closed.`,
+    );
+  }
 
   const sessionId = String(payload.session_id || '');
   if (!sessionId) {
@@ -1864,12 +1941,30 @@ async function modePreTool(payload) {
     for (const op of ops) {
       const cmd = String(op.args?.CommandLine || '');
       if (cmd && isReadOnlyShellCommand(cmd)) continue;
-      if (cmd && !/[;&|`\n]/.test(cmd) && /^\s*(?:[^\s;&|]*\/)?(?:brain-coordinator|trasunto-brain|agent-governor\s+brain)\b/i.test(cmd)) {
-        continue;
+      if (
+        cmd &&
+        !/[;&|`<>\n]|\$\(|\$\{|\$\[|<\(|>\(/.test(cmd) &&
+        /^\s*(?:[^\s;&|]*\/)?(?:brain-coordinator|trasunto-brain|agent-governor\s+brain)\b/i.test(cmd)
+      ) {
+        // Explicit read-only verb allowlist (fail-closed: mutating verbs like use-executor, recover, resume,
+        // commitments open/done/drop, policy updates, index build/reset, and host-state mutations keep the mutex).
+        const subMatch = /^\s*(?:[^\s;&|]*\/)?(?:brain-coordinator|trasunto-brain|agent-governor\s+brain)\s+([a-z0-9-]+)(?:\s+([a-z0-9-]+))?/i.exec(cmd);
+        const verb = (subMatch?.[1] || '').toLowerCase();
+        const subVerb = (subMatch?.[2] || '').toLowerCase();
+        const hasSaveOrWriteFlag = /(?:^|\s)--(?:save|set|clear|delete|prune|apply|reset|write|update|open|done|drop)(?:\s|$|=)/i.test(cmd);
+        const READONLY_VERBS = new Set(['status', 'capsule', 'models', 'route', 'health', 'context', 'lock-status', 'radar', 'budget', 'deviations']);
+        const isReadOnlyPolicy = verb === 'policy' && !hasSaveOrWriteFlag && !/^(?:set|update|write|reset)$/i.test(subVerb);
+        const isReadOnlyIndex = verb === 'index' && (subVerb === 'stats' || subVerb === 'search') && !hasSaveOrWriteFlag;
+        const isReadOnlyHostState = verb === 'host-state' && (subVerb === 'show' || subVerb === 'alerts') && !hasSaveOrWriteFlag;
+        const isReadOnlyVerb = READONLY_VERBS.has(verb) && !hasSaveOrWriteFlag;
+        if (isReadOnlyVerb || isReadOnlyPolicy || isReadOnlyIndex || isReadOnlyHostState) {
+          continue;
+        }
       }
-      const dir = targetDirForOp(payload, op);
-      if (!isGitWorktree(dir)) continue;
-      targets.set(dir, op);
+      for (const dir of targetDirsForOp(payload, op)) {
+        if (!isGitWorktree(dir)) continue;
+        targets.set(dir, op);
+      }
     }
     if (targets.size === 0) process.exit(0);
 

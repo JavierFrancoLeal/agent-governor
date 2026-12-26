@@ -5,7 +5,9 @@ description: Run the unified Stratum-0 deterministic Agent Governor suite (Red-F
 
 # Agent Governor (`@franco/agent-governor`)
 
-Use `agent-governor` as the single deterministic containment chamber around autonomous coding agents across **Google Antigravity, Claude Code, OpenAI Codex CLI, Gemini CLI, Cursor, and Git**.
+Use `agent-governor` as the single deterministic containment chamber around autonomous coding agents across **Google Antigravity, MiniMax, OpenAI Codex CLI, DeepSeek Harness (DSH), Mistral Vibe, Kimi, Claude Code, Cursor, and Trasunto Metaharness**.
+
+See [`docs/HARNESS_CONTRACT.md`](../../docs/HARNESS_CONTRACT.md) for per-harness runtime gotchas and [`AGENT_INSTALL.md`](../../AGENT_INSTALL.md) for step-by-step agent onboarding.
 
 ## Core Commands (Zero Dependencies · Zero LLM Tokens)
 
@@ -13,7 +15,16 @@ Use `agent-governor` as the single deterministic containment chamber around auto
    ```bash
    npx --yes github:JavierFrancoLeal/agent-governor init --repo .
    ```
-2. **Run Unified Stratum-0 Repository Sweep (`< 100ms`, `0` tokens):**
+2. **Run Live Multi-Harness Preflight & Onboarding Prompt (`< 100ms`, `0` tokens):**
+   ```bash
+   agent-governor brain doctor --repo .          # JSON for Trasunto / UI
+   agent-governor brain doctor --repo . --prompt # Live prompt for any LLM
+   ```
+3. **Switch Primary Orchestrator Safely (Fail-Closed Quorum Check):**
+   ```bash
+   agent-governor brain use-executor <minimax|codex|dsh|antigravity>
+   ```
+4. **Run Unified Stratum-0 Repository Sweep (`< 100ms`, `0` tokens):**
    ```bash
    npx --yes github:JavierFrancoLeal/agent-governor check --repo . --persist
    ```
@@ -23,7 +34,7 @@ Use `agent-governor` as the single deterministic containment chamber around auto
    - `governed-browser`: verifies SHA-256 `audit.jsonl` integrity when present.
    - `contrast-guard`: verifies WCAG 2.1 + perceptual CIELAB Delta-E palettes.
    - `autonomy-ladder`: blocks Grade `D` supervision regressions.
-3. **Stage-0 Red-First Non-Vacuous Test Proof (Before Writing Production Code):**
+5. **Stage-0 Red-First Non-Vacuous Test Proof (Before Writing Production Code):**
    ```bash
    npx --yes github:JavierFrancoLeal/agent-governor red-first \
      --repo . \
@@ -32,11 +43,11 @@ Use `agent-governor` as the single deterministic containment chamber around auto
      --cmd "<testRunnerCmd>" \
      --symbol <targetFunction>
    ```
-4. **Verify Literal Source Quote (`sourcePin`):**
+6. **Verify Literal Source Quote (`sourcePin`):**
    ```bash
    npx --yes github:JavierFrancoLeal/agent-governor source-pin --file <docPath> --quote "<exact text>"
    ```
-5. **Launch `127.0.0.1` Local-Only Telemetry Cockpit (Zero Phone-Home):**
+7. **Launch `127.0.0.1` Local-Only Telemetry Cockpit (Zero Phone-Home):**
    ```bash
    npx --yes github:JavierFrancoLeal/agent-governor cockpit --repo . --port 4787
    ```

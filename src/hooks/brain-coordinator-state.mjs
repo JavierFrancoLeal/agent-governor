@@ -80,12 +80,72 @@ export function defaultProviderState() {
   };
 }
 
+export const MAX_AUDIT_ROUNDS = 2;
+
+export function defaultRoundCap() {
+  return {
+    maxRounds: MAX_AUDIT_ROUNDS,
+    rejectedRounds: 0,
+    frozen: false,
+    lastRevision: '',
+    lastVerdict: '',
+    escalatedAt: '',
+  };
+}
+
+export function isRoundCapFrozen(state) {
+  return Boolean(state?.roundCap?.frozen);
+}
+
+export function recordAuditRound(state, { verdict = '', revision = '', nowIso = new Date().toISOString() } = {}) {
+  if (!state || typeof state !== 'object') return defaultRoundCap();
+  const cap = { ...defaultRoundCap(), ...(state.roundCap && typeof state.roundCap === 'object' ? state.roundCap : {}) };
+  const maxRounds = Number.isSafeInteger(cap.maxRounds) && cap.maxRounds >= 1 ? cap.maxRounds : MAX_AUDIT_ROUNDS;
+  cap.maxRounds = maxRounds;
+  const v = String(verdict || '').trim().toUpperCase();
+  if (v === 'PASS' || v === 'VOTE' || v === 'APPROVE' || v === 'APPROVED' || v === 'OK') {
+    cap.rejectedRounds = 0;
+    cap.frozen = false;
+    cap.lastRevision = String(revision || '');
+    cap.lastVerdict = 'PASS';
+    cap.escalatedAt = '';
+  } else if (v === 'REJECT' || v === 'BLOCK' || v === 'VETO' || v === 'FAIL' || v === 'REQUEST_CHANGES') {
+    cap.rejectedRounds = (Number(cap.rejectedRounds) || 0) + 1;
+    cap.lastRevision = String(revision || '');
+    cap.lastVerdict = 'REJECT';
+    if (cap.rejectedRounds >= maxRounds) {
+      cap.frozen = true;
+      if (!cap.escalatedAt) cap.escalatedAt = nowIso;
+    }
+  }
+  state.roundCap = cap;
+  return cap;
+}
+
+export function buildRoundCapEscalationCard(state) {
+  const cap = { ...defaultRoundCap(), ...(state?.roundCap && typeof state.roundCap === 'object' ? state.roundCap : {}) };
+  return {
+    frozen: Boolean(cap.frozen),
+    rejectedRounds: Number(cap.rejectedRounds) || 0,
+    maxRounds: Number(cap.maxRounds) || MAX_AUDIT_ROUNDS,
+    lastRevision: String(cap.lastRevision || ''),
+    escalatedAt: String(cap.escalatedAt || ''),
+    summary: `Round Cap reached (${Number(cap.rejectedRounds) || 0}/${Number(cap.maxRounds) || MAX_AUDIT_ROUNDS} rejected rounds): edits frozen pending human decision (5R).`,
+    options: [
+      { id: 'waive', label: 'Accept trade-off / waive finding', action: 'Record explicit human ruling and proceed with minimal scope.' },
+      { id: 'narrow', label: 'Split / narrow scope', action: 'Commit clean subset first and defer remaining findings to a separate ticket.' },
+      { id: 'switch', label: 'Switch executor or arbitrate', action: 'Run `agent-governor brain use-executor <adapter>` or `agent-governor brain arbitrate`.' },
+    ],
+  };
+}
+
 export function defaultState() {
   return {
     lastMutationStep: 0,
     lastProMutationStep: 0,
     lastMutationSummary: '',
     lastMutationRoot: '',
+    roundCap: defaultRoundCap(),
     // Canonical provider-agnostic audit state (v3.1)
     lastSecondBrainStep: 0,
     lastSecondBrainProStep: 0,
@@ -147,6 +207,7 @@ export function normalizeState(parsed) {
   if (!parsed || typeof parsed !== 'object') return base;
   const merged = { ...base, ...parsed };
   merged.metrics = { ...base.metrics, ...(parsed.metrics || {}) };
+  merged.roundCap = { ...defaultRoundCap(), ...(parsed.roundCap && typeof parsed.roundCap === 'object' ? parsed.roundCap : {}) };
   const bp = parsed.byProvider && typeof parsed.byProvider === 'object' ? parsed.byProvider : {};
   merged.byProvider = Object.fromEntries(
     Object.entries({ ...base.byProvider, ...bp }).map(([id, entry]) => [id, { ...defaultProviderState(), ...entry }]),
@@ -910,15 +971,15 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
           const matchesPro = sameAuditedRoot(ps.lastProAuditRoot, snap.root) && ps.lastProAuditRevision === snap.rev;
           const matchesOtherProRev = sameAuditedRoot(ps.lastProAuditRoot, snap.root) && Boolean(ps.lastProAuditRevision) && ps.lastProAuditRevision !== snap.rev;
           const matchesRoot = sameAuditedRoot(ps.lastRoot, snap.root);
+          const matchesLastVote = matchesRoot && (ps.lastRevision ? ps.lastRevision === snap.rev : !matchesOtherProRev);
           if (matchesPro) {
             ps.lastProStep = 0;
-            ps.lastStep = 0;
             // The legacy mirrors are restored into byProvider.dsh on read, so both must be voided with the vote.
             if (id === 'dsh') {
               state.lastDshProStep = 0;
-              state.lastDshStep = 0;
             }
-          } else if (matchesRoot && !matchesOtherProRev) {
+          }
+          if (matchesLastVote) {
             ps.lastStep = 0;
             if (id === 'dsh') state.lastDshStep = 0;
           }
@@ -936,6 +997,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
           }
         }
       }
+      recordAuditRound(state, { verdict: 'veto', revision: snap?.rev || '' });
     }
     noteDecision(hasBlockingVerdict ? 'veto' : 'failure', hasBlockingVerdict ? 'blocking-verdict' : 'transport-or-missing-output');
     return;
@@ -945,12 +1007,14 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     noteDecision('ignored', 'no-snapshot-or-not-a-verifier');
     return;
   }
+  recordAuditRound(state, { verdict: 'vote', revision: snap?.rev || '' });
   noteDecision('vote', '');
   pState.failedCount = 0;
   state.secondBrainFailedCount = 0;
   // Never overwrite a newer audit root/revision with an older out-of-order completion.
   if (stepIdx >= Number(pState.lastStep || 0)) {
     pState.lastRoot = snap.root;
+    pState.lastRevision = snap.rev;
     pState.lastFamily = effectiveFamily;
     pState.lastStep = stepIdx;
     pState.lastTier = audit.tier;
@@ -1062,6 +1126,20 @@ export function recordUncreditableAudit(state, audit, ctx = {}) {
   state.lastAuditDecisionReason = String(ctx.reason || '');
 }
 
+function normalizedCouncilKey(entry) {
+  if (!entry?.audit?.council) return '';
+  const meta = entry.audit.councilMeta || {};
+  const members = Array.isArray(meta.requestedMembers)
+    ? [...new Set(meta.requestedMembers.map((m) => String(m || '').trim().toLowerCase()).filter(Boolean))].sort()
+    : [];
+  return JSON.stringify({
+    members,
+    tier: String(entry.audit.tier || '').trim().toLowerCase(),
+    tierOverride: String(meta.tierOverride || '').trim().toLowerCase(),
+    forceReflex: Boolean(meta.forceReflex),
+  });
+}
+
 export function enqueuePendingBackgroundAudit(state, entry) {
   if (!Array.isArray(state.pendingBackgroundAudits)) state.pendingBackgroundAudits = [];
   const existing = state.pendingBackgroundAudits.find(e => e && e.taskId === entry.taskId);
@@ -1069,11 +1147,24 @@ export function enqueuePendingBackgroundAudit(state, entry) {
     // A task id identifies one background task. A second entry for the same task with another audited
     // target or auditor would make the reconciliation apply one task's result to another operation's
     // snapshot, so it is refused and stays visible instead of replacing the first entry.
+    // Two councils omit provider/tier: compare canonical councilMeta and fail closed when missing.
+    const bothCouncil = Boolean(existing.audit?.council) && Boolean(entry.audit?.council);
+    const sameCouncil =
+      bothCouncil &&
+      Boolean(existing.audit?.councilMeta) &&
+      Boolean(entry.audit?.councilMeta) &&
+      normalizedCouncilKey(existing) === normalizedCouncilKey(entry);
+    const sameSingle =
+      !existing.audit?.council &&
+      !entry.audit?.council &&
+      Boolean(existing.audit?.provider) &&
+      Boolean(existing.audit?.tier) &&
+      existing.audit?.provider === entry.audit?.provider &&
+      existing.audit?.tier === entry.audit?.tier;
     const sameIdentity =
       existing.target?.root === entry.target?.root &&
       existing.target?.rev === entry.target?.rev &&
-      existing.audit?.provider === entry.audit?.provider &&
-      existing.audit?.tier === entry.audit?.tier;
+      (bothCouncil ? sameCouncil : sameSingle);
     if (!sameIdentity) {
       recordUncreditableAudit(state, entry.audit || {}, {
         origin: entry.auditOrigin,

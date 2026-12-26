@@ -7,7 +7,14 @@
 
 import fs from 'node:fs';
 import { auditSnapshot } from './audit-snapshot.mjs';
-import { reconcileAndReadState, readActivePairConfig, getEffectiveAuditView, shouldYieldForAuditor } from './brain-coordinator-state.mjs';
+import {
+  reconcileAndReadState,
+  readActivePairConfig,
+  getEffectiveAuditView,
+  shouldYieldForAuditor,
+  isRoundCapFrozen,
+  buildRoundCapEscalationCard,
+} from './brain-coordinator-state.mjs';
 
 function formatAuditorHint(pairConfig, needsPro) {
   const provider = pairConfig.strictProvider ? pairConfig.secondBrain : 'any';
@@ -76,6 +83,21 @@ try {
 
   if (state.bypassRequested) {
     process.stdout.write('{}');
+    process.exit(0);
+  }
+
+  // Mechanical 2-round Round Cap (5R escalation card, #loop-002 / P1-2):
+  // when edits are frozen after 2 rejected rounds, surface the 3-option human decision card
+  // instead of telling the executor to keep retrying audit rounds.
+  if (isRoundCapFrozen(state)) {
+    const card = buildRoundCapEscalationCard(state);
+    const opts = card.options.map((o, i) => `${i + 1}) ${o.label}: ${o.action}`).join(' | ');
+    process.stdout.write(
+      JSON.stringify({
+        decision: 'continue',
+        reason: `[BRAIN COORDINATOR ROUND CAP] ${card.summary} Stop editing and present these 3 options to the human operator (5R): ${opts}`,
+      }),
+    );
     process.exit(0);
   }
 

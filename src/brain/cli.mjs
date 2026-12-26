@@ -17,12 +17,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GLOBAL_POLICY_PATH, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitments.mjs';
-import { invokeAdapter, isAdapterAvailable } from './adapters.mjs';
+import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable } from './adapters.mjs';
+import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
 import { runCapabilityRadar } from './radar.mjs';
+import {
+  buildHostState,
+  clearAdapterQuota,
+  evaluateHostAlerts,
+  loadCachedHostState,
+  refreshHostState,
+  setAdapterQuota,
+} from './host-state.mjs';
+import {
+  buildConversationIndex,
+  getConversationIndexStats,
+  queryRouterMemory,
+  resetConversationIndex,
+  searchConversationIndex,
+} from './conversation-index.mjs';
 import {
   DEFAULT_DEVIATIONS_LEDGER,
   DEFAULT_MEMBER_TIERS,
@@ -90,11 +106,20 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save', 'prune', 'cached', 'no-preflight', 'prompt', 'json']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
 // structured review.result that --output-format json returns.
+
+function stringFlag(flags, name) {
+  const val = flags[name];
+  if (val === undefined) return undefined;
+  if (val === true || typeof val !== 'string' || !val.trim()) {
+    throw new Error(`MISSING_FLAG_VALUE:--${name}`);
+  }
+  return val;
+}
 
 function parseFlags(argv) {
   const flags = {};
@@ -165,7 +190,7 @@ async function runWithFallback(
     try {
       const output = await runner(chosen.id, chosen.spec, roles);
       recordSuccess(chosen.id);
-      return { id: chosen.id, spec: chosen.spec, output, roles };
+      return { id: chosen.id, spec: chosen.spec, output, roles, failures };
     } catch (error) {
       if (error?.notProviderFailure === true) {
         // The request was incompatible with this adapter, not a provider failure: it must not open
@@ -176,7 +201,13 @@ async function runWithFallback(
           errorClass: error.errorClass,
           revision: rev,
         });
-        failures.push({ adapter: chosen.id, errorClass: recorded.errorClass, promoteTo3R: recorded.promoteTo3R });
+        failures.push({
+          adapter: chosen.id,
+          errorClass: recorded.errorClass,
+          windowHint: recorded.windowHint || null,
+          refreshAt: recorded.refreshAt || null,
+          promoteTo3R: recorded.promoteTo3R,
+        });
       }
       if (error.quotaExhausted || error.failoverEligible) {
         tried.push(chosen.id);
@@ -225,7 +256,8 @@ function printBrainHelp() {
       '',
       'Actions:',
       '  status | capsule | context | audit | council | arbitrate | resume | lock-status | recover',
-      '  models | route | health | policy | commitments | budget | radar | relay | deviations',
+      '  models | route | health | policy | use-executor | doctor | commitments | budget | radar | relay | deviations',
+      '  host-state | index',
       '',
       'No-op flags (never invoke an adapter, never run an audit):',
       '  --help, -h      print this help and exit',
@@ -245,15 +277,137 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   const [action, ...rest] = argv;
   const { flags, positional } = parseFlags(rest);
 
+  if (action === 'doctor') {
+    const repoFlag = stringFlag(flags, 'repo') || '';
+    const cwdFlag = stringFlag(flags, 'cwd') || process.cwd();
+    const report = runBrainDoctor({ cwd: cwdFlag, repoRoot: repoFlag || cwdFlag });
+    if (flags.prompt) {
+      console.log(report.prompt);
+    } else {
+      console.log(JSON.stringify(report, null, 2));
+    }
+    if (report.status === 'BLOCKED') process.exitCode = 2;
+    return;
+  }
+
   if (action === 'models') {
     console.log(JSON.stringify(listResolvedModels(loadPolicy()), null, 2));
     return;
   }
 
   if (action === 'route') {
-    const policy = loadPolicy();
-    const health = loadHealth();
-    console.log(JSON.stringify(getEconomicRoutingAdvice(policy, { health }), null, 2));
+    const state = buildHostState();
+    console.log(
+      JSON.stringify(
+        {
+          ...state.routing,
+          updatedAt: state.updatedAt,
+          offPeak: state.offPeak,
+          alerts: state.alerts,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (action === 'host-state') {
+    const sub = positional[0] || 'show';
+    if (sub === 'refresh') {
+      const state = refreshHostState();
+      console.log(JSON.stringify(state, null, 2));
+      return;
+    }
+    if (sub === 'set-quota') {
+      const adapterId = positional[1] || '';
+      if (!adapterId) {
+        throw new Error(
+          'Usage: agent-governor brain host-state set-quota <adapterId> [--pct N] [--credits N] [--unit usd|credits|windows] [--window 5h|daily|weekly|monthly|prepaid] [--reset-at ISO] [--expires-at ISO] [--source operator-recorded|cli-probe]',
+        );
+      }
+      if (flags.pct === undefined && flags.credits === undefined) {
+        throw new Error('MISSING_QUOTA_VALUE: specify --pct <0-100> and/or --credits <N>');
+      }
+      if (flags.pct === '' || (typeof flags.pct === 'string' && !flags.pct.trim())) {
+        throw new Error('MISSING_FLAG_VALUE:--pct');
+      }
+      if (flags.credits === '' || (typeof flags.credits === 'string' && !flags.credits.trim())) {
+        throw new Error('MISSING_FLAG_VALUE:--credits');
+      }
+      const res = setAdapterQuota(adapterId, {
+        remainingPct: flags.pct,
+        creditsRemaining: flags.credits,
+        creditsUnit: typeof flags.unit === 'string' ? flags.unit : undefined,
+        windowKind: typeof flags.window === 'string' ? flags.window : undefined,
+        resetAt: typeof flags['reset-at'] === 'string' ? flags['reset-at'] : undefined,
+        expiresAt: typeof flags['expires-at'] === 'string' ? flags['expires-at'] : undefined,
+        source: typeof flags.source === 'string' ? flags.source : 'operator-recorded',
+      });
+      const refreshed = refreshHostState();
+      console.log(JSON.stringify({ updated: res, summary: refreshed.summary, alerts: refreshed.alerts }, null, 2));
+      return;
+    }
+    if (sub === 'clear-quota') {
+      const adapterId = positional[1] || '';
+      if (!adapterId) throw new Error('Usage: agent-governor brain host-state clear-quota <adapterId>');
+      const res = clearAdapterQuota(adapterId);
+      const refreshed = refreshHostState();
+      console.log(JSON.stringify({ cleared: res, summary: refreshed.summary }, null, 2));
+      return;
+    }
+    if (sub === 'alerts') {
+      const state = flags.cached ? (loadCachedHostState() || buildHostState()) : buildHostState();
+      const severity = typeof flags.severity === 'string' ? flags.severity : '';
+      const alerts = evaluateHostAlerts(state, { severity });
+      console.log(JSON.stringify({ updatedAt: state.updatedAt, count: alerts.length, alerts }, null, 2));
+      return;
+    }
+    if (flags.save) {
+      console.log(JSON.stringify(refreshHostState(), null, 2));
+      return;
+    }
+    const state = flags.cached ? (loadCachedHostState() || buildHostState()) : buildHostState();
+    console.log(JSON.stringify(state, null, 2));
+    return;
+  }
+
+  if (action === 'index') {
+    const sub = positional[0] || 'stats';
+    const dbPath = stringFlag(flags, 'db');
+    if (sub === 'build') {
+      const exportsDir = stringFlag(flags, 'exports-dir');
+      const res = buildConversationIndex({
+        exportsDir,
+        dbPath,
+        prune: Boolean(flags.prune),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (sub === 'search') {
+      const explicitQuery = stringFlag(flags, 'query');
+      const query = explicitQuery !== undefined ? explicitQuery : positional.slice(1).join(' ');
+      if (!query) {
+        throw new Error('Usage: agent-governor brain index search "<query>" [--harness <name>] [--role user|assistant] [--session <id>] [--cwd <substr>] [--limit N] [--db <path>]');
+      }
+      const limitRaw = stringFlag(flags, 'limit');
+      const res = searchConversationIndex(query, {
+        dbPath,
+        harness: stringFlag(flags, 'harness') || '',
+        role: stringFlag(flags, 'role') || '',
+        session: stringFlag(flags, 'session') || '',
+        cwd: stringFlag(flags, 'cwd') || '',
+        limit: limitRaw !== undefined ? Number(limitRaw) : 10,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (sub === 'reset') {
+      console.log(JSON.stringify(resetConversationIndex({ dbPath }), null, 2));
+      return;
+    }
+    console.log(JSON.stringify(getConversationIndexStats({ dbPath }), null, 2));
     return;
   }
 
@@ -369,6 +523,118 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       return;
     }
     console.log(JSON.stringify(loadPolicy(), null, 2));
+    return;
+  }
+
+  if (action === 'use-executor') {
+    const targetId = String(positional[0] || '').trim().toLowerCase();
+    const policy = loadPolicy();
+    const known = Object.keys(policy.adapters || {});
+    if (!targetId || !policy.adapters?.[targetId]) {
+      throw new Error(`Usage: agent-governor brain use-executor <adapterId> [--auditors a,b] [--no-preflight] (known: ${known.join(', ')})`);
+    }
+    const spec = policy.adapters[targetId];
+    if (!spec.capabilities?.write) {
+      throw new Error(`EXECUTOR_READ_ONLY: Adapter ${targetId} does not support write execution`);
+    }
+    const contract = getAdapterContract(spec);
+    const available = isAdapterAvailable(targetId, spec);
+    const ptcConflict = spec.app === 'mcode' ? detectMinimaxPtcConflict() : { conflict: false, message: '' };
+    const preflight = {
+      available,
+      ptcConflict: ptcConflict.conflict,
+      ptcMessage: ptcConflict.message || '',
+    };
+    if (!flags['no-preflight'] && !available) {
+      throw new Error(`EXECUTOR_UNAVAILABLE: Adapter ${targetId} binary is not available in this environment`);
+    }
+    if (!flags['no-preflight'] && ptcConflict.conflict) {
+      throw new Error(`PTC_CONFLICT_BLOCKED: ${ptcConflict.message}`);
+    }
+    const previousExecutor = String(policy.roles?.executor || 'antigravity');
+    const active = Array.isArray(policy.activeAdapters) ? [...policy.activeAdapters] : [];
+    if (!active.includes(targetId)) active.push(targetId);
+    policy.activeAdapters = active;
+    policy.adapters[targetId] = { ...spec, enabled: true };
+    policy.roles = policy.roles || {};
+    policy.roles.executor = targetId;
+
+    const targetFamily = String(spec.family || '').trim().toLowerCase();
+    const requestedAuditors = typeof flags.auditors === 'string'
+      ? flags.auditors.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (requestedAuditors.length > 0) {
+      const validAud = requestedAuditors.filter((id) => {
+        const aSpec = policy.adapters?.[id];
+        return aSpec && String(aSpec.family || '').trim().toLowerCase() !== targetFamily;
+      });
+      if (validAud.length === 0) {
+        throw new Error(`INVALID_AUDITORS: provide at least one known adapter from a family different from ${targetFamily}`);
+      }
+      policy.roles.auditor = validAud[0];
+      const existingFb = Array.isArray(policy.roles.fallbacks?.auditor) ? policy.roles.fallbacks.auditor : [];
+      policy.roles.fallbacks = {
+        ...policy.roles.fallbacks,
+        auditor: [...new Set([...validAud, ...existingFb])],
+      };
+    } else {
+      const currentAud = String(policy.roles.auditor || '').trim().toLowerCase();
+      const currentAudFam = String(policy.adapters?.[currentAud]?.family || '').trim().toLowerCase();
+      if (!currentAud || currentAud === targetId || (targetFamily && currentAudFam === targetFamily)) {
+        const replacement = active.find((id) => {
+          if (id === targetId) return false;
+          const aSpec = policy.adapters?.[id];
+          return aSpec && aSpec.enabled !== false && String(aSpec.family || '').trim().toLowerCase() !== targetFamily &&
+            (flags['no-preflight'] || isAdapterAvailable(id, aSpec));
+        });
+        if (!replacement && !flags['no-preflight']) {
+          throw new Error(`NO_INDEPENDENT_AUDITOR: no enabled cross-family auditor available for executor ${targetId} (${targetFamily})`);
+        }
+        if (replacement) policy.roles.auditor = replacement;
+      }
+    }
+
+    // Validate resolved roles BEFORE persisting policy.json (P1-4 fail-closed quorum check).
+    const resolvedRoles = resolveRoles(policy, { health: loadHealth(), isAvailable: isAdapterAvailable });
+    if (!flags['no-preflight']) {
+      const audSpec = resolvedRoles.auditor?.spec;
+      const audFam = String(audSpec?.effectiveFamily || audSpec?.family || '').trim().toLowerCase();
+      if (!resolvedRoles.auditor?.id || !audFam || audFam === targetFamily) {
+        throw new Error(`NO_INDEPENDENT_AUDITOR: resolved quorum lacks an independent verifier for executor ${targetId} (${targetFamily})`);
+      }
+    }
+    const saved = savePolicy(policy, GLOBAL_POLICY_PATH);
+    let openLoops = { openCount: 0, ids: [] };
+    try {
+      const summary = getCommitmentsSummary();
+      openLoops = { openCount: summary.openCount, ids: (summary.open || []).slice(0, 5).map((e) => e.id) };
+    } catch {
+      // non-fatal
+    }
+    const launchHint = spec.app === 'mcode'
+      ? 'MINIMAX_STRICT_NO_PTC=1 mcode --no-ptc'
+      : spec.app === 'codex'
+        ? 'codex'
+        : spec.app === 'dsh'
+          ? 'dsh'
+          : targetId;
+    const briefing = `Primary executor switched: ${previousExecutor} -> ${targetId} (${targetFamily}). Launch: ${launchHint}. Auditor: ${resolvedRoles.auditor?.id || 'none'}. Round Cap: <= 2 rounds. Open loops: ${openLoops.openCount}.`;
+    console.log(
+      JSON.stringify(
+        {
+          saved,
+          previousExecutor,
+          switchedTo: targetId,
+          roles: resolvedRoles,
+          contract,
+          preflight,
+          openLoops,
+          briefing,
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -526,6 +792,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
       tier: typeof flags.tier === 'string' ? flags.tier : 'frontier',
     });
+    if (isolation === 'shared' && typeof flags['memory-query'] === 'string' && flags['memory-query'].trim()) {
+      capsule.continuity.memoryRecall = queryRouterMemory(flags['memory-query'], {
+        dbPath: typeof flags.db === 'string' ? flags.db : undefined,
+        maxHits: flags.limit !== undefined ? Number(flags.limit) : 3,
+      });
+    }
     console.log(JSON.stringify(capsule, null, 2));
     return;
   }
@@ -783,7 +1055,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           {
             auditor: res.id,
             ...(selfAudit ? { selfAudit: true } : {}),
-            ...(didFailover ? { failover: true, failoverFrom: requestedAuditor } : {}),
+            ...(didFailover ? { failover: true, failoverFrom: requestedAuditor, failoverReason: res.failures } : {}),
             family: res.spec.effectiveFamily || res.spec.family,
             tier: effectiveModel.tier || tier,
             model: effectiveModel.model || '',
