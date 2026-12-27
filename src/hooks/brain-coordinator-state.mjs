@@ -550,11 +550,14 @@ function inspectTranscriptForTask(convId, taskId, logPath, fromOffset = 0) {
       const afterMarker = content.slice(content.indexOf(finishedNeedle) + finishedNeedle.length);
       let exitMatch = /Command exited with code (\d+)\./.exec(afterMarker);
       let stepOutputText = '';
-      if (!exitMatch) {
-        // When Antigravity truncates long background task results in transcript.jsonl,
-        // the exit banner and full output live in .system_generated/steps/<stepNum>/output.txt.
-        const stepRef = /\/\.system_generated\/steps\/(\d+)\/output\.txt\b/.exec(afterMarker);
-        const stepNum = stepRef ? stepRef[1] : String(taskNum || '').replace(/^task-/, '');
+      // When Antigravity truncates long background task results in transcript.jsonl,
+      // the preview may still include "Command exited with code 0." while omitting the verdict;
+      // ONLY trust Antigravity's anchored truncation header pointing to THIS task's own step number (F-01).
+      const expectedStepNum = String(taskNum || '').replace(/^task-/, '');
+      const truncMatch = /^\s*The tool's output was truncated due to being too long\. You can find the full output in a file at file:\/\/[^\r\n]+\/\.system_generated\/steps\/(\d+)\/output\.txt\b/.exec(afterMarker);
+      const stepRef = truncMatch && truncMatch[1] === expectedStepNum ? truncMatch : null;
+      if (stepRef || !exitMatch) {
+        const stepNum = stepRef ? stepRef[1] : expectedStepNum;
         if (/^\d+$/.test(stepNum)) {
           const stepsDir = safeConvSubdir(convId, '.system_generated', 'steps');
           const stepOut = safeConvSubdir(convId, '.system_generated', 'steps', stepNum, 'output.txt');
@@ -563,7 +566,7 @@ function inspectTranscriptForTask(convId, taskId, logPath, fromOffset = 0) {
               const st = fs.lstatSync(stepOut);
               if (st.isFile() && !st.isSymbolicLink() && fs.realpathSync(stepOut).startsWith(fs.realpathSync(stepsDir) + path.sep)) {
                 stepOutputText = fs.readFileSync(stepOut, 'utf8');
-                exitMatch = /Command exited with code (\d+)\./.exec(stepOutputText);
+                if (!exitMatch) exitMatch = /Command exited with code (\d+)\./.exec(stepOutputText);
               }
             } catch {
               stepOutputText = '';
@@ -571,25 +574,36 @@ function inspectTranscriptForTask(convId, taskId, logPath, fromOffset = 0) {
           }
         }
       }
+      const stripCommandBanner = (txt) => {
+        const s = String(txt || '');
+        const idx = s.indexOf('Command output:\n');
+        return idx >= 0 ? s.slice(idx + 'Command output:\n'.length) : s;
+      };
+      const stepBody = stepOutputText.trim() ? stripCommandBanner(stepOutputText) : '';
+      let logBody = '';
+      const validLog = validateTaskLogPath(convId, logPath, taskNum);
+      if (validLog && fs.existsSync(validLog)) {
+        try {
+          logBody = fs.readFileSync(validLog, 'utf8');
+        } catch {
+          logBody = '';
+        }
+      }
       if (!exitMatch || exitMatch[1] !== '0') {
+        // F-02: consult complete task-<N>.log on non-zero exit too so error JSON envelopes attribute to the real auditor.
+        const errBody = stepBody.trim() || logBody.trim() || stripCommandBanner(afterMarker);
         return {
           done: true,
           ok: false,
           exitCode: exitMatch ? Number(exitMatch[1]) : -1,
-          outputText: (stepOutputText || afterMarker).trim(),
+          outputText: errBody.trim(),
         };
       }
-      let fullOutput = '';
-      const validLog = validateTaskLogPath(convId, logPath, taskNum);
-      if (validLog && fs.existsSync(validLog)) {
-        try {
-          fullOutput = fs.readFileSync(validLog, 'utf8');
-        } catch {
-          fullOutput = '';
-        }
-      }
-      if (!fullOutput.trim() && stepOutputText.trim()) {
-        fullOutput = stepOutputText;
+      let fullOutput = logBody;
+      // Prefer the explicitly referenced steps/<N>/output.txt body (even if a noisy partial
+      // task-<N>.log happens to be longer), or fall back to it when task-<N>.log is empty/shorter.
+      if (stepBody.trim() && (Boolean(stepRef) || !fullOutput.trim() || stepBody.length >= fullOutput.length)) {
+        fullOutput = stepBody;
       }
       if (!fullOutput.trim()) {
         const outIdx = afterMarker.indexOf('Command output:\n');
@@ -1217,10 +1231,10 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
     }
     changed = true;
     if (entry.outputAttribution && entry.outputAttribution !== 'attributable') {
-      // A banner that could not be attributed may still name its auditor once the task finishes: the
-      // vote would otherwise be lost. A self-audit is never credited, and an output that names no
-      // auditor stays uncreditable.
-      const named = res.ok && String(entry.outputAttributionReason || '') !== 'self-audit'
+      // A banner that could not be attributed may still name its auditor once the task finishes (both
+      // on ok votes and on transport failures, F-01). A self-audit is never credited, and an output
+      // that names no auditor stays uncreditable.
+      const named = String(entry.outputAttributionReason || '') !== 'self-audit'
         ? auditorNamedInOutput(res.outputText, policy)
         : '';
       // The tier and the audited target of the queued entry belong to the command that produced the

@@ -434,6 +434,10 @@ export function isAdapterAvailable(adapterId, spec) {
       return Boolean(localBin('vibe'));
     case 'mcode':
       return Boolean(localBin('mcode'));
+    case 'kimi':
+      return Boolean(localBin(spec.bin || 'kimi'));
+    case 'generic-cli':
+      return Boolean(spec.bin && localBin(spec.bin));
     case 'ember':
       return Boolean(process.env.OPENROUTER_API_KEY || process.env.EMBER_API_KEY);
     default:
@@ -634,6 +638,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
           input: buildMinimaxDiffReviewPrompt({ root, status, diff, prompt: auditPrompt }),
           env: {
             DUAL_BRAIN_ORIGIN: 'minimax',
+            BRAIN_AUDITOR_READONLY: '1',
           },
         });
         return deriveMinimaxVerdict(normalizeMinimaxReview(fallbackOut));
@@ -677,6 +682,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
         cwd: root,
         env: {
           DUAL_BRAIN_ORIGIN: 'minimax',
+          BRAIN_AUDITOR_READONLY: '1',
         },
       });
       if (strictNoPtc) {
@@ -700,6 +706,28 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       input: prompt,
       env: {
         DUAL_BRAIN_ORIGIN: 'minimax',
+        BRAIN_AUDITOR_READONLY: '0',
+        ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+      },
+    });
+  }
+
+  if (spec.app === 'kimi' || spec.app === 'generic-cli') {
+    const binName = spec.bin || (spec.app === 'kimi' ? 'kimi' : '');
+    const bin = binName ? localBin(binName) : '';
+    if (!bin) throw new Error(`${spec.app} binary not found (${binName || 'unspecified'})`);
+    const customArgs = Array.isArray(spec.args) ? spec.args.map(String) : [];
+    const args = customArgs.length > 0
+      ? [...customArgs]
+      : spec.app === 'kimi'
+        ? ['--print', ...(resolved.model ? ['--model', resolved.model] : [])]
+        : [];
+    return runSubprocess(bin, args, {
+      cwd: root,
+      input: prompt,
+      env: {
+        DUAL_BRAIN_ORIGIN: adapterId || spec.app,
+        BRAIN_AUDITOR_READONLY: mode === 'execute' ? '0' : '1',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });

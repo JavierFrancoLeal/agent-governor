@@ -659,10 +659,12 @@ function parseCodexCommand(cmd, observedOutputModel = '') {
       continue;
     }
     if (value === '<') {
+      if (i + 1 < toks.length) hasPositionalPromptOrStdin = true;
       i += 1;
       continue;
     }
     if (value.startsWith('<')) {
+      if (value.length > 1) hasPositionalPromptOrStdin = true;
       continue;
     }
     if (value === '>' || value.startsWith('>')) {
@@ -881,11 +883,15 @@ function parseMistralVibeAudit(cmd) {
     }
   }
 
-  const hasNonAskPolicy = approvalPolicies.some(p => p !== 'ask');
-  const isAllAskPolicy = approvalPolicies.length > 0 && approvalPolicies.every(p => p === 'ask');
-  const hasMutatingAgent = agents.length > 1 || agents.some(a => a !== 'default' && a !== 'ask');
   const hasNonReadOnlyTool = enabledTools.some(t => !VIBE_READONLY_TOOLS.has(t));
-  if (hasMutatingFlag || hasNonAskPolicy || hasMutatingAgent || hasNonReadOnlyTool) {
+  const hasExplicitReadOnlyTools = enabledTools.length > 0 && !hasNonReadOnlyTool;
+  // `smart-approve` is read-only ONLY when paired with an explicit read-only `--enabled-tools` allowlist
+  // (matching adapters.mjs headless invocation). Without read-only tools, fail-closed as a mutation.
+  const isAllowedAuditPolicy = (p) => p === 'ask' || (p === 'smart-approve' && hasExplicitReadOnlyTools);
+  const hasDisallowedPolicy = approvalPolicies.some(p => !isAllowedAuditPolicy(p));
+  const isAllAllowedAuditPolicy = approvalPolicies.length > 0 && approvalPolicies.every(isAllowedAuditPolicy);
+  const hasMutatingAgent = agents.length > 1 || agents.some(a => a !== 'default' && a !== 'ask');
+  if (hasMutatingFlag || hasDisallowedPolicy || hasMutatingAgent || hasNonReadOnlyTool) {
     return { ok: false, isMutation: true, detail: 'mistral-vibe:write' };
   }
 
@@ -898,8 +904,8 @@ function parseMistralVibeAudit(cmd) {
     return { ok: false, isMutation: false };
   }
 
-  // Fail-closed: require headless prompt, explicit `--approval-policy ask`, and read-only `--enabled-tools`
-  if (!hasHeadlessPrompt || !isAllAskPolicy || enabledTools.length === 0) {
+  // Fail-closed: require headless prompt, explicit safe `--approval-policy` (`ask`, or `smart-approve` + read-only tools), and read-only `--enabled-tools`
+  if (!hasHeadlessPrompt || !isAllAllowedAuditPolicy || !hasExplicitReadOnlyTools) {
     return { ok: false, isMutation: false };
   }
 

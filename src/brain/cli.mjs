@@ -20,6 +20,7 @@ import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitm
 import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
+import { classifyTaskTier } from './task-router.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
@@ -106,7 +107,7 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save', 'prune', 'cached', 'no-preflight', 'prompt', 'json']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
@@ -256,7 +257,7 @@ function printBrainHelp() {
       '',
       'Actions:',
       '  status | capsule | context | audit | council | arbitrate | resume | lock-status | recover',
-      '  models | route | health | policy | use-executor | doctor | commitments | budget | radar | relay | deviations',
+      '  models | route | health | policy | use-executor | join | classify | doctor | commitments | budget | radar | relay | deviations',
       '  host-state | index',
       '',
       'No-op flags (never invoke an adapter, never run an audit):',
@@ -276,6 +277,130 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
   const [action, ...rest] = argv;
   const { flags, positional } = parseFlags(rest);
+
+  if (action === 'classify') {
+    const repoFlag = stringFlag(flags, 'repo') || process.cwd();
+    const promptFlag = stringFlag(flags, 'prompt') || positional.join(' ');
+    const result = classifyTaskTier({ prompt: promptFlag, repoRoot: repoFlag });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (action === 'join') {
+    const targetId = String(positional[0] || stringFlag(flags, 'adapter') || '').trim().toLowerCase();
+    if (!targetId || !/^[a-z][a-z0-9._-]*$/.test(targetId) || Object.hasOwn(Object.prototype, targetId)) {
+      throw new Error('Usage: agent-governor brain join <adapter-id> [--family <family>] [--bin <binary>] [--read-only]');
+    }
+    const KNOWN_HARNESSES = {
+      antigravity: { app: 'antigravity', family: 'google', ledgerOwner: 'GEMINI', costTier: 'subscription', write: true },
+      codex: { app: 'codex', family: 'openai', ledgerOwner: 'CODEX', costTier: 'subscription', write: true },
+      dsh: { app: 'dsh', family: 'deepseek', ledgerOwner: 'DEEPSEEK', costTier: 'api-low', write: true },
+      minimax: { app: 'mcode', family: 'minimax', ledgerOwner: 'MINIMAX', costTier: 'subscription', write: true },
+      'mistral-vibe': { app: 'vibe', family: 'mistral', ledgerOwner: 'MISTRAL', costTier: 'free-cli', write: false },
+      claude: { app: 'claude', family: 'anthropic', ledgerOwner: 'CLAUDE', costTier: 'subscription', write: true },
+      kimi: { app: 'kimi', family: 'moonshot', ledgerOwner: 'KIMI', costTier: 'subscription', write: true },
+    };
+    const preset = KNOWN_HARNESSES[targetId] || null;
+    const requestedApp = stringFlag(flags, 'app');
+    const requestedFamily = stringFlag(flags, 'family');
+    if (preset && requestedApp && requestedApp !== preset.app) {
+      throw new Error(`PRESET_OVERRIDE_BLOCKED: known harness "${targetId}" uses built-in app "${preset.app}" (cannot override with --app ${requestedApp}).`);
+    }
+    if (preset && requestedFamily && requestedFamily.trim().toLowerCase() !== preset.family) {
+      throw new Error(`PRESET_OVERRIDE_BLOCKED: known harness "${targetId}" belongs to family "${preset.family}" (cannot override with --family ${requestedFamily}).`);
+    }
+    if (requestedApp && !preset && requestedApp !== 'generic-cli') {
+      throw new Error(
+        `UNSUPPORTED_JOIN_APP: custom harness "${targetId}" must use --app generic-cli (built-in app "${requestedApp}" cannot be aliased under a different family or privacy boundary).`,
+      );
+    }
+    const app = preset ? preset.app : 'generic-cli';
+    const bin = stringFlag(flags, 'bin') || (preset ? undefined : targetId);
+    const family = preset
+      ? preset.family
+      : String(stringFlag(flags, 'family') || '').trim().toLowerCase();
+    if (!family || !/^[a-z][a-z0-9_-]*$/.test(family)) {
+      throw new Error(`INVALID_FAMILY: provide --family <vendor-family> when joining custom harness "${targetId}".`);
+    }
+    const readOnly = flags['read-only'] === true || (preset && flags['read-only'] !== false ? !preset.write : false);
+    const basePolicy = loadPolicy();
+    const rawOp = readOperatorPolicy(GLOBAL_POLICY_PATH) || {};
+    const existing = rawOp.adapters?.[targetId] && typeof rawOp.adapters[targetId] === 'object' ? rawOp.adapters[targetId] : null;
+    const candidateSpec = {
+      ...(existing || {}),
+      app,
+      ...(bin ? { bin } : {}),
+      model: existing?.model || 'auto:frontier',
+      standardModel: existing?.standardModel || 'auto:standard',
+      reflexModel: existing?.reflexModel || 'auto:reflex',
+      family,
+      route: existing?.route || 'native-cli',
+      ledgerOwner: existing?.ledgerOwner || preset?.ledgerOwner || targetId.toUpperCase().replace(/[^A-Z0-9_]/g, '_'),
+      costTier: existing?.costTier || preset?.costTier || 'subscription',
+      privacy: existing?.privacy || 'local-cli',
+      capabilities: {
+        read: true,
+        write: !readOnly,
+        test: !readOnly,
+        resume: !readOnly,
+        auditOnly: readOnly,
+      },
+      enabled: true,
+    };
+    if (!isAdapterAvailable(targetId, candidateSpec)) {
+      throw new Error(`HARNESS_BINARY_NOT_FOUND: executable for "${targetId}" (app=${app}${bin ? `, bin=${bin}` : ''}) was not found in PATH or $HOME/.local/bin.`);
+    }
+    const nextAdapters = { ...(rawOp.adapters || {}), [targetId]: candidateSpec };
+    const activeSet = new Set(Array.isArray(rawOp.activeAdapters) ? rawOp.activeAdapters : basePolicy.activeAdapters);
+    activeSet.add(targetId);
+    const prevFallbacks = rawOp.roles?.fallbacks || basePolicy.roles?.fallbacks || {};
+    const audFallbacks = [...new Set([...(prevFallbacks.auditor || []), targetId])];
+    const execFallbacks = !readOnly
+      ? [...new Set([...(prevFallbacks.executor || []), targetId])]
+      : [...(prevFallbacks.executor || [])];
+    const updated = {
+      ...rawOp,
+      version: rawOp.version || basePolicy.version || 2,
+      activeAdapters: [...activeSet],
+      roles: {
+        ...(basePolicy.roles || {}),
+        ...(rawOp.roles || {}),
+        fallbacks: {
+          ...prevFallbacks,
+          executor: execFallbacks,
+          auditor: audFallbacks,
+        },
+      },
+      adapters: nextAdapters,
+    };
+    savePolicy(updated, GLOBAL_POLICY_PATH);
+    const resolvedModels = {
+      reflex: resolveModelForAdapter(candidateSpec, 'reflex'),
+      standard: resolveModelForAdapter(candidateSpec, 'standard'),
+      frontier: resolveModelForAdapter(candidateSpec, 'frontier'),
+    };
+    console.log(
+      JSON.stringify(
+        {
+          joined: targetId,
+          family,
+          app,
+          capabilities: candidateSpec.capabilities,
+          resolvedModels,
+          activeAdapters: updated.activeAdapters,
+          roles: {
+            executor: updated.roles.executor,
+            auditor: updated.roles.auditor,
+            arbiter: updated.roles.arbiter,
+          },
+          policyPath: GLOBAL_POLICY_PATH,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
 
   if (action === 'doctor') {
     const repoFlag = stringFlag(flags, 'repo') || '';
@@ -878,7 +1003,10 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
 
   if (action === 'audit') {
-    const tier = typeof flags.tier === 'string' ? flags.tier : 'frontier';
+    const rawTier = typeof flags.tier === 'string' ? flags.tier : 'frontier';
+    const tier = rawTier.trim().toLowerCase() === 'auto'
+      ? classifyTaskTier({ prompt: typeof flags.prompt === 'string' ? flags.prompt : '', repoRoot: root }).tier
+      : rawTier;
     // Clean-Room Silo is the DEFAULT for audits so executor narrative never biases the auditor.
     const isolation = flags.isolation === 'shared' ? 'shared' : 'silo';
     const auditedRevision = revision(root);

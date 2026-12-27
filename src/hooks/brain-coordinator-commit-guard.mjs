@@ -15,6 +15,7 @@ import {
   STATE_DIR,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
+import { isReadOnlyShellCommand } from '../brain/coordinator.mjs';
 const { runGovernorCheck } = await import("../governor.mjs");
 
 const FILE_WRITE_TOOLS = new Set([
@@ -406,6 +407,30 @@ try {
   }
 
   const gitInfo = inspectGitCommands(cmd);
+
+  // Mechanical 2-round Round Cap on shell channel (F2): block mutating shell commands
+  // while frozen, while keeping read-only inspection / brain CLI commands available.
+  const shellConvId = String(payload.conversationId || '');
+  if (shellConvId) {
+    const shellCwd = String(args.Cwd || args.cwd || payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : '') || '');
+    const { exists: shExists, state: shState } = reconcileAndReadState(shellConvId, readActivePairConfig(shellCwd));
+    if (shExists && !shState?.bypassRequested && isRoundCapFrozen(shState)) {
+      // Fail-closed during 5R Round Cap freeze: allow only strictly verified read-only shell commands
+      // (blocks arbitrary node -e / python3 -c / git checkout -- . / redirect mutations).
+      if (!isReadOnlyShellCommand(cmd)) {
+        const card = buildRoundCapEscalationCard(shState);
+        const opts = card.options.map((o, i) => `${i + 1}) ${o.label}`).join(' | ');
+        process.stdout.write(
+          JSON.stringify({
+            decision: 'force_ask',
+            reason: `[BRAIN COORDINATOR ROUND CAP] ${card.summary} Options: ${opts}.`,
+          }),
+        );
+        process.exit(0);
+      }
+    }
+  }
+
   if (!gitInfo.hasMutatingGit) {
     process.stdout.write(JSON.stringify({ decision: 'allow' }));
     process.exit(0);

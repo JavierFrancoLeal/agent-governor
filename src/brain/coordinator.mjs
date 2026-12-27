@@ -408,8 +408,8 @@ export function isReadOnlyShellCommand(cmd) {
   // Disallow unquoted redirections, subshells, pipes, backgrounding (&), or chaining for all other commands.
   if (/[><;|&`]|\$\(/.test(unquoted)) return false;
 
-  // Reject output-writing or external-preprocessor flags on any command.
-  if (/(?:^|\s)(?:-o|--output|--output-file|--write|-i\b|--in-place|--pre\b|--pre-glob\b)\b/.test(s)) return false;
+  // Reject output-writing or external-preprocessor flags on any command (quoted or unquoted, F-02).
+  if (/(?:^|\s|['"])(?:-o|--output|--output-file|--write|-i\b|--in-place|--pre\b|--pre-glob\b)\b/.test(s)) return false;
 
   // Safe git read-only subcommands (no branch creation, no tag creation, no -c hooks).
   const gitBase = '^(?:\\/[^\\s]+\\/)?git(?:\\s+(?:-C\\s+\\S+|--no-pager|-P|--literal-pathspecs))*\\s+';

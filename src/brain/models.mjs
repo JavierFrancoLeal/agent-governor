@@ -1,12 +1,25 @@
 // Dynamic tier-to-model resolver for Brain Coordinator.
-// Eliminates hardcoded versioned model slugs (e.g. gpt-6.2-astra vs gpt-6.3-astra) by resolving
-// capability aliases (auto:reflex | auto:standard | auto:frontier) from each provider's live local catalog.
+// Eliminates hardcoded versioned model slugs across all 6+ harnesses (Antigravity, Codex,
+// DSH, MiniMax, Mistral Vibe, Kimi, and generic-cli) by resolving capability aliases
+// (auto:reflex | auto:standard | auto:frontier) from each provider's live local catalog,
+// alongside a uniform ordinal effort level (low | medium | high | xhigh).
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { resolveGovernorHome } from './health.mjs';
 
 const CODEX_CACHE_PATH = join(homedir(), '.codex', 'models_cache.json');
 const AGY_CACHE_PATH = join(homedir(), '.dsh', 'antigravity', 'models-cache.json');
+const MINIMAX_CONFIG_PATH = join(homedir(), '.minimax', 'config.yaml');
+const VIBE_CATALOG_PATH = join(homedir(), '.vibe', 'model_catalog_cache.json');
+const KIMI_CONFIG_PATH = join(homedir(), '.kimi', 'config.json');
+
+export function defaultEffortForTier(tier = 'frontier') {
+  const t = normalizeTier(tier);
+  if (t === 'reflex') return 'low';
+  if (t === 'standard') return 'medium';
+  return 'high';
+}
 
 export function parseSemverFromSlug(slug) {
   const m = String(slug || '').match(/(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
@@ -61,6 +74,149 @@ export function readAgyCatalog(cachePath = AGY_CACHE_PATH) {
   }
 }
 
+// Parse MiniMax's local config.yaml models block (zero external deps).
+// Filters strictly to MiniMax-* models so foreign-family models (e.g. DeepSeek-Flash)
+// hosted inside MiniMax never contaminate the `minimax` cross-family boundary.
+export function readMinimaxCatalog(configPath = process.env.MINIMAX_CONFIG_PATH || MINIMAX_CONFIG_PATH) {
+  if (!existsSync(configPath)) return [];
+  try {
+    const lines = readFileSync(configPath, 'utf8').split(/\r?\n/);
+    let inModels = false;
+    let modelsIndent = -1;
+    let modelEntryIndent = -1;
+    let current = null;
+    let inEffortOptions = false;
+    let effortIndent = -1;
+    const out = [];
+
+    for (const raw of lines) {
+      const stripped = raw.replace(/\s+#.*$/, '');
+      if (!stripped.trim() || stripped.trimStart().startsWith('#')) continue;
+      const indent = stripped.length - stripped.trimStart().length;
+
+      if (!inModels) {
+        if (/^\s*models\s*:\s*$/.test(stripped)) {
+          inModels = true;
+          modelsIndent = indent;
+        }
+        continue;
+      }
+
+      if (indent <= modelsIndent) {
+        inModels = false;
+        current = null;
+        inEffortOptions = false;
+        continue;
+      }
+
+      if (modelEntryIndent < 0 || indent === modelEntryIndent) {
+        const mKey = stripped.match(/^\s*([A-Za-z0-9._-]+)\s*:\s*$/);
+        if (mKey) {
+          modelEntryIndent = indent;
+          inEffortOptions = false;
+          const rawId = mKey[1];
+          if (/^minimax-/i.test(rawId)) {
+            current = { id: `minimax/${rawId}`, slug: rawId, effortOptions: [] };
+            out.push(current);
+          } else {
+            current = null;
+          }
+          continue;
+        }
+      }
+
+      if (current) {
+        if (/^\s*effortOptions\s*:\s*$/.test(stripped)) {
+          inEffortOptions = true;
+          effortIndent = indent;
+          continue;
+        }
+        if (inEffortOptions) {
+          if (indent <= effortIndent) {
+            inEffortOptions = false;
+          } else {
+            const item = stripped.match(/^\s*-\s*([A-Za-z0-9_-]+)\s*$/);
+            if (item) current.effortOptions.push(item[1].toLowerCase());
+          }
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function resolveMinimaxFromCatalog(models, tier = 'frontier') {
+  const list = (models || []).filter((m) => m && m.id && /^minimax\/minimax-/i.test(m.id));
+  if (list.length === 0) return null;
+  const isFlash = (m) => /(?:^|[-_.])(?:flash|lite|nano)(?:$|[-_.])/i.test(m.slug || m.id);
+  const flash = list.filter(isFlash).sort((a, b) => compareVersionsDesc(a.id, b.id));
+  const core = list.filter((m) => !isFlash(m)).sort((a, b) => compareVersionsDesc(a.id, b.id));
+  if (tier === 'reflex') return (flash[0] || core[core.length - 1] || list[0]).id;
+  return (core[0] || flash[0] || list[0]).id;
+}
+
+// Parse Mistral Vibe's local model_catalog_cache.json, selecting the newest snapshot
+// and filtering strictly to publisher === 'mistral' (excluding hosted GLM/DeepSeek models).
+export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIBE_CATALOG_PATH, { includeHigherPlan = false } = {}) {
+  if (!existsSync(cachePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return [];
+    let bestEntry = null;
+    for (const val of Object.values(parsed)) {
+      if (!val || typeof val !== 'object' || !Array.isArray(val?.payload?.models)) continue;
+      if (!bestEntry || Number(val.stored_at_timestamp || 0) > Number(bestEntry.stored_at_timestamp || 0)) {
+        bestEntry = val;
+      }
+    }
+    if (!bestEntry) return [];
+    return bestEntry.payload.models
+      .filter((m) => m && m.id && String(m.publisher || '').toLowerCase() === 'mistral')
+      .filter((m) => includeHigherPlan || !m.requires)
+      .map((m) => ({
+        id: String(m.id),
+        reasoning: Array.isArray(m.parameters?.reasoning) ? m.parameters.reasoning.map((r) => String(r).toLowerCase()) : [],
+        recommended: Boolean(m.recommended),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function resolveVibeFromCatalog(models, tier = 'frontier') {
+  const list = (models || []).filter((m) => m && m.id);
+  if (list.length === 0) return null;
+  const pick = (re) => list.filter((m) => re.test(m.id)).sort((a, b) => compareVersionsDesc(a.id, b.id))[0]?.id || null;
+  if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || list[0].id;
+  if (tier === 'standard') return pick(/medium/i) || pick(/flash/i) || pick(/large/i) || list[0].id;
+  return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || list[0].id;
+}
+
+// Parse Kimi local config.json if present (supports array of model strings or objects).
+export function readKimiCatalog(configPath = process.env.KIMI_CONFIG_PATH || KIMI_CONFIG_PATH) {
+  if (!existsSync(configPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+    const raw = Array.isArray(parsed?.models) ? parsed.models : [];
+    return raw
+      .map((m) => (typeof m === 'string' ? { id: m } : m && typeof m === 'object' && m.id ? { id: String(m.id) } : null))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function resolveKimiFromCatalog(models, tier = 'frontier') {
+  const list = (models || []).filter((m) => m && m.id).map((m) => m.id);
+  if (list.length === 0) return null;
+  const pick = (re) => list.filter((id) => re.test(id)).sort(compareVersionsDesc)[0] || null;
+  if (tier === 'reflex') return pick(/flash|mini|lite|turbo/i) || list[0];
+  if (tier === 'standard') return pick(/instruct|chat|k2(?!.*thinking)/i) || list[0];
+  return pick(/thinking|pro|max|reason/i) || list.sort(compareVersionsDesc)[0];
+}
+
 export function normalizeTier(tierOrAlias = 'frontier') {
   const raw = String(tierOrAlias || 'frontier').trim().toLowerCase();
   const stripped = raw.startsWith('auto:') ? raw.slice(5) : raw;
@@ -69,11 +225,16 @@ export function normalizeTier(tierOrAlias = 'frontier') {
   return 'frontier';
 }
 
-// Returns { model: string | null, tier, source }
+// Returns { model: string | null, tier, effort, source }
 // model === null means "omit explicit -m flag and inherit the provider account's active default".
-export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codexCatalog = null, agyCatalog = null } = {}) {
-  if (!spec) return { model: null, tier: 'frontier', source: 'none' };
+export function resolveModelForAdapter(
+  spec,
+  requestedTier = 'frontier',
+  { codexCatalog = null, agyCatalog = null, minimaxCatalog = null, vibeCatalog = null, kimiCatalog = null } = {},
+) {
+  if (!spec) return { model: null, tier: 'frontier', effort: 'high', source: 'none' };
   const tier = normalizeTier(requestedTier);
+  const effort = defaultEffortForTier(tier);
   const configured =
     tier === 'reflex'
       ? spec.reflexModel || spec.model
@@ -83,7 +244,7 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
 
   // If the operator explicitly pinned a concrete non-auto slug, honor it verbatim.
   if (configured && !String(configured).startsWith('auto:')) {
-    return { model: String(configured), tier, source: 'explicit-policy' };
+    return { model: String(configured), tier, effort, source: 'explicit-policy' };
   }
 
   if (spec.app === 'codex') {
@@ -92,14 +253,28 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
     return {
       model: resolved,
       tier,
+      effort,
       source: resolved ? 'codex-models-cache' : 'account-default',
     };
   }
 
   if (spec.app === 'dsh') {
+    const overlayDirs = [
+      join(resolveGovernorHome(), 'overlays'),
+      join(homedir(), '.brain-coordinator', 'overlays'),
+      join(homedir(), '.dsh', 'overlays'),
+      join(homedir(), '.gemini', 'config', 'skills', 'dsh-supervisor', 'overlays'),
+    ];
+    const hasStandardOverlay = overlayDirs.some((d) => existsSync(join(d, 'standard.yml')));
+    const overlay = tier === 'reflex'
+      ? 'flash.yml'
+      : tier === 'standard' && hasStandardOverlay
+        ? 'standard.yml'
+        : 'pro.yml';
     return {
-      model: tier === 'reflex' ? 'flash.yml' : 'pro.yml',
+      model: overlay,
       tier,
+      effort,
       source: 'dsh-overlay-tier',
     };
   }
@@ -109,26 +284,49 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
     const tiers = cat?.tiers || {};
     const agyTier = tier === 'reflex' ? tiers.reflex : tier === 'standard' ? tiers.habit || tiers.standard : tiers.frontier || tiers.neocortex;
     const modelId = typeof agyTier === 'string' ? agyTier : agyTier?.id || null;
+    const agyEffort = tier === 'frontier' && /xhigh/i.test(String(modelId || '')) ? 'xhigh' : effort;
     return {
       model: modelId,
       tier,
+      effort: agyEffort,
       source: modelId ? 'agy-models-cache' : 'account-default',
     };
   }
 
   if (spec.app === 'claude') {
-    return { model: null, tier, source: 'account-default' };
+    return { model: null, tier, effort, source: 'account-default' };
   }
 
   if (spec.app === 'vibe') {
-    return { model: null, tier, source: 'vibe-cli-default' };
+    const models = vibeCatalog ?? readVibeCatalog();
+    const resolved = resolveVibeFromCatalog(models, tier);
+    return {
+      model: resolved,
+      tier,
+      effort,
+      source: resolved ? 'vibe-catalog-cache' : 'vibe-cli-default',
+    };
   }
 
   if (spec.app === 'mcode') {
+    const models = minimaxCatalog ?? readMinimaxCatalog();
+    const resolved = resolveMinimaxFromCatalog(models, tier);
     return {
-      model: tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4',
+      model: resolved || (tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4'),
       tier,
-      source: 'mcode-tier-default',
+      effort,
+      source: resolved ? 'minimax-config-catalog' : 'mcode-tier-default',
+    };
+  }
+
+  if (spec.app === 'kimi') {
+    const models = kimiCatalog ?? readKimiCatalog();
+    const resolved = resolveKimiFromCatalog(models, tier);
+    return {
+      model: resolved,
+      tier,
+      effort,
+      source: resolved ? 'kimi-config-catalog' : 'account-default',
     };
   }
 
@@ -136,11 +334,12 @@ export function resolveModelForAdapter(spec, requestedTier = 'frontier', { codex
     return {
       model: process.env.EMBER_MODEL || 'meta-llama/ember',
       tier,
+      effort,
       source: process.env.EMBER_MODEL ? 'env' : 'default',
     };
   }
 
-  return { model: null, tier, source: 'account-default' };
+  return { model: null, tier, effort, source: 'account-default' };
 }
 
 export function inferFamilyFromModel(modelSlug, fallbackFamily = 'unknown') {
@@ -152,6 +351,7 @@ export function inferFamilyFromModel(modelSlug, fallbackFamily = 'unknown') {
   if (/^deepseek/.test(s)) return 'deepseek';
   if (/^minimax|minimax\//.test(s)) return 'minimax';
   if (/^mistral|devstral|codestral/.test(s)) return 'mistral';
+  if (/^kimi|moonshot/.test(s)) return 'moonshot';
   if (/ember|llama|meta/.test(s)) return 'meta';
   return fallbackFamily;
 }

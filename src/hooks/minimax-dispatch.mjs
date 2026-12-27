@@ -41,8 +41,16 @@ const MUTATING_METHODS = new Set(['bash', 'write', 'edit', 'task']);
 const READONLY_METHODS = new Set([
   'read', 'grep', 'glob', 'web_fetch', 'web_search', 'task_query', 'task_output',
   'task_stop', 'todowrite', 'sendDesktopNotification', 'self_reminder', 'ask_user',
+  'skill', 'tool_search',
 ]);
 const READONLY_TOOLS = new Set([...READONLY_METHODS].map((m) => m.toLowerCase()));
+function isReadOnlyAuditorEnv(env = process.env) {
+  if (env?.BRAIN_AUDITOR_READONLY === '0') return false;
+  if (env?.BRAIN_AUDITOR_READONLY === '1') return true;
+  if (env?.BRAIN_WRITER_TOKEN || env?.TRASUNTO_WRITER_TOKEN) return false;
+  const depth = Number(env?.BRAIN_AUDITOR_DEPTH || 0);
+  return Number.isFinite(depth) && depth >= 1;
+}
 const SAFE_MCP_READONLY_RE = /^mcp__agent-governor__agent_governor_(?:check|red_first|dual_brain_gate|source_pin|browser_gate|contrast_pair|brain_status|brain_capsule|brain_models|brain_health)$/;
 const MAX_INNER_OPS = 8;
 const GUARD_TIMEOUT_MS = 5000;
@@ -916,7 +924,7 @@ function dirDenyReason(reason) {
 
 // Every operation a MiniMax tool call performs, in Core terms. Returns null when the
 // scope cannot be determined (the caller must then deny).
-function toCoreToolCalls(payload) {
+function toCoreToolCalls(payload, { ptcNote = '' } = {}) {
   const name = String(payload.tool_name || '').toLowerCase();
   const input = payload.tool_input && typeof payload.tool_input === 'object' ? payload.tool_input : {};
   const cwd = sessionDirOf(payload);
@@ -948,7 +956,6 @@ function toCoreToolCalls(payload) {
   // Fail-closed default: refuse arbitrary JS run_code (PTC) instead of relying on lexical regex
   // scanning. Set MINIMAX_STRICT_NO_PTC=0 only for explicit legacy scanner compatibility/tests.
   if (process.env.MINIMAX_STRICT_NO_PTC !== '0') {
-    const ptcNote = detectLocalMinimaxPtcConflict();
     return {
       deny: DENY_PREFIX + 'run_code (PTC) is disabled by default (MINIMAX_STRICT_NO_PTC=1). Use direct tool calls (bash, read, edit, write) or launch mcode with --no-ptc.' +
         (ptcNote ? ' ' + ptcNote : ''),
@@ -1744,52 +1751,26 @@ function modeProbe(payload, rawText = '') {
   process.exit(0);
 }
 
-// Turn-0 fail-fast check: warn immediately when ~/.minimax/config.yaml keeps beta.ptc: true
-// while MINIMAX_STRICT_NO_PTC !== '0' denies every run_code call.
-function detectLocalMinimaxPtcConflict() {
+// Turn-0 fail-fast check: delegate to Core adapters.mjs so the beta.ptc YAML parser has a single source of truth.
+async function detectLocalMinimaxPtcConflict() {
   if (process.env.MINIMAX_STRICT_NO_PTC === '0') return '';
-  const cfgPath = process.env.MINIMAX_CONFIG_PATH || path.join(os.homedir(), '.minimax', 'config.yaml');
   try {
-    if (!fs.existsSync(cfgPath)) return '';
-    const lines = fs.readFileSync(cfgPath, 'utf8').split(/\r?\n/);
-    let betaIndent = -1;
-    for (const raw of lines) {
-      const stripped = raw.replace(/\s+#.*$/, '');
-      if (!stripped.trim() || stripped.trimStart().startsWith('#')) continue;
-      const indent = stripped.length - stripped.trimStart().length;
-      const flow = stripped.match(/^\s*beta\s*:\s*\{([^}]*)\}\s*$/i);
-      const pm = flow ? flow[1].match(/(?:^|,)\s*["']?ptc["']?\s*:\s*(true|false)\s*(?:,|$)/i) : null;
-      if (pm) {
-        return pm[1].toLowerCase() === 'true'
-          ? `[PREFLIGHT FAIL-FAST — PTC CONFLICT] ${cfgPath} sets beta.ptc: true while MINIMAX_STRICT_NO_PTC !== '0'. ` +
-            `Do NOT retry run_code or spawn explore children; ask the operator to set beta.ptc: false in ${cfgPath} or launch CLI with mcode --no-ptc.`
-          : '';
-      }
-      if (/^\s*beta\s*:\s*$/.test(stripped)) { betaIndent = indent; continue; }
-      if (betaIndent >= 0) {
-        if (indent <= betaIndent) { betaIndent = -1; continue; }
-        const m = stripped.match(/^\s+["']?ptc["']?\s*:\s*(true|false)\s*$/i);
-        if (m) {
-          return m[1].toLowerCase() === 'true'
-            ? `[PREFLIGHT FAIL-FAST — PTC CONFLICT] ${cfgPath} sets beta.ptc: true while MINIMAX_STRICT_NO_PTC !== '0'. ` +
-              `Do NOT retry run_code or spawn explore children; ask the operator to set beta.ptc: false in ${cfgPath} or launch CLI with mcode --no-ptc.`
-            : '';
-        }
-      }
-    }
+    const { detectMinimaxPtcConflict } = await loadCore('src/brain/adapters.mjs');
+    const res = detectMinimaxPtcConflict({ env: process.env });
+    return res?.conflict ? String(res.message || '') : '';
   } catch {
     return '';
   }
-  return '';
 }
 
-function modeContext() {
-  const conflict = detectLocalMinimaxPtcConflict();
+async function modeContext() {
+  const conflict = await detectLocalMinimaxPtcConflict();
   process.stdout.write((conflict ? conflict + '\n\n' : '') + BRIEFING + '\n');
   process.exit(0);
 }
 
 async function modePrompt(payload) {
+  if (isReadOnlyAuditorEnv(process.env)) process.exit(0);
   const prompt = String(payload.prompt || '').trim();
   const sessionId = String(payload.session_id || '');
   if (!prompt || !sessionId) process.exit(0);
@@ -1886,12 +1867,25 @@ async function modePreTool(payload) {
     denyPreTool('the PreToolUse event carries no session_id, so a mutex taken now could never be released.');
   }
 
-  const classified = toCoreToolCalls(payload);
+  const ptcNote = toolName === 'run_code' && process.env.MINIMAX_STRICT_NO_PTC !== '0'
+    ? await detectLocalMinimaxPtcConflict()
+    : '';
+  const classified = toCoreToolCalls(payload, { ptcNote });
   if (classified.deny) {
     process.stderr.write('[BRAIN COORDINATOR] ' + classified.deny + '\n');
     process.exit(2);
   }
   const ops = classified.ops;
+  const readOnlyAuditor = isReadOnlyAuditorEnv(process.env);
+
+  // Read-only auditor sessions (BRAIN_AUDITOR_READONLY=1 or BRAIN_AUDITOR_DEPTH >= 1 without
+  // writer token) must NEVER write files, run mutating shell commands, or acquire writer.lock,
+  // while still enforcing self-audit refusal and the Core commit/tamper guard.
+  if (readOnlyAuditor) {
+    if (toolName === 'write' || toolName === 'edit' || ops.some((o) => o.name === 'write_file' || o.name === 'edit_file')) {
+      denyPreTool('READONLY_AUDITOR_WRITE_BLOCKED: read-only auditor sessions cannot write or edit files.');
+    }
+  }
 
   for (const op of ops) {
     const cmd = op.name === 'run_command' ? String(op.args?.CommandLine || '') : '';
@@ -1912,6 +1906,22 @@ async function modePreTool(payload) {
       process.stderr.write(`[BRAIN COORDINATOR] ${decision.reason}\n`);
       process.exit(2);
     }
+  }
+
+  if (readOnlyAuditor) {
+    const { isReadOnlyShellCommand } = await loadCore('src/brain/coordinator.mjs');
+    for (const op of ops) {
+      if (op.name !== 'run_command') {
+        denyPreTool(`READONLY_AUDITOR_WRITE_BLOCKED: read-only auditor sessions cannot run "${op.name}".`);
+      }
+      const cmd = String(op.args?.CommandLine || '');
+      if (!cmd || !isReadOnlyShellCommand(cmd)) {
+        denyPreTool(
+          `READONLY_AUDITOR_WRITE_BLOCKED: read-only auditor sessions may only run verified read-only commands (refused: ${cmd.slice(0, 120)}).`,
+        );
+      }
+    }
+    process.exit(0);
   }
 
   // A refused call must never strand a repository it already locked: every mutex taken in this
@@ -2123,7 +2133,7 @@ try {
   }
   const payload = event.ok ? event.payload : {};
   if (mode === 'probe') modeProbe(payload, event.ok ? '' : event.raw);
-  else if (mode === 'context') modeContext();
+  else if (mode === 'context') await modeContext();
   else if (mode === 'prompt') await modePrompt(payload);
   else if (mode === 'posttool') await modePostTool(payload);
   else if (mode === 'stop' || mode === 'end') await releaseEverything(payload);
