@@ -51,6 +51,7 @@ import {
 } from './symmetric.mjs';
 import { executeRelay } from './relay.mjs';
 import { appendTaskEvent } from './task-ledger.mjs';
+import { buildEmpiricalLeaderboard } from './via-negativa.mjs';
 
 // The family of the session that invoked this CLI. A MiniMax Code session exports its own app
 // markers into every tool call it runs, so an audit that fails over to MiniMax from a MiniMax
@@ -109,7 +110,7 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json', 'all-repos']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
@@ -259,7 +260,7 @@ function printBrainHelp() {
       '',
       'Actions:',
       '  status | capsule | context | audit | council | arbitrate | resume | lock-status | recover',
-      '  models | route | health | policy | use-executor | join | classify | conformance | doctor | commitments | budget | radar | relay | deviations',
+      '  models | route | health | policy | use-executor | join | classify | leaderboard | conformance | doctor | commitments | budget | radar | relay | deviations',
       '  host-state | index',
       '',
       'No-op flags (never invoke an adapter, never run an audit):',
@@ -318,6 +319,24 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const promptFlag = stringFlag(flags, 'prompt') || positional.join(' ');
     const result = classifyTaskTier({ prompt: promptFlag, repoRoot: repoFlag });
     console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (action === 'leaderboard') {
+    const repoFlag = stringFlag(flags, 'repo');
+    const domainFilter = stringFlag(flags, 'domain') || '';
+    const halfLifeRaw = stringFlag(flags, 'half-life');
+    const halfLifeDays = halfLifeRaw ? Number(halfLifeRaw) : undefined;
+    if (halfLifeDays !== undefined && (!Number.isFinite(halfLifeDays) || halfLifeDays <= 0)) {
+      throw new Error('INVALID_HALF_LIFE: --half-life must be a positive number of days');
+    }
+    const board = buildEmpiricalLeaderboard({
+      repoRoots: repoFlag ? [repoFlag] : [process.cwd()],
+      allRepos: Boolean(flags['all-repos']),
+      domainFilter,
+      ...(halfLifeDays ? { halfLifeDays } : {}),
+    });
+    console.log(JSON.stringify(board, null, 2));
     return;
   }
 

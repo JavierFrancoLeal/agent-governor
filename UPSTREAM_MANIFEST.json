@@ -67,6 +67,8 @@
         "src/brain/health.mjs",
         "src/brain/models.mjs",
         "src/brain/task-router.mjs",
+        "src/brain/via-negativa.mjs",
+        "src/brain/lock-backend.mjs",
         "src/brain/policy.mjs",
         "src/brain/capsule.mjs",
         "src/brain/adapters.mjs",
@@ -89,8 +91,8 @@
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "e8930553a4bd3010970bfe78d0c67a79c13ab239d37d42c287d65eb914c5f531",
-      "bytes": 328120
+      "sha256": "799291aca3a3c00be11816c0bdb50b768bf09d647f524e96cee6d0e85e509a88",
+      "bytes": 355463
     }
   ]
 }

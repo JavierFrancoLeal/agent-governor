@@ -414,6 +414,20 @@ export function releaseWriter(cwd, token, options = {}) {
         if (err?.code !== 'ESRCH') return false;
       }
     }
+    if (
+      Object.hasOwn(options || {}, 'expectedNodeId') &&
+      (typeof options.expectedNodeId !== 'string' || !options.expectedNodeId.trim() || ticket?.nodeId !== options.expectedNodeId)
+    ) {
+      return false;
+    }
+    if (options?.requireProcessLock === true && ticket?.pidKind !== 'process') {
+      return false;
+    }
+    if (options?.requireNoActiveRefs === true && existsSync(path)) {
+      for (const name of readdirSync(path)) {
+        if (name.startsWith('ref-')) return false;
+      }
+    }
     const notAfter = Number(options?.notAfter || 0);
     if ((notAfter > 0 || options?.requireDeadTicketPid === true) && existsSync(path)) {
       for (const name of readdirSync(path)) {

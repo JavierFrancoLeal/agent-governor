@@ -140,6 +140,7 @@ export function classifyTaskTier({
   let added = Number(addedLines) || 0;
   let deleted = Number(deletedLines) || 0;
 
+  const reasons = [];
   let repoInspectionFailed = false;
   if (files.length === 0 && repoRoot) {
     const inspected = inspectRepoDiffForRouting(repoRoot);
@@ -153,7 +154,6 @@ export function classifyTaskTier({
     }
   }
 
-  const reasons = [];
   let promptTier = null;
   const text = String(prompt || '');
   for (const rule of PROMPT_SIGNAL_RULES) {
