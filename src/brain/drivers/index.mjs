@@ -30,9 +30,17 @@ export function listDrivers() {
   return Object.values(DRIVER_REGISTRY);
 }
 
-function defaultExecVersion(bin, versionArgs = ['--version']) {
+function defaultExecVersion(bin, versionArgs = ['--version'], homeDir = os.homedir()) {
   try {
-    const res = spawnSync(bin, versionArgs, {
+    let resolvedBin = bin;
+    const kimiLocal = bin === 'kimi' ? path.join(homeDir, '.kimi-code', 'bin', 'kimi') : '';
+    const localBinPath = path.join(homeDir, '.local', 'bin', bin);
+    if (kimiLocal && fs.existsSync(kimiLocal)) {
+      resolvedBin = kimiLocal;
+    } else if (fs.existsSync(localBinPath)) {
+      resolvedBin = localBinPath;
+    }
+    const res = spawnSync(resolvedBin, versionArgs, {
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -72,7 +80,7 @@ export function probeAllDrivers({
   const nextVersions = { ...baseline };
 
   for (const driver of listDrivers()) {
-    const probed = execVersion(driver.bin, driver.versionArgs);
+    const probed = execVersion(driver.bin, driver.versionArgs, homeDir);
     const prevVersion = typeof baseline[driver.id] === 'string' ? baseline[driver.id] : null;
     const versionChanged = Boolean(probed.installed && prevVersion && probed.version && prevVersion !== probed.version);
     let invariantIssues = [];

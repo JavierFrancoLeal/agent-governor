@@ -201,27 +201,91 @@ export function resolveVibeFromCatalog(models, tier = 'frontier') {
   return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || sortPreferConcrete(list)[0].id;
 }
 
-// Parse Kimi local config.json if present (supports array of model strings or objects).
-export function readKimiCatalog(configPath = process.env.KIMI_CONFIG_PATH || KIMI_CONFIG_PATH) {
-  if (!existsSync(configPath)) return [];
-  try {
-    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
-    const raw = Array.isArray(parsed?.models) ? parsed.models : [];
-    return raw
-      .map((m) => (typeof m === 'string' ? { id: m } : m && typeof m === 'object' && m.id ? { id: String(m.id) } : null))
-      .filter(Boolean);
-  } catch {
-    return [];
+// Parse Kimi Code config.toml ($HOME/.kimi-code/config.toml) or legacy config.json.
+export function readKimiCatalog(configPath = process.env.KIMI_CONFIG_PATH || '') {
+  const explicit = String(configPath || '').trim();
+  const candidates = explicit
+    ? [explicit]
+    : [join(homedir(), '.kimi-code', 'config.toml'), KIMI_CONFIG_PATH];
+
+  for (const filePath of candidates) {
+    if (!filePath || !existsSync(filePath)) continue;
+    let text = '';
+    try {
+      text = readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const trimmed = text.trim();
+    if (!trimmed) continue;
+    // Try JSON first when content starts with '{' or path ends with '.json'
+    if (trimmed.startsWith('{') || filePath.endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const raw = Array.isArray(parsed?.models) ? parsed.models : [];
+        const jsonModels = raw
+          .map((m) => (typeof m === 'string' ? { id: m } : m && typeof m === 'object' && m.id ? { id: String(m.id) } : null))
+          .filter(Boolean);
+        if (jsonModels.length > 0) return jsonModels;
+      } catch {
+        // fall through to TOML parser
+      }
+    }
+    // Parse TOML `[models."<id>"]` sections (allowing trailing inline comments)
+    const models = [];
+    let current = null;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const sec = /^\[models\."([^"]+)"\](?:\s+#.*)?$/.exec(line);
+      if (sec) {
+        if (current) models.push(current);
+        current = {
+          id: sec[1],
+          displayName: '',
+          retiring: /kimi-for-coding/i.test(sec[1]),
+          highCost: /highspeed/i.test(sec[1]),
+        };
+        continue;
+      }
+      if (/^\[/.test(line)) {
+        if (current) {
+          models.push(current);
+          current = null;
+        }
+        continue;
+      }
+      if (current) {
+        const dn = /^display_name\s*=\s*"([^"]*)"/.exec(line);
+        if (dn) {
+          current.displayName = dn[1];
+          current.retiring = current.retiring || /retiring|deprecated/i.test(dn[1]);
+          current.highCost = current.highCost || /\b2x\b|highspeed/i.test(dn[1]);
+        }
+      }
+    }
+    if (current) models.push(current);
+    if (models.length > 0) return models;
   }
+  return [];
 }
 
 export function resolveKimiFromCatalog(models, tier = 'frontier') {
-  const list = (models || []).filter((m) => m && m.id).map((m) => m.id);
-  if (list.length === 0) return null;
+  const all = (models || []).filter((m) => m && m.id);
+  if (all.length === 0) return null;
+  const isRetiring = (m) => Boolean(m.retiring) || /kimi-for-coding/i.test(m.id);
+  const isHighCost = (m) => Boolean(m.highCost) || /highspeed/i.test(m.id);
+  const active = all.filter((m) => !isRetiring(m) && !isHighCost(m));
+  const pool = active.length > 0 ? active : all.filter((m) => !isRetiring(m));
+  const list = (pool.length > 0 ? pool : all).map((m) => m.id);
   const pick = (re) => list.filter((id) => re.test(id)).sort(compareVersionsDesc)[0] || null;
   if (tier === 'reflex') return pick(/flash|mini|lite|turbo/i) || list[0];
-  if (tier === 'standard') return pick(/instruct|chat|k2(?!.*thinking)/i) || list[0];
-  return pick(/thinking|pro|max|reason/i) || list.sort(compareVersionsDesc)[0];
+  if (tier === 'standard') {
+    const nonFlashNonPro = list.filter((id) => !/flash|mini|lite|turbo|pro|max|thinking|reason|for-coding/i.test(id));
+    if (nonFlashNonPro.length > 0) return nonFlashNonPro.sort(compareVersionsDesc)[0];
+    return pick(/instruct|chat|k[23](?!.*(?:thinking|pro|flash))/i) || list[0];
+  }
+  return pick(/pro|thinking|max|reason/i) || [...list].sort(compareVersionsDesc)[0];
 }
 
 export function normalizeTier(tierOrAlias = 'frontier') {

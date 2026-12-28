@@ -18,6 +18,7 @@ export const ADAPTER_CAPABILITIES = Object.freeze({
   claude: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 0, timeoutSec: 600 }),
   vibe: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: true, supportsDiffReview: false, maxTurns: 10, timeoutSec: 90 }),
   mcode: Object.freeze({ supportsNoPtc: true, supportsStructuredJson: true, supportsFileRead: true, supportsDiffReview: true, maxTurns: 0, timeoutSec: 600 }),
+  kimi: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: false, supportsDiffReview: true, maxTurns: 0, timeoutSec: 240 }),
   ember: Object.freeze({ supportsNoPtc: false, supportsStructuredJson: false, supportsFileRead: false, supportsDiffReview: false, maxTurns: 1, timeoutSec: 120 }),
 });
 
@@ -115,28 +116,36 @@ function collectRepoDiffForMinimax(root, maxBytes = 120_000) {
   const untrackedFiles = untrackedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const chunks = diff ? [diff] : [];
   let used = diff.length;
+  let truncatedBySkip = false;
   for (const rel of untrackedFiles) {
-    if (used >= maxBytes) break;
+    if (used >= maxBytes) {
+      truncatedBySkip = true;
+      break;
+    }
     const abs = join(root, rel);
     try {
       const st = lstatSync(abs);
       // Never follow untracked symlinks (P1-2 exfiltration guard) or read huge files into memory.
-      if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes * 2) continue;
+      if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes * 2) {
+        truncatedBySkip = true;
+        continue;
+      }
       const content = readFileSync(abs, 'utf8');
       const header = `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n`;
       const room = Math.max(0, maxBytes - used - header.length);
       const added = content.split(/\r?\n/).map((l) => `+${l}`).join('\n');
+      if (added.length > room) truncatedBySkip = true;
       const slice = added.length > room ? added.slice(0, room) + '\n+... [file truncated]' : added;
       const block = header + slice + '\n';
       chunks.push(block);
       used += block.length;
     } catch {
-      // skip unreadable or binary untracked files
+      truncatedBySkip = true;
     }
   }
   const combined = chunks.join('');
-  const truncated = combined.length > maxBytes;
-  const body = truncated ? combined.slice(0, maxBytes) + '\n... [diff truncated]\n' : combined;
+  const truncated = truncatedBySkip || combined.length > maxBytes;
+  const body = combined.length > maxBytes ? combined.slice(0, maxBytes) + '\n... [diff truncated]\n' : combined;
   return { status, diff: body, truncated, untrackedCount: untrackedFiles.length };
 }
 
@@ -185,8 +194,13 @@ export function buildMinimaxDiffReviewPrompt({ root, status = '', diff = '', pro
 }
 
 function localBin(name) {
-  const local = join(homedir(), '.local', 'bin', name);
-  if (existsSync(local)) return local;
+  const candidates = [
+    ...(name === 'kimi' ? [join(homedir(), '.kimi-code', 'bin', 'kimi')] : []),
+    join(homedir(), '.local', 'bin', name),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
   const res = spawnSync('which', [name], { encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : '';
 }
@@ -899,16 +913,66 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     }
   }
 
-  if (spec.app === 'kimi' || spec.app === 'generic-cli') {
-    const binName = spec.bin || (spec.app === 'kimi' ? 'kimi' : '');
-    const bin = binName ? localBin(binName) : '';
-    if (!bin) throw new Error(`${spec.app} binary not found (${binName || 'unspecified'})`);
+  if (spec.app === 'kimi') {
+    const bin = localBin(spec.bin || 'kimi');
+    if (!bin) throw new Error('kimi binary not found');
     const customArgs = Array.isArray(spec.args) ? spec.args.map(String) : [];
-    const args = customArgs.length > 0
-      ? [...customArgs]
-      : spec.app === 'kimi'
-        ? ['--print', ...(resolved.model ? ['--model', resolved.model] : [])]
-        : [];
+    const modelArgs = resolved.model ? ['-m', resolved.model] : [];
+    if (mode === 'execute') {
+      const args = customArgs.length > 0 ? [...customArgs] : ['-p', '--stdin', '--yolo', '--output-format', 'text', ...modelArgs];
+      return runSubprocess(bin, args, {
+        cwd: root,
+        input: String(prompt || ''),
+        timeoutMs: 240_000,
+        env: {
+          DUAL_BRAIN_ORIGIN: 'kimi',
+          ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
+        },
+      });
+    }
+    // Non-execute audit & blind council run inside an isolated empty temp cwd without
+    // `--yolo`/`--auto` (interactive approvals fail closed in headless mode, and customArgs
+    // are intentionally ignored here so `--yolo` cannot be injected in audit/council mode).
+    const siloDir = mkdtempSync(join(tmpdir(), mode === 'council' ? 'ag-kimi-council-' : 'ag-kimi-audit-'));
+    try {
+      let kimiInput = String(prompt || '');
+      if (mode === 'audit') {
+        const { status, diff, truncated } = collectRepoDiffForMinimax(root);
+        if (truncated) {
+          const err = new Error('KIMI_DIFF_TRUNCATED: unified diff was incomplete or exceeded silo limit (120KB); refusing incomplete audit');
+          err.errorClass = 'UNSUPPORTED_REQUEST';
+          err.failoverEligible = true;
+          err.notProviderFailure = true;
+          throw err;
+        }
+        kimiInput = [
+          '[CLEAN-ROOM SILO: Pure diff audit. Do NOT call any tools, shell commands, or file reads — this workspace is an isolated empty directory. Review ONLY the complete unified diff embedded verbatim below, report concrete file:line findings, and end with VERDICT: PASS or VERDICT: REJECT.]',
+          '',
+          kimiInput,
+          ...(status ? ['', `Git status:\n${status}`] : []),
+          ...(diff.trim() ? ['', 'Unified diff:', '```diff', diff, '```'] : []),
+        ].join('\n');
+      }
+      const args = ['-p', '--stdin', '--output-format', 'text', ...modelArgs];
+      return await runSubprocess(bin, args, {
+        cwd: siloDir,
+        input: kimiInput,
+        timeoutMs: 240_000,
+        env: {
+          DUAL_BRAIN_ORIGIN: 'kimi',
+          BRAIN_AUDITOR_READONLY: '1',
+        },
+      });
+    } finally {
+      try { rmSync(siloDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  if (spec.app === 'generic-cli') {
+    const binName = spec.bin || '';
+    const bin = binName ? localBin(binName) : '';
+    if (!bin) throw new Error(`generic-cli binary not found (${binName || 'unspecified'})`);
+    const args = Array.isArray(spec.args) ? spec.args.map(String) : [];
     return runSubprocess(bin, args, {
       cwd: root,
       input: prompt,
