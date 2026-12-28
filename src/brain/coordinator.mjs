@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -16,7 +18,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 function git(cwd, ...args) {
@@ -29,46 +31,136 @@ function sleepSync(ms) {
 }
 
 // Short-lived control spin-lock to serialize writer.lock ticket+ref transitions atomically.
+// Uses POSIX linkSync(tmpWithPid, ctl) so the lock and its owner PID are published in a single
+// atomic syscall (zero window between lock creation and PID publication).
 function withControlLock(dir, fn) {
   const ctl = join(dir, 'writer.lock.ctl');
-  const pidFile = join(ctl, 'pid');
   const deadline = Date.now() + 2000;
   let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      mkdirSync(ctl, { mode: 0o700 });
-      try { writeFileSync(pidFile, String(process.pid), { mode: 0o600, flag: 'wx' }); } catch {}
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+  const tmp = `${ctl}.tmp-${randomUUID()}`;
+  writeFileSync(tmp, String(process.pid), { mode: 0o600, flag: 'wx' });
+  try {
+    while (Date.now() < deadline) {
       try {
-        if (Date.now() - statSync(ctl).mtimeMs > 5000) {
-          let alive = false;
-          try {
-            const holderPid = Number(readFileSync(pidFile, 'utf8').trim());
-            if (holderPid > 0) {
-              process.kill(holderPid, 0);
-              alive = true;
+        linkSync(tmp, ctl);
+        acquired = true;
+        break;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        try {
+          const st = lstatSync(ctl);
+          if (Date.now() - st.mtimeMs > 5000) {
+            // Serialize stale ctl reaping via atomic linkSync(tmp, reapLock).
+            // Never auto-unlink reapLock from another process: that would create a second-order
+            // TOCTOU race. Only the reapLock owner unlinks it in finally (fail-closed on SIGKILL).
+            const reapLock = `${ctl}.reap`;
+            let gotReap = false;
+            try {
+              linkSync(tmp, reapLock);
+              gotReap = true;
+            } catch {}
+            if (gotReap) {
+              try {
+                const curSt = lstatSync(ctl);
+                // Legacy directory-based writer.lock.ctl is left fail-closed here (never renamed
+                // automatically, avoiding races with pre-upgrade holders); operator recovery via
+                // brain recover --writers-stopped cleans abandoned control locks explicitly.
+                if (Date.now() - curSt.mtimeMs > 5000 && curSt.isFile()) {
+                  let rawPid = null;
+                  try {
+                    rawPid = readFileSync(ctl, 'utf8').trim();
+                  } catch (err) {
+                    if (err?.code === 'ENOENT') continue;
+                    continue;
+                  }
+                  const holderPid = Number(rawPid);
+                  if (!Number.isSafeInteger(holderPid) || holderPid < 1 || isPidDead(holderPid)) {
+                    // Re-verify inode matches curSt so we never unlink a newly acquired ctl.
+                    try {
+                      if (lstatSync(ctl).ino === curSt.ino) unlinkSync(ctl);
+                    } catch {}
+                    continue;
+                  }
+                }
+              } finally {
+                try { unlinkSync(reapLock); } catch {}
+              }
             }
-          } catch {}
-          if (!alive) {
-            try { unlinkSync(pidFile); } catch {}
-            rmdirSync(ctl);
-            continue;
           }
-        }
-      } catch {}
-      sleepSync(8);
+        } catch {}
+        sleepSync(8);
+      }
     }
+  } finally {
+    try { unlinkSync(tmp); } catch {}
   }
   if (!acquired) throw Error('Timed out waiting for writer lock control mutex');
   try {
     return fn();
   } finally {
-    try { unlinkSync(pidFile); } catch {}
-    try { rmdirSync(ctl); } catch {}
+    try { unlinkSync(ctl); } catch {}
   }
+}
+
+// Operator-only escape hatch invoked by `brain recover <token> --writers-stopped` (or
+// `brain recover --control-lock --writers-stopped` when no writer ticket exists) to unwedge an
+// abandoned control reap lock or control lock left behind by a SIGKILLed process.
+// When expectedToken is provided, validates writer.lock/<token> and dead ticket PID BEFORE
+// touching any control lock file. Always checks age (>10s) and inode stability before unlinking.
+export function recoverControlLock(cwd, expectedToken, { allowNoTicket = false } = {}) {
+  const { dir } = project(cwd);
+  if (!allowNoTicket) {
+    if (!expectedToken || typeof expectedToken !== 'string' || /[/\\]/.test(expectedToken) || expectedToken === '.' || expectedToken === '..') {
+      return false;
+    }
+    const ticketPath = join(dir, 'writer.lock', expectedToken);
+    try {
+      const tst = lstatSync(ticketPath);
+      if (!tst.isFile()) return false;
+      const ticket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+      if (!isPidDead(ticket?.pid)) return false;
+    } catch {
+      return false;
+    }
+  }
+  const ctl = join(dir, 'writer.lock.ctl');
+  const reapLock = `${ctl}.reap`;
+  let removed = 0;
+  try {
+    const rst = lstatSync(reapLock);
+    if (rst.isFile() && Date.now() - rst.mtimeMs > 10000) {
+      const rpid = Number(readFileSync(reapLock, 'utf8').trim());
+      if ((!Number.isSafeInteger(rpid) || rpid < 1 || isPidDead(rpid)) && lstatSync(reapLock).ino === rst.ino) {
+        unlinkSync(reapLock);
+        removed += 1;
+      }
+    }
+  } catch {}
+  let hadFileCtl = false;
+  try {
+    const cst = lstatSync(ctl);
+    if (cst.isDirectory() && Date.now() - cst.mtimeMs > 10000) {
+      let holderPid = NaN;
+      try { holderPid = Number(readFileSync(join(ctl, 'pid'), 'utf8').trim()); } catch {}
+      if (!Number.isSafeInteger(holderPid) || holderPid < 1 || isPidDead(holderPid)) {
+        try { unlinkSync(join(ctl, 'pid')); } catch {}
+        try { rmdirSync(ctl); removed += 1; } catch {}
+      }
+    } else if (cst.isFile() && Date.now() - cst.mtimeMs > 10000) {
+      let holderPid = NaN;
+      try { holderPid = Number(readFileSync(ctl, 'utf8').trim()); } catch {}
+      if (!Number.isSafeInteger(holderPid) || holderPid < 1 || isPidDead(holderPid)) {
+        hadFileCtl = true;
+      }
+    }
+  } catch {}
+  if (hadFileCtl) {
+    // Drive serialized stale file-based writer.lock.ctl reaping through withControlLock so any
+    // caller of recoverControlLock clears abandoned file-based control locks safely without TOCTOU.
+    try { withControlLock(dir, () => {}); } catch {}
+    if (!existsSync(ctl)) removed += 1;
+  }
+  return removed > 0;
 }
 
 export function project(cwd) {
@@ -136,7 +228,114 @@ function nextWriterEpoch(dir) {
   return next;
 }
 
+const DEFAULT_STALE_LOCK_GRACE_MS = 10 * 60 * 1000;
+
+function staleLockGraceMs() {
+  const raw = Number(process.env.BRAIN_LOCK_STALE_GRACE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_STALE_LOCK_GRACE_MS;
+}
+
+function isPidDead(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+// Deterministic stale-lock auto-reclaim (called strictly inside withControlLock):
+// Preserves I4 (a delegated child command may outlive a dead host):
+//   - Auto-reclaims ONLY when refs.length === 0 (zero in-flight authorized tool calls),
+//     ticket.pidKind === 'host', ticket.pid is verifiably dead (ESRCH), and idle >= grace window.
+//   - Never auto-reclaims any lock with active step refs (refs.length > 0), legacy locks,
+//     live PIDs, symlinks, corrupt JSON, unknown entries, or if lock-reclaims.jsonl append fails
+//     (in which case the atomic rename is rolled back).
+function tryAutoReclaimStaleLock(dir, lockPath, reclaimedBy) {
+  if (process.env.BRAIN_LOCK_AUTO_RECLAIM === '0') return false;
+  try {
+    if (!lstatSync(lockPath).isDirectory()) return false;
+    const names = readdirSync(lockPath);
+    const tickets = [];
+    const refs = [];
+    for (const name of names) {
+      if (name.startsWith('ref-')) refs.push(name);
+      else if (/^[a-f0-9-]{32,64}$/.test(name)) tickets.push(name);
+      else return false;
+    }
+    if (tickets.length !== 1) return false;
+    // I4: active step refs represent authorized tool calls whose delegated child processes may
+    // outlive a dead host; never auto-reclaim a lock while any step ref exists.
+    if (refs.length > 0) return false;
+
+    const ticketName = tickets[0];
+    const ticketPath = join(lockPath, ticketName);
+    const ticketStat = lstatSync(ticketPath);
+    if (!ticketStat.isFile()) return false;
+    const ticket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+    const hostPid = Number.isSafeInteger(ticket?.hostPid) && ticket.hostPid > 1 ? ticket.hostPid : ticket?.pid;
+    if (!ticket || typeof ticket !== 'object' || ticket.pidKind !== 'host' || !isPidDead(hostPid)) return false;
+
+    let latestActivityMs = ticketStat.mtimeMs;
+    const createdMs = Date.parse(ticket.createdAt);
+    if (Number.isFinite(createdMs) && createdMs > latestActivityMs) {
+      latestActivityMs = createdMs;
+    }
+
+    const now = Date.now();
+    const graceMs = staleLockGraceMs();
+    if (!Number.isFinite(latestActivityMs) || now - latestActivityMs < graceMs) return false;
+
+    // Atomically move writer.lock aside FIRST so a partial cleanup can never wedge
+    // writer.lock. If appendFileSync throws, roll back the rename and fail closed.
+    const retiredPath = join(dir, `writer.lock.reclaimed-${randomUUID()}`);
+    renameSync(lockPath, retiredPath);
+
+    const entry = {
+      at: new Date(now).toISOString(),
+      reclaimedToken: ticketName,
+      deadOwner: ticket.owner ?? null,
+      deadSessionId: ticket.sessionId ?? null,
+      deadPid: hostPid,
+      refCount: 0,
+      idleMs: now - latestActivityMs,
+      graceMs,
+      reclaimedBy,
+    };
+    try {
+      appendFileSync(join(dir, 'lock-reclaims.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 });
+    } catch {
+      try { renameSync(retiredPath, lockPath); } catch {}
+      return false;
+    }
+
+    try {
+      try { unlinkSync(join(retiredPath, ticketName)); } catch {}
+      try { rmdirSync(retiredPath); } catch {}
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeFileAtomic(filePath, content) {
+  // Stage temp file in parent coordDir (same filesystem, outside writer.lock) so a SIGKILL
+  // before renameSync can never leave a phantom ref-* entry inside writer.lock.
+  const tmp = join(dirname(dirname(filePath)), `.ref-tmp-${randomUUID()}`);
+  try {
+    writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
 // Never reclaim a lock on PID alone: the delegated child may outlive the desktop.
+// Only auto-reclaims if refs.length === 0, pidKind === 'host', hostPid is verifiably
+// dead (ESRCH), and idle beyond the grace window.
 export function acquireWriter(cwd, owner, token = randomUUID(), meta = {}) {
   const { dir, gitDir } = project(cwd);
   const path = join(dir, 'writer.lock');
@@ -146,100 +345,260 @@ export function acquireWriter(cwd, owner, token = randomUUID(), meta = {}) {
     try {
       mkdirSync(path, { mode: 0o700 });
     } catch (error) {
-      if (error.code === 'EEXIST') throw Error('Another writer holds ' + path);
-      throw error;
+      if (error.code === 'EEXIST') {
+        if (tryAutoReclaimStaleLock(dir, path, { owner, pid: process.pid })) {
+          mkdirSync(path, { mode: 0o700 });
+        } else {
+          throw Error('Another writer holds ' + path);
+        }
+      } else {
+        throw error;
+      }
     }
     let writerEpoch = 0;
     try {
       writerEpoch = nextWriterEpoch(dir);
-      const record = { ...meta, owner, pid: process.pid, writerEpoch, createdAt: new Date().toISOString() };
+      const record = { ...meta, owner, pid: process.pid, pidKind: 'process', writerEpoch, createdAt: new Date().toISOString() };
       writeFileSync(join(path, token), JSON.stringify(record), { mode: 0o600, flag: 'wx' });
     } catch (error) {
       try { rmdirSync(path); } catch {}
       throw error;
     }
-    return Object.assign(() => releaseWriter(cwd, token), { token, writerEpoch });
+    let released = false;
+    return Object.assign(
+      () => {
+        if (released) return false;
+        const ok = releaseWriter(cwd, token, { expectedEpoch: writerEpoch });
+        released = true;
+        return ok;
+      },
+      { token, writerEpoch },
+    );
   });
 }
 
-export function releaseWriter(cwd, token) {
+export function releaseWriter(cwd, token, options = {}) {
   if (!/^[a-f0-9-]{32,64}$/.test(token)) throw Error('Invalid lock token');
   const { dir } = project(cwd);
   const path = join(dir, 'writer.lock');
   return withControlLock(dir, () => {
+    const ticketPath = join(path, token);
+    if (!existsSync(ticketPath)) return false;
+    let ticket = null;
     try {
-      unlinkSync(join(path, token));
+      ticket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+    } catch {
+      return false;
+    }
+    const hasExpectedEpoch = options && Object.prototype.hasOwnProperty.call(options, 'expectedEpoch');
+    const ticketEpoch = Number.isSafeInteger(ticket?.writerEpoch) && ticket.writerEpoch > 0 ? ticket.writerEpoch : 0;
+    // Any ticket carrying a positive writerEpoch requires matching expectedEpoch (or explicit force)
+    // so a stale deterministic session token cannot release a subsequent acquisition.
+    if (ticketEpoch > 0 && !hasExpectedEpoch && options?.force !== true) return false;
+    if (hasExpectedEpoch) {
+      const expectedEpoch = Number(options.expectedEpoch);
+      if (ticketEpoch !== expectedEpoch) return false;
+    }
+    // Refuse cross-process release unless explicitly authorized by operator dead-PID recovery
+    // (brain recover --writers-stopped) or force: true, preventing another session from releasing
+    // an active lock via lockStatus().token + expectedEpoch even when a hook child PID has exited.
+    if (ticket?.pid !== process.pid && options?.force !== true && options?.requireDeadTicketPid !== true) {
+      return false;
+    }
+    if (options?.requireDeadTicketPid === true) {
+      if (!Number.isSafeInteger(ticket?.pid) || ticket.pid <= 1) return false;
+      try {
+        process.kill(ticket.pid, 0);
+        return false;
+      } catch (err) {
+        if (err?.code !== 'ESRCH') return false;
+      }
+    }
+    const notAfter = Number(options?.notAfter || 0);
+    if ((notAfter > 0 || options?.requireDeadTicketPid === true) && existsSync(path)) {
+      for (const name of readdirSync(path)) {
+        if (!name.startsWith('ref-')) continue;
+        const rp = join(path, name);
+        if (notAfter > 0) {
+          try {
+            const st = statSync(rp);
+            if (Math.max(st.mtimeMs, st.ctimeMs) >= notAfter) return false;
+          } catch {}
+        }
+        try {
+          const ref = JSON.parse(readFileSync(rp, 'utf8'));
+          if (notAfter > 0 && Number(ref?.at) >= notAfter) return false;
+          if (options?.requireDeadTicketPid === true && Number.isSafeInteger(ref?.pid) && ref.pid > 1 && !isPidDead(ref.pid)) {
+            return false;
+          }
+          if (Array.isArray(ref?.leases)) {
+            for (const l of ref.leases) {
+              if (!l || typeof l !== 'object') continue;
+              if (notAfter > 0 && Number(l.at) >= notAfter) return false;
+              if (options?.requireDeadTicketPid === true && Number.isSafeInteger(l.pid) && l.pid > 1 && !isPidDead(l.pid)) {
+                return false;
+              }
+            }
+          }
+        } catch {
+          // Operator-attested --writers-stopped recovery stays the escape hatch for corrupt/unreadable refs.
+          continue;
+        }
+      }
+    }
+    // Retire the entire lock directory atomically via renameSync inside withControlLock so a
+    // non-file residue or failure never leaves writer.lock in a half-deleted state without a ticket.
+    const retiredPath = join(dir, `writer.lock.released-${randomUUID()}`);
+    try {
+      renameSync(path, retiredPath);
     } catch (error) {
       if (error.code === 'ENOENT') return false;
       throw error;
     }
     try {
-      for (const name of readdirSync(path)) {
-        if (name.startsWith('ref-')) {
-          try { unlinkSync(join(path, name)); } catch {}
-        }
+      for (const name of readdirSync(retiredPath)) {
+        try { unlinkSync(join(retiredPath, name)); } catch {}
       }
-      rmdirSync(path);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+      rmdirSync(retiredPath);
+    } catch {}
     return true;
   });
 }
 
 // Reentrant per-(owner, sessionId) writer lock serialized via control mutex:
 // supports parallel tool calls within the same root session while strictly denying any other session or app.
-export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, stepId = 'turn' }) {
+export function acquireSessionWriter(cwd, { owner, app = 'unknown', sessionId, stepId = 'turn', holderPid, pidKind } = {}) {
   if (!owner || !sessionId) throw Error('Missing owner or sessionId for session writer lock');
   const { dir, gitDir } = project(cwd);
   const lockPath = join(dir, 'writer.lock');
   const token = sessionTokenFor(owner, sessionId);
   const ticketPath = join(lockPath, token);
   const refPath = join(lockPath, refFileFor(stepId));
+  // Short-lived hooks (e.g. PreToolUse) keep pid: process.pid so manual `brain recover` works
+  // even while the desktop/host process stays alive, and record the verified long-lived host PID
+  // separately in `hostPid` (with pidKind: 'host') for stale-lock auto-reclaim liveness checks.
+  const validHolder = holderPid !== undefined && Number.isSafeInteger(holderPid) && holderPid > 1;
+  const recordedPid = process.pid;
+  const recordedHostPid = pidKind === 'host' && validHolder ? holderPid : null;
+  const recordedPidKind = recordedHostPid !== null ? 'host' : 'process';
 
   return withControlLock(dir, () => {
     assertNoLegacyWriterLock(gitDir);
-    if (!existsSync(lockPath)) {
-      mkdirSync(lockPath, { mode: 0o700 });
-      let writerEpoch = 0;
-      try {
-        writerEpoch = nextWriterEpoch(dir);
-        const record = {
-          owner,
-          app,
-          sessionId,
-          pid: process.pid,
-          writerEpoch,
-          createdAt: new Date().toISOString(),
-        };
-        writeFileSync(ticketPath, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
-        writeFileSync(refPath, JSON.stringify({ stepId: String(stepId), pid: process.pid, at: Date.now() }), {
-          mode: 0o600,
-          flag: 'w',
-        });
-      } catch (error) {
-        try { unlinkSync(refPath); } catch {}
-        try { unlinkSync(ticketPath); } catch {}
-        try { rmdirSync(lockPath); } catch {}
-        throw error;
+    if (existsSync(lockPath)) {
+      if (existsSync(ticketPath)) {
+        const parsed = JSON.parse(readFileSync(ticketPath, 'utf8'));
+        if (parsed.owner === owner && parsed.sessionId === sessionId) {
+          const leaseId = randomUUID();
+          const now = Date.now();
+          const newLease = { id: leaseId, pid: recordedPid, pidKind: recordedPidKind, at: now };
+          let prevLeases = [];
+          if (existsSync(refPath)) {
+            try {
+              const prev = JSON.parse(readFileSync(refPath, 'utf8'));
+              if (Array.isArray(prev?.leases) && prev.leases.length > 0) {
+                prevLeases = prev.leases.map((item) =>
+                  typeof item === 'string'
+                    ? { id: item, pid: prev.pid ?? null, pidKind: prev.pidKind ?? 'process', at: prev.at ?? now }
+                    : item,
+                );
+              } else {
+                const n = Number.isSafeInteger(prev?.count) && prev.count > 0 ? prev.count : 1;
+                prevLeases = Array.from({ length: n }, () => ({
+                  id: `legacy-${randomUUID()}`,
+                  pid: prev?.pid ?? null,
+                  pidKind: prev?.pidKind ?? 'process',
+                  at: prev?.at ?? now,
+                }));
+              }
+            } catch {
+              prevLeases = [{ id: `legacy-${randomUUID()}`, pid: null, pidKind: 'process', at: now }];
+            }
+          }
+          const nextLeases = [...prevLeases, newLease];
+          // Refresh the ticket's host liveness anchor and activity timestamp BEFORE publishing
+          // the new lease in refPath so an ENOSPC/write failure never strands an unreleased lease.
+          writeFileAtomic(
+            ticketPath,
+            JSON.stringify({
+              ...parsed,
+              ...(recordedHostPid !== null ? { hostPid: recordedHostPid, pidKind: 'host' } : {}),
+              updatedAt: new Date(now).toISOString(),
+            }),
+          );
+          writeFileAtomic(
+            refPath,
+            JSON.stringify({ stepId: String(stepId), pid: recordedPid, pidKind: recordedPidKind, count: nextLeases.length, leases: nextLeases, at: now }),
+          );
+          const currentEpoch = Number.isSafeInteger(parsed.writerEpoch) && parsed.writerEpoch > 0 ? parsed.writerEpoch : 0;
+          let released = false;
+          return Object.assign(
+            () => {
+              if (released) return false;
+              const ok = releaseSessionStep(cwd, owner, sessionId, stepId, { expectedEpoch: currentEpoch, leaseId });
+              released = true;
+              return ok;
+            },
+            {
+              token,
+              writerEpoch: currentEpoch,
+              reentrant: true,
+            },
+          );
+        }
       }
-      return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), { token, writerEpoch, reentrant: false });
+      if (!tryAutoReclaimStaleLock(dir, lockPath, { owner, app, sessionId, pid: recordedPid })) {
+        throw Error('Another writer holds ' + lockPath);
+      }
     }
 
-    if (!existsSync(ticketPath)) throw Error('Another writer holds ' + lockPath);
-    const parsed = JSON.parse(readFileSync(ticketPath, 'utf8'));
-    if (parsed.owner !== owner || parsed.sessionId !== sessionId) {
-      throw Error('Another writer holds ' + lockPath);
+    mkdirSync(lockPath, { mode: 0o700 });
+    let writerEpoch = 0;
+    const leaseId = randomUUID();
+    try {
+      writerEpoch = nextWriterEpoch(dir);
+      const record = {
+        owner,
+        app,
+        sessionId,
+        pid: recordedPid,
+        ...(recordedHostPid !== null ? { hostPid: recordedHostPid } : {}),
+        pidKind: recordedPidKind,
+        writerEpoch,
+        createdAt: new Date().toISOString(),
+      };
+      writeFileSync(ticketPath, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
+      const now = Date.now();
+      writeFileAtomic(
+        refPath,
+        JSON.stringify({
+          stepId: String(stepId),
+          pid: recordedPid,
+          pidKind: recordedPidKind,
+          count: 1,
+          leases: [{ id: leaseId, pid: recordedPid, pidKind: recordedPidKind, at: now }],
+          at: now,
+        }),
+      );
+    } catch (error) {
+      try { unlinkSync(refPath); } catch {}
+      try { unlinkSync(ticketPath); } catch {}
+      try { rmdirSync(lockPath); } catch {}
+      throw error;
     }
-    writeFileSync(refPath, JSON.stringify({ stepId: String(stepId), pid: process.pid, at: Date.now() }), {
-      mode: 0o600,
-      flag: 'w',
-    });
-    return Object.assign(() => releaseSessionStep(cwd, owner, sessionId, stepId), {
-      token,
-      writerEpoch: Number.isSafeInteger(parsed.writerEpoch) ? parsed.writerEpoch : 0,
-      reentrant: true,
-    });
+    let released = false;
+    return Object.assign(
+      () => {
+        if (released) return false;
+        const ok = releaseSessionStep(cwd, owner, sessionId, stepId, { expectedEpoch: writerEpoch, leaseId });
+        released = true;
+        return ok;
+      },
+      {
+        token,
+        writerEpoch,
+        reentrant: false,
+      },
+    );
   });
 }
 
@@ -252,6 +611,16 @@ export function releaseSessionStep(cwd, owner, sessionId, stepId = 'turn', optio
 
   return withControlLock(dir, () => {
     if (!existsSync(ticketPath)) return false;
+    if (options && Object.prototype.hasOwnProperty.call(options, 'expectedEpoch')) {
+      const expectedEpoch = Number(options.expectedEpoch);
+      try {
+        const ticket = JSON.parse(readFileSync(ticketPath, 'utf8'));
+        const ticketEpoch = Number.isSafeInteger(ticket?.writerEpoch) && ticket.writerEpoch > 0 ? ticket.writerEpoch : 0;
+        if (ticketEpoch !== expectedEpoch) return false;
+      } catch {
+        return false;
+      }
+    }
     const refPath = join(lockPath, refFileFor(stepId));
     // A step whose own reference does not exist was never acquired: its hook may still be in flight,
     // so nothing was released for it and the caller must not record it as released.
@@ -261,22 +630,70 @@ export function releaseSessionStep(cwd, owner, sessionId, stepId = 'turn', optio
     const notBefore = Number(options?.notBefore || 0);
     if (notBefore > 0) {
       try {
-        // A reference created in the same millisecond the release started is still in flight: the
-        // filesystem keeps sub-millisecond precision that Date.now() truncates.
-        if (statSync(refPath).mtimeMs >= notBefore) return false;
+        // Check both mtimeMs and ctimeMs: atomic renameSync updates ctimeMs at publication time
+        // even if the temp file was written before notBefore.
+        const st = statSync(refPath);
+        if (Math.max(st.mtimeMs, st.ctimeMs) >= notBefore) return false;
       } catch {
         return false;
       }
+    }
+    let curRef = null;
+    try {
+      curRef = JSON.parse(readFileSync(refPath, 'utf8'));
+    } catch {
+      return false;
+    }
+    if (notBefore > 0) {
+      if (Number.isFinite(curRef?.at) && curRef.at >= notBefore) return false;
+      if (Array.isArray(curRef?.leases) && curRef.leases.some((item) => Number.isFinite(item?.at) && item.at >= notBefore)) return false;
+    }
+    const leaseId = typeof options?.leaseId === 'string' && options.leaseId ? options.leaseId : null;
+    const leaseIdOf = (item) => (typeof item === 'string' ? item : item?.id);
+    if (leaseId) {
+      if (!Array.isArray(curRef?.leases) || !curRef.leases.some((item) => leaseIdOf(item) === leaseId)) return false;
+      const nextLeases = curRef.leases.filter((item) => leaseIdOf(item) !== leaseId);
+      if (nextLeases.length > 0) {
+        const last = nextLeases[nextLeases.length - 1];
+        const nextPid = typeof last === 'object' && last !== null ? (last.pid ?? null) : (curRef.pid ?? null);
+        writeFileAtomic(refPath, JSON.stringify({ ...curRef, pid: nextPid, count: nextLeases.length, leases: nextLeases }));
+        return true;
+      }
+    } else {
+      const curCount = Array.isArray(curRef?.leases)
+        ? curRef.leases.length
+        : Number.isSafeInteger(curRef?.count) && curRef.count > 1
+          ? curRef.count
+          : 1;
+      // Without a leaseId, never guess which lease to drop from a multi-lease ref.
+      if (curCount > 1) return false;
+    }
+    const refName = refFileFor(stepId);
+    const otherRefs = readdirSync(lockPath).filter(f => f.startsWith('ref-') && f !== refName);
+    if (otherRefs.length === 0) {
+      // Retire the entire lock directory atomically in a single renameSync inside withControlLock:
+      // if renameSync fails (e.g. EPERM), both ticketPath and refPath stay intact for retry;
+      // if it succeeds, no half-deleted state (ticket without ref or ref without ticket) can occur.
+      const retiredPath = join(dir, `writer.lock.released-${randomUUID()}`);
+      try {
+        renameSync(lockPath, retiredPath);
+      } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        return false;
+      }
+      try {
+        for (const name of readdirSync(retiredPath)) {
+          try { unlinkSync(join(retiredPath, name)); } catch {}
+        }
+        rmdirSync(retiredPath);
+      } catch {}
+      return true;
     }
     try {
       unlinkSync(refPath);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
-    const remainingRefs = readdirSync(lockPath).filter(f => f.startsWith('ref-'));
-    if (remainingRefs.length > 0) return true;
-    try { unlinkSync(ticketPath); } catch {}
-    try { rmdirSync(lockPath); } catch {}
     return true;
   });
 }

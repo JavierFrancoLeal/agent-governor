@@ -7,6 +7,7 @@ import {
   lockStatus,
   parseDiskLock,
   project,
+  recoverControlLock,
   releaseWriter,
   revision,
   saveCheckpoint,
@@ -108,7 +109,7 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
@@ -1001,6 +1002,22 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
 
   if (action === 'recover') {
+    const recoverStartedAt = Date.now();
+    if (!flags['writers-stopped']) {
+      throw Error('Recovery requires --writers-stopped');
+    }
+    if (flags['control-lock']) {
+      const cleared = recoverControlLock(root, null, { allowNoTicket: true });
+      if (!cleared) {
+        throw Error('No stale control lock recovered (none present, younger than 10s, or holder PID is alive)');
+      }
+      console.log(JSON.stringify({ recoveredControlLock: true, root }));
+      return;
+    }
+    if (!positional[0]) {
+      throw Error('Recovery requires the current ticket (or --control-lock) and --writers-stopped');
+    }
+    recoverControlLock(root, positional[0]);
     const held = lockStatus(root);
     if (!held || positional[0] !== held.token || !flags['writers-stopped']) {
       throw Error('Recovery requires the current ticket and --writers-stopped');
@@ -1011,7 +1028,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     } catch (error) {
       if (error.code !== 'ESRCH') throw error;
     }
-    releaseWriter(root, held.token);
+    const released = releaseWriter(root, held.token, {
+      expectedEpoch: Number.isSafeInteger(held.writerEpoch) && held.writerEpoch > 0 ? held.writerEpoch : 0,
+      requireDeadTicketPid: true,
+      notAfter: recoverStartedAt,
+    });
+    if (!released) throw Error('Writer lock changed during recovery; aborting recover');
     console.log(JSON.stringify({ recovered: held.token, root }));
     return;
   }

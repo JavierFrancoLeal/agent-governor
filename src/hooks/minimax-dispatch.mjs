@@ -44,6 +44,53 @@ const READONLY_METHODS = new Set([
   'skill', 'tool_search',
 ]);
 const READONLY_TOOLS = new Set([...READONLY_METHODS].map((m) => m.toLowerCase()));
+// Resolve the long-lived host process PID (e.g. mcode / MiniMax Desktop) by walking up to 6
+// ancestors and matching ONLY an explicit allowlist of known long-lived harness binaries.
+// Returns null (fail-closed against stale-lock auto-reclaim) if no known host binary is found
+// (preventing one-shot shell or Node wrappers from ever being mistaken for the host).
+function resolveHostPid() {
+  const KNOWN_HOST_BINARIES = new Set(['mcode', 'minimax', 'minimax-code', 'minimax-desktop', 'codex', 'dsh', 'vibe', 'antigravity', 'electron']);
+  let cur = process.ppid;
+  if (!Number.isSafeInteger(cur) || cur <= 1) return null;
+  for (let hop = 0; hop < 6; hop += 1) {
+    try {
+      const res = spawnSync('ps', ['-o', 'ppid=,comm=', '-p', String(cur)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      });
+      if (res.status !== 0 || !res.stdout) return null;
+      const out = res.stdout.trim();
+      const m = /^(\d+)\s+(.+)$/.exec(out);
+      if (!m) return null;
+      const ppid = Number(m[1]);
+      const comm = path.basename(m[2].trim()).replace(/^-/, '').toLowerCase();
+      if (KNOWN_HOST_BINARIES.has(comm)) return cur;
+      if (!Number.isSafeInteger(ppid) || ppid <= 1) return null;
+      cur = ppid;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function processStartTime(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  try {
+    const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    const out = res.status === 0 ? String(res.stdout || '').trim() : '';
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 function isReadOnlyAuditorEnv(env = process.env) {
   if (env?.BRAIN_AUDITOR_READONLY === '0') return false;
   if (env?.BRAIN_AUDITOR_READONLY === '1') return true;
@@ -1675,28 +1722,62 @@ function appendJournal(sessionId, entry) {
 }
 
 function readJournal(sessionId) {
-  let entries;
+  const rawEntries = [];
   try {
-    entries = fs
-      .readFileSync(journalFile(sessionId), 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter((e) => e && e.repo && e.repo.root && e.repo.dir && e.repo.gitDir);
+    const lines = fs.readFileSync(journalFile(sessionId), 'utf8').split('\n').filter(Boolean);
+    for (const line of lines) {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') rawEntries.push(parsed);
+      } catch {}
+    }
   } catch {
     return [];
   }
+  const groupReadyAt = new Map();
+  for (const e of rawEntries) {
+    if (e.groupReady && Number.isFinite(e.readyAt)) groupReadyAt.set(String(e.groupReady), e.readyAt);
+  }
+  const entries = rawEntries.filter((e) => e.repo && e.repo.root && e.repo.dir && e.repo.gitDir);
   // The last entry per key wins: an entry marked released was rolled back by PreToolUse, so it must
   // never be released (or kept) again.
   const last = new Map();
   for (const entry of entries) last.set(String(entry.key || entry.repo.dir), entry);
-  return [...last.values()].filter((e) => e.released !== true);
+  return [...last.values()]
+    .filter((e) => e.released !== true && e.aborted !== true)
+    .map((e) => (e.group && groupReadyAt.has(String(e.group)) ? { ...e, groupReadyAt: groupReadyAt.get(String(e.group)) } : e));
+}
+
+function groupReadyFile(sessionId, group) {
+  return `${journalFile(sessionId)}.ready-${safeId(group)}`;
+}
+
+function appendGroupReady(sessionId, group, readyAt) {
+  try {
+    const file = groupReadyFile(sessionId, group);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, `${JSON.stringify({ groupReady: group, readyAt })}\n`, { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readGroupReadyAt(sessionId, group) {
+  if (!group) return null;
+  try {
+    const file = groupReadyFile(sessionId, group);
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').trim());
+    if (!parsed || String(parsed.groupReady || '') !== String(group) || !Number.isFinite(parsed.readyAt)) {
+      return null;
+    }
+    // Each group has its own dedicated sidecar file, so its mtimeMs/ctimeMs reflects only this
+    // group's publication time without delaying earlier groups in the same session.
+    const st = fs.statSync(file);
+    return Math.max(parsed.readyAt, st.mtimeMs, st.ctimeMs);
+  } catch {
+    return null;
+  }
 }
 
 // The journal is never truncated: a concurrent PreToolUse may register a mutex after a snapshot was
@@ -1787,13 +1868,24 @@ async function modePrompt(payload) {
       source: APP,
       updatedAt: new Date().toISOString(),
     };
-    saveCheckpoint(repo, value, 'minimax.json');
 
-    // Read-modify-write must not race the Core's own saveCheckpoint: hold the session writer lock
-    // (reentrant for this session, exclusive against every other writer) while the checkpoint is
-    // read, merged and written back. A refused lock leaves the checkpoint untouched.
-    const release = acquireSessionWriter(repo.root, { owner: OWNER, app: APP, sessionId, stepId: 'prompt-checkpoint' });
+    const promptKey = `${safeId(sessionId)}:prompt-checkpoint:${crypto.randomUUID()}`;
+    const repoRef = { root: repo.root, dir: repo.dir, gitDir: repo.gitDir };
+    if (!appendJournal(sessionId, { key: promptKey, repo: repoRef, holderProcessPid: process.pid, holderStartTime: processStartTime(process.pid) })) process.exit(0);
+    let release = null;
     try {
+      release = acquireSessionWriter(repo.root, {
+        owner: OWNER,
+        app: APP,
+        sessionId,
+        stepId: promptKey,
+      });
+    } catch {
+      appendJournal(sessionId, { key: promptKey, aborted: true, repo: repoRef });
+      process.exit(0);
+    }
+    try {
+      saveCheckpoint(repo, value, 'minimax.json');
       const handoffPath = path.join(repo.dir, 'handoff.json');
       let owned = !fs.existsSync(handoffPath);
       let previous = {};
@@ -1811,9 +1903,10 @@ async function modePrompt(payload) {
       if (owned) saveCheckpoint(repo, { ...previous, ...value }, 'handoff.json');
     } finally {
       try {
-        release();
+        const released = typeof release === 'function' && release() === true;
+        if (released) appendJournal(sessionId, { key: promptKey, released: true, repo: repoRef });
       } catch {
-        // best-effort release
+        // best-effort release; journal still allows Stop/SessionEnd to retry
       }
     }
   } catch {
@@ -1930,9 +2023,11 @@ async function modePreTool(payload) {
   const rollback = () => {
     for (const entry of taken) {
       try {
-        if (typeof entry.release === 'function') entry.release();
-        // The record must not outlive the mutex: a later Stop would otherwise keep the journal forever.
-        appendJournal(sessionId, { key: entry.key, released: true, repo: entry.repo });
+        const released = typeof entry.release === 'function' ? entry.release() : false;
+        // The record must not outlive the mutex: only mark released when the release actually succeeded.
+        if (released === true) {
+          appendJournal(sessionId, { key: entry.key, released: true, repo: entry.repo });
+        }
       } catch {
         // The journal still records the repo, so a later Stop or SessionEnd retries it.
       }
@@ -1978,6 +2073,9 @@ async function modePreTool(payload) {
     }
     if (targets.size === 0) process.exit(0);
 
+    const callGroup = crypto.randomUUID();
+    const hostPid = resolveHostPid();
+    const selfStartTime = processStartTime(process.pid);
     for (const dir of targets.keys()) {
       const repo = project(dir);
       if (ticket && /^[a-f0-9-]{32,64}$/.test(ticket) && fs.existsSync(path.join(repo.dir, 'writer.lock', ticket))) {
@@ -1998,14 +2096,23 @@ async function modePreTool(payload) {
       }
       const key = `${safeId(sessionId)}:${toolName}:${crypto.randomUUID()}`;
       // The journal entry is what makes the lock releasable, so a failed write must refuse the call.
-      if (!appendJournal(sessionId, { key, repo: { root: repo.root, dir: repo.dir, gitDir: repo.gitDir } })) {
+      // Record group + holderProcessPid + holderStartTime so Stop never prematurely releases part
+      // of a multi-repo acquisition while PreToolUse is still running or finished after Stop began.
+      if (!appendJournal(sessionId, { key, group: callGroup, repo: { root: repo.root, dir: repo.dir, gitDir: repo.gitDir }, holderProcessPid: process.pid, holderStartTime: selfStartTime })) {
         rollback();
         denyPreTool(
           'the lock journal could not be written, so a mutex taken now could never be released. ' +
             'This call is refused instead of stranding the worktree. Inspect with: agent-governor brain lock-status',
         );
       }
-      taken.push({ repo, key, release: acquireSessionWriter(repo, { owner: OWNER, app: APP, sessionId, stepId: key }) });
+      taken.push({ repo, key, release: acquireSessionWriter(repo, { owner: OWNER, app: APP, sessionId, stepId: key, ...(hostPid ? { holderPid: hostPid, pidKind: 'host' } : {}) }) });
+    }
+    if (taken.length > 0 && !appendGroupReady(sessionId, callGroup, Date.now())) {
+      rollback();
+      denyPreTool(
+        'the lock group-ready marker could not be written, so a concurrent Stop could prematurely release this mutex. ' +
+          'This call is refused instead of risking split-brain. Inspect with: agent-governor brain lock-status',
+      );
     }
   } catch (err) {
     rollback();
@@ -2091,12 +2198,29 @@ async function modePostTool(payload) {
   process.exit(0);
 }
 
+function isHolderProcessAlive(entry) {
+  if (!Number.isSafeInteger(entry?.holderProcessPid) || entry.holderProcessPid <= 1) return false;
+  try {
+    process.kill(entry.holderProcessPid, 0);
+    // Process with this PID exists: fail closed if lstart cannot be read, or if it still matches.
+    const curStart = entry.holderStartTime ? processStartTime(entry.holderProcessPid) : null;
+    return !entry.holderStartTime || !curStart || curStart === entry.holderStartTime;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
 async function releaseEverything(payload) {
   const sessionId = String(payload.session_id || '');
   if (!sessionId) process.exit(0);
-  // The instant this release started must be taken before the first await: a mutex registered while the
-  // Core is being loaded belongs to a PreToolUse that is still in flight, and it must survive.
+  // Capture both the start timestamp AND which PreToolUse/prompt holders are alive BEFORE the first
+  // await: a hook that was still running when Stop started may exit while the Core is loading and
+  // hand control to the tool write, so its locks must survive this Stop.
   const startedAt = Date.now();
+  const liveAtStart = new Set();
+  for (const e of readJournal(sessionId)) {
+    if (isHolderProcessAlive(e)) liveAtStart.add(String(e.key || e.repo.dir));
+  }
   try {
     process.env.BRAIN_LEGACY_LOCK_DIRS = process.env.BRAIN_LEGACY_LOCK_DIRS || 'trasunto-brain';
     const { releaseSessionStep } = await loadCore('src/brain/coordinator.mjs');
@@ -2104,7 +2228,15 @@ async function releaseEverything(payload) {
     // PreToolUse that is still in flight, and a wholesale release would let a second writer into the
     // worktree. An entry whose mutex does not exist yet stays pending so a later Stop retries it, and
     // a mutex with no readable record is left for agent-governor brain recover instead of guessed.
+    const releasedGroups = new Set();
     for (const entry of readJournal(sessionId)) {
+      if (liveAtStart.has(String(entry.key || entry.repo.dir)) || isHolderProcessAlive(entry)) {
+        continue;
+      }
+      // Re-read groupReadyAt AFTER confirming holderProcessPid has exited so a groupReady marker
+      // written after the initial readJournal snapshot is always observed.
+      const readyAt = entry.group ? (readGroupReadyAt(sessionId, entry.group) ?? entry.groupReadyAt) : entry.groupReadyAt;
+      if (Number.isFinite(readyAt) && readyAt >= startedAt) continue;
       let released = false;
       try {
         released = releaseSessionStep(entry.repo, OWNER, sessionId, entry.key, { notBefore: startedAt }) === true;
@@ -2112,7 +2244,18 @@ async function releaseEverything(payload) {
         // A later Stop or SessionEnd must retry this key.
         released = false;
       }
-      if (released) appendJournal(sessionId, { key: entry.key, released: true, repo: entry.repo });
+      if (released) {
+        appendJournal(sessionId, { key: entry.key, released: true, repo: entry.repo });
+        if (entry.group) releasedGroups.add(String(entry.group));
+      }
+    }
+    if (releasedGroups.size > 0) {
+      const stillPendingGroups = new Set(readJournal(sessionId).map((e) => e.group).filter(Boolean).map(String));
+      for (const grp of releasedGroups) {
+        if (!stillPendingGroups.has(grp)) {
+          try { fs.unlinkSync(groupReadyFile(sessionId, grp)); } catch {}
+        }
+      }
     }
   } catch {
     // non-fatal

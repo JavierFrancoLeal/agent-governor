@@ -10,6 +10,7 @@ import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth } from './health.mjs';
 import { lockStatus } from './coordinator.mjs';
 import { getCommitmentsSummary } from './commitments.mjs';
+import { probeAllDrivers } from './drivers/index.mjs';
 
 export const DOCTOR_SCHEMA_VERSION = '1.0.0';
 
@@ -296,6 +297,18 @@ export function runBrainDoctor({ cwd = process.cwd(), repoRoot = '' } = {}) {
     // non-fatal
   }
 
+  // Harness 3RI drivers + 4RI version/invariant drift probe (0 tokens)
+  let drivers = {};
+  try {
+    const probed = probeAllDrivers({ homeDir, persistBaseline: true });
+    drivers = probed.drivers;
+    for (const alert of probed.driftAlerts) {
+      addCheck(alert.id, alert.severity || 'warn', alert.message, alert.fix || '');
+    }
+  } catch {
+    // non-fatal
+  }
+
   const hasBlock = checks.some((c) => c.severity === 'block');
   const hasWarn = checks.some((c) => c.severity === 'warn');
   const status = hasBlock ? 'BLOCKED' : hasWarn ? 'WARN' : 'READY';
@@ -313,6 +326,7 @@ export function runBrainDoctor({ cwd = process.cwd(), repoRoot = '' } = {}) {
     },
     availableVerifierFamilies: [...availableVerifierFamilies].sort(),
     adapters,
+    drivers,
     repo,
     openLoops,
     checks,

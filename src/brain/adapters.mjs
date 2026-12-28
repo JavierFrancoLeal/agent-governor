@@ -513,10 +513,42 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     const perm = mode === 'execute' ? 'workspace-write' : 'read-only';
     const args = ['--profile', 'headless'];
     if (overlay) args.push('--patch', overlay);
+    // In read-only audit/council mode, apply the Stratum-0 Cordis overlay (preferring
+    // audit-pure-diff.yml when the full diff fits untruncated so deepseek-v4-pro finishes in 1
+    // single turn instead of 13+ read loops; falling back to audit-readonly.yml when truncated or
+    // empty) and embed git status + diff so DSH never spawns subagents or 100+ bash probes.
+    let dshInput = prompt;
+    if (mode !== 'execute') {
+      const { status: dshStatus, diff: dshDiff, truncated: dshTruncated } = collectRepoDiffForMinimax(root);
+      const usePureDiff = Boolean(dshDiff.trim() && !dshTruncated);
+      const readonlyOverlay =
+        (usePureDiff ? resolveDshOverlay('audit-pure-diff.yml') : null) ||
+        resolveDshOverlay('audit-readonly.yml');
+      if (readonlyOverlay) args.push('--patch', readonlyOverlay);
+      if (dshDiff.trim()) {
+        const diffLabel = usePureDiff
+          ? 'All tools are disabled; the git status and unified diff (unstaged/HEAD) are embedded below — answer directly in a single turn'
+          : dshTruncated
+            ? 'The git status and a truncated unified diff (120KB cap) are embedded below; use read/grep for any truncated or untracked files'
+            : 'The git status and unified diff (unstaged/HEAD) are embedded below; use read/grep only if you need surrounding context';
+        dshInput = [
+          `[CLEAN-ROOM SILO: bash and subagents are disabled. ${diffLabel}, then return concise file:line findings and end with VERDICT: PASS or VERDICT: REJECT.]`,
+          '',
+          String(prompt || ''),
+          ...(dshStatus ? ['', `Git status:\n${dshStatus}`] : []),
+          '',
+          dshTruncated ? 'Unified diff (truncated):' : 'Unified diff:',
+          '```diff',
+          dshDiff,
+          '```',
+        ].join('\n');
+      }
+    }
     args.push('--permission-mode', perm, '--approval-policy', 'never', '--add-dir', root, '-');
     return runSubprocess(bin, args, {
       cwd: root,
-      input: prompt,
+      input: dshInput,
+      timeoutMs: mode !== 'execute' ? 300_000 : undefined,
       env: {
         DUAL_BRAIN_ORIGIN: 'brain-coordinator',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
@@ -576,32 +608,54 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       vibePromptParts.join('\n'),
       { encoding: 'utf8', mode: 0o600 },
     );
-    const args = [
-      '--output',
-      'text',
-      '--approval-policy',
-      'smart-approve',
-      '--enabled-tools',
-      'read_file',
-      '--max-turns',
-      '10',
-      '--time-limit',
-      '90',
-      '--workdir',
-      root,
-      '--prompt-file',
-      tmpPrompt,
-    ];
-    if (resolved.tier === 'reflex') args.push('--thinking', 'low');
-    if (resolved.model) args.push('--model', resolved.model);
+    const buildVibeArgs = (model) => {
+      const a = [
+        '--output',
+        'text',
+        '--approval-policy',
+        'smart-approve',
+        '--enabled-tools',
+        'read_file',
+        '--disabled-tools',
+        'bash',
+        '--disabled-tools',
+        'file_system.bash',
+        '--disabled-tools',
+        'git_bash',
+        '--disabled-tools',
+        'powershell',
+        '--disabled-tools',
+        'write_file',
+        '--disabled-tools',
+        'edit',
+        '--disabled-tools',
+        'agents.spawn',
+        '--disabled-tools',
+        'web_fetch',
+        '--disabled-tools',
+        'web_search',
+        '--max-turns',
+        '10',
+        '--time-limit',
+        '90',
+        '--workdir',
+        root,
+        '--prompt-file',
+        tmpPrompt,
+      ];
+      if (resolved.tier === 'reflex') a.push('--thinking', 'low');
+      if (model) a.push('--model', model);
+      return a;
+    };
+    const vibeExecOpts = {
+      cwd: root,
+      timeoutMs: 110_000,
+      env: {
+        DUAL_BRAIN_ORIGIN: 'mistral-vibe',
+      },
+    };
     try {
-      return await runSubprocess(bin, args, {
-        cwd: root,
-        timeoutMs: 110_000,
-        env: {
-          DUAL_BRAIN_ORIGIN: 'mistral-vibe',
-        },
-      });
+      return await runSubprocess(bin, buildVibeArgs(resolved.model), vibeExecOpts);
     } finally {
       try { unlinkSync(tmpPrompt); } catch {}
     }
