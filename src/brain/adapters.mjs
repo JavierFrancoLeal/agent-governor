@@ -6,7 +6,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { resolveModelForAdapter } from './models.mjs';
+import { inferFamilyFromModel, resolveModelForAdapter, resolveVibeFromCatalog } from './models.mjs';
 import { classifyAdapterError, resolveGovernorHome } from './health.mjs';
 
 // Horizontal Adapter Contract v2: explicit capability matrix so any caller or UI can probe
@@ -436,6 +436,12 @@ export function isAdapterAvailable(adapterId, spec) {
       return Boolean(localBin('mcode'));
     case 'kimi':
       return Boolean(localBin(spec.bin || 'kimi'));
+    case 'ollama':
+      return Boolean(spec.baseUrl || process.env.OLLAMA_HOST || localBin('ollama'));
+    case 'mlx':
+      return Boolean(spec.baseUrl || process.env.MLX_BASE_URL);
+    case 'openai-compat':
+      return Boolean(spec.baseUrl);
     case 'generic-cli':
       return Boolean(spec.bin && localBin(spec.bin));
     case 'ember':
@@ -575,7 +581,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
   if (spec.app === 'claude') {
     const bin = localBin('claude');
     if (!bin) throw new Error('claude binary not found');
-    const args = mode === 'audit' ? ['--permission-mode', 'plan', '-p', prompt] : ['-p', prompt];
+    const args = mode !== 'execute' ? ['--permission-mode', 'plan', '-p', prompt] : ['-p', prompt];
     if (resolved.model) args.push('--model', resolved.model);
     return runSubprocess(bin, args, {
       cwd: root,
@@ -656,6 +662,38 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     };
     try {
       return await runSubprocess(bin, buildVibeArgs(resolved.model), vibeExecOpts);
+    } catch (err) {
+      // Self-healing fallback in council mode only (never silently swap models in audit mode,
+      // preserving I16 exact model/tier attribution on audit verdicts).
+      const sameFamily = !resolved.model || /^mistral-/i.test(String(resolved.model));
+      const msg = String(err?.message || '');
+      if (mode === 'council' && sameFamily) {
+        const availMatch = /Unknown model:[^\n]*?\.\s*Available:\s*([^\n]+)/i.exec(msg);
+        if (availMatch) {
+          const liveMistral = availMatch[1]
+            .split(',')
+            .map((s) => s.trim())
+            .filter((id) => /^mistral-/i.test(id))
+            .map((id) => ({ id }));
+          const fallbackModel = resolveVibeFromCatalog(liveMistral, resolved.tier);
+          if (fallbackModel && fallbackModel !== resolved.model) {
+            try {
+              return await runSubprocess(bin, buildVibeArgs(fallbackModel), vibeExecOpts);
+            } catch (retryErr) {
+              const retryMsg = String(retryErr?.message || '');
+              const freeFallback = resolveVibeFromCatalog(liveMistral, 'reflex');
+              if (/requires a plan upgrade|\[forbidden\]/i.test(retryMsg) && freeFallback && freeFallback !== fallbackModel) {
+                return await runSubprocess(bin, buildVibeArgs(freeFallback), vibeExecOpts);
+              }
+              throw retryErr;
+            }
+          }
+        }
+        if (/requires a plan upgrade|\[forbidden\]/i.test(msg) && resolved.model !== 'mistral-5-0-nano') {
+          return await runSubprocess(bin, buildVibeArgs('mistral-5-0-nano'), vibeExecOpts);
+        }
+      }
+      throw err;
     } finally {
       try { unlinkSync(tmpPrompt); } catch {}
     }
@@ -669,8 +707,37 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     if (!bin) throw new Error('mcode binary not found');
     const model = resolved.model || (resolved.tier === 'reflex' ? 'minimax/MiniMax-M3.1-Flash' : 'minimax/MiniMax-M4');
     const effort = resolved.tier === 'reflex' ? 'low' : resolved.tier === 'standard' ? 'medium' : 'high';
-    const isAudit = mode !== 'execute';
+    const isCouncil = mode === 'council';
+    const isAudit = mode !== 'execute' && !isCouncil;
     const strictNoPtc = process.env.MINIMAX_STRICT_NO_PTC !== '0';
+    if (isCouncil) {
+      // Blind First-Principles Co-Design mode: run `mcode exec --no-ptc` inside an isolated
+      // empty clean-room directory so MiniMax-M4 can participate in architecture ideation
+      // without touching any workspace file.
+      const siloDir = mkdtempSync(join(tmpdir(), 'ag-minimax-council-'));
+      try {
+        const councilArgs = [
+          'exec', '--no-ptc', '--cwd', siloDir,
+          '--output-format', 'text',
+          '--permission', 'smart',
+          '--max-steps', '2',
+          '--model', model,
+        ];
+        if (!/MiniMax-M3(?:$|[^.])/i.test(model)) councilArgs.push('--effort', effort);
+        councilArgs.push('--input', '-');
+        return await runSubprocess(bin, councilArgs, {
+          cwd: siloDir,
+          input: String(prompt || ''),
+          timeoutMs: 240_000,
+          env: {
+            DUAL_BRAIN_ORIGIN: 'minimax',
+            BRAIN_AUDITOR_READONLY: '1',
+          },
+        });
+      } finally {
+        try { rmSync(siloDir, { recursive: true, force: true }); } catch {}
+      }
+    }
     const runDiffFileFallback = async (auditPrompt) => {
       const { status, diff } = collectRepoDiffForMinimax(root);
       // Run the fallback auditor in an isolated empty clean-room directory so direct tools
@@ -764,6 +831,72 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });
+  }
+
+  if (spec.app === 'ollama' || spec.app === 'mlx' || spec.app === 'openai-compat') {
+    if (mode !== 'council') {
+      const err = new Error(`LOCAL_HTTP_MODE_UNSUPPORTED: ${spec.app} supports blind council ideation only (no filesystem/test tools for ${mode})`);
+      err.errorClass = 'UNSUPPORTED_REQUEST';
+      err.failoverEligible = true;
+      err.notProviderFailure = true;
+      throw err;
+    }
+    const defaultUrl = spec.app === 'ollama'
+      ? (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434')
+      : spec.app === 'mlx'
+        ? (process.env.MLX_BASE_URL || 'http://127.0.0.1:8080')
+        : '';
+    const rawBase = String(spec.baseUrl || defaultUrl).replace(/\/+$/, '');
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawBase);
+    } catch {
+      throw new Error(`INVALID_LOCAL_RUNTIME_URL: ${rawBase}`);
+    }
+    const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsedUrl.hostname.toLowerCase());
+    if (!isLoopback) {
+      throw new Error(`LOCAL_FIRST_VIOLATION: ${spec.app} strictly enforces loopback-only hosts (refused "${parsedUrl.hostname}")`);
+    }
+    const endpoint = `${rawBase.replace(/\/v1$/i, '')}/v1/chat/completions`;
+    const modelName = resolved.model || (spec.app === 'ollama' ? 'llama3.3' : 'default');
+    const headers = { 'Content-Type': 'application/json' };
+    if (spec.apiKeyEnv && process.env[spec.apiKeyEnv]) {
+      headers.Authorization = `Bearer ${process.env[spec.apiKeyEnv]}`;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120_000);
+    timer.unref?.();
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        redirect: 'error',
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: modelName,
+          messages: [{ role: 'user', content: String(prompt || '') }],
+          temperature: 0.2,
+        }),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        const err = new Error(`Local runtime HTTP ${res.status}: ${text.slice(0, 300)}`);
+        err.errorClass = classifyAdapterError(err.message);
+        err.failoverEligible = true;
+        throw err;
+      }
+      const data = JSON.parse(text);
+      const content = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!content) {
+        const err = new Error('Empty response from local OpenAI-compatible runtime');
+        err.errorClass = 'CORRUPT_OUTPUT';
+        err.failoverEligible = true;
+        throw err;
+      }
+      return content;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   if (spec.app === 'kimi' || spec.app === 'generic-cli') {

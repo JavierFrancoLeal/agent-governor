@@ -188,10 +188,17 @@ export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIB
 export function resolveVibeFromCatalog(models, tier = 'frontier') {
   const list = (models || []).filter((m) => m && m.id);
   if (list.length === 0) return null;
-  const pick = (re) => list.filter((m) => re.test(m.id)).sort((a, b) => compareVersionsDesc(a.id, b.id))[0]?.id || null;
-  if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || list[0].id;
-  if (tier === 'standard') return pick(/medium/i) || pick(/flash/i) || pick(/large/i) || list[0].id;
-  return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || list[0].id;
+  const sortPreferConcrete = (arr) =>
+    [...arr].sort((a, b) => {
+      const aLatest = /-latest$/i.test(a.id) ? 1 : 0;
+      const bLatest = /-latest$/i.test(b.id) ? 1 : 0;
+      if (aLatest !== bLatest) return aLatest - bLatest;
+      return compareVersionsDesc(a.id, b.id);
+    });
+  const pick = (re) => sortPreferConcrete(list.filter((m) => re.test(m.id)))[0]?.id || null;
+  if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || sortPreferConcrete(list)[0].id;
+  if (tier === 'standard') return pick(/flash/i) || pick(/medium/i) || pick(/large/i) || sortPreferConcrete(list)[0].id;
+  return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || sortPreferConcrete(list)[0].id;
 }
 
 // Parse Kimi local config.json if present (supports array of model strings or objects).
@@ -327,6 +334,18 @@ export function resolveModelForAdapter(
       tier,
       effort,
       source: resolved ? 'kimi-config-catalog' : 'account-default',
+    };
+  }
+
+  if (spec.app === 'ollama' || spec.app === 'mlx' || spec.app === 'openai-compat') {
+    const fallback = spec.app === 'ollama'
+      ? (process.env.OLLAMA_MODEL || 'llama3.3')
+      : (process.env.MLX_MODEL || 'default');
+    return {
+      model: fallback,
+      tier,
+      effort,
+      source: 'local-runtime-default',
     };
   }
 

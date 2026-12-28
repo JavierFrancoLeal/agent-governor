@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { loadHealth } from './health.mjs';
-import { listResolvedModels } from './models.mjs';
-import { isAdapterEnabled, loadPolicy } from './policy.mjs';
+import { inferFamilyFromModel, listResolvedModels } from './models.mjs';
+import { isAdapterEligible, isAdapterEnabled, loadPolicy } from './policy.mjs';
 
 export const DEFAULT_HALF_LIFE_DAYS = 21;
 export const DEFAULT_EXPLORE_RATE = 0.15;
@@ -372,7 +373,43 @@ function mergeBuckets(targetMap, sourceMap) {
   }
 }
 
-export function scoreBucket(bucket, { healthEntry = null, costTier = 'subscription', resolvedModels = null, enabled = true, effectiveFamily = '' } = {}) {
+export function computeCapabilityFingerprint({
+  adapter = '',
+  model = '',
+  effort = 'medium',
+  driverVersion = 'unknown',
+} = {}) {
+  const payload = JSON.stringify({
+    adapter: String(adapter || '').trim().toLowerCase(),
+    model: String(model || '').trim(),
+    effort: String(effort || 'medium').trim().toLowerCase(),
+    driverVersion: String(driverVersion || 'unknown').trim(),
+  });
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+export function deriveLifecycleState({ healthEntry = null, driverProbe = null, coldStart = false } = {}) {
+  if (driverProbe && driverProbe.invariantsOk === false) return 'QUARANTINED';
+  const consec = Number(healthEntry?.consecutiveFailures || 0);
+  if (consec >= 5) return 'QUARANTINED';
+  if (consec >= 2) return 'DEGRADED';
+  if (driverProbe && driverProbe.versionDrifted === true) return 'PROBATION';
+  if (coldStart) return 'PROBATION';
+  return 'QUALIFIED';
+}
+
+export function scoreBucket(
+  bucket,
+  {
+    healthEntry = null,
+    costTier = 'subscription',
+    resolvedModels = null,
+    enabled = true,
+    privacyEligible = true,
+    effectiveFamily = '',
+    driverProbe = null,
+  } = {},
+) {
   const d = bucket.decayed;
   const r = bucket.raw;
   const catchPrecision = (d.trueCatches + 1.5) / (d.trueCatches + d.falsePositives + 3.0);
@@ -393,6 +430,14 @@ export function scoreBucket(bucket, { healthEntry = null, costTier = 'subscripti
   const coldStart = r.totalVerdicts < COLD_START_MIN_SAMPLES;
   const primaryFamily = effectiveFamily || bucket.family || '';
   const families = [...new Set([primaryFamily, ...(bucket.families || [])].filter(Boolean))];
+  const driverVersion = driverProbe?.cliVersion || 'unknown';
+  const lifecycleState = deriveLifecycleState({ healthEntry, driverProbe, coldStart });
+  const capabilityFingerprint = computeCapabilityFingerprint({
+    adapter: bucket.adapter,
+    model: resolvedModels?.standard || resolvedModels?.frontier || '',
+    effort: 'medium',
+    driverVersion,
+  });
 
   return {
     adapter: bucket.adapter,
@@ -400,6 +445,10 @@ export function scoreBucket(bucket, { healthEntry = null, costTier = 'subscripti
     families,
     domain: bucket.domain,
     enabled: enabled !== false,
+    privacyEligible: privacyEligible !== false,
+    lifecycleState,
+    driverVersion,
+    capabilityFingerprint,
     costTier,
     costWeight,
     models: resolvedModels || null,
@@ -413,6 +462,7 @@ export function scoreBucket(bucket, { healthEntry = null, costTier = 'subscripti
           failures: healthEntry.failures || 0,
           consecutiveFailures: healthEntry.consecutiveFailures || 0,
           circuitOpenUntil: healthEntry.circuitOpenUntil || null,
+          quotaRefreshAt: healthEntry.quotaRefreshAt || null,
           lastErrorClass: healthEntry.lastErrorClass || null,
         }
       : null,
@@ -436,6 +486,7 @@ export function buildEmpiricalLeaderboard({
   nowMs = Date.now(),
   policy = null,
   health = null,
+  driverProbes = null,
 } = {}) {
   const effectivePolicy = policy || loadPolicy();
   const effectiveHealth = health || loadHealth();
@@ -483,12 +534,21 @@ export function buildEmpiricalLeaderboard({
           frontier: modelInfo.frontier?.model || null,
         }
       : null;
+    const elig = isAdapterEligible(effectivePolicy, bucket.adapter, { isAvailable: () => true });
+    const privacyEligible = !(spec.privacy === 'external-api' && !effectivePolicy?.privacy?.allowExternalApi) &&
+      (elig.ok || !/allowExternalApi/i.test(String(elig.reason || '')));
+    const effectiveFamily = inferFamilyFromModel(
+      compactModels?.frontier || compactModels?.standard || '',
+      spec.family || bucket.family || '',
+    );
     return scoreBucket(bucket, {
       healthEntry,
       costTier: spec.costTier || 'subscription',
       resolvedModels: compactModels,
       enabled: isAdapterEnabled(effectivePolicy, bucket.adapter),
-      effectiveFamily: spec.family || bucket.family || '',
+      privacyEligible,
+      effectiveFamily,
+      driverProbe: driverProbes?.[bucket.adapter] || null,
     });
   }
 
@@ -531,6 +591,60 @@ export function buildEmpiricalLeaderboard({
   };
 }
 
+/**
+ * Builds the full ordered fallback queue for dispatch (Via Negativa elimination first):
+ * eliminates disabled, privacy-blocked, QUARANTINED, circuit-open, quota-exhausted,
+ * and forbidden-family adapters, then returns all remaining eligible candidates ordered
+ * by quality or efficiency with auditable axes.
+ */
+export function buildFallbackOrder(
+  leaderboard,
+  domain = 'general',
+  {
+    optimizeFor = 'quality',
+    forbidFamilies = [],
+    nowMs = Date.now(),
+  } = {},
+) {
+  const forbidden = new Set(forbidFamilies.map((f) => String(f || '').trim().toLowerCase()).filter(Boolean));
+  const domainRows = leaderboard?.byDomain?.[domain]?.rankings || [];
+  const overallRows = leaderboard?.overall || [];
+  const isEligibleRow = (r) => {
+    if (r.enabled === false || r.privacyEligible === false) return false;
+    if (r.lifecycleState === 'QUARANTINED') return false;
+    const circuitUntil = r.health?.circuitOpenUntil ? Date.parse(r.health.circuitOpenUntil) : NaN;
+    if (Number.isFinite(circuitUntil) && circuitUntil > nowMs) return false;
+    const quotaUntil = r.health?.quotaRefreshAt ? Date.parse(r.health.quotaRefreshAt) : NaN;
+    if (Number.isFinite(quotaUntil) && quotaUntil > nowMs) return false;
+    const rowFamilies = Array.isArray(r.families) && r.families.length > 0 ? r.families : [r.family];
+    return !rowFamilies.some((f) => forbidden.has(String(f || '').trim().toLowerCase()));
+  };
+  const eligibleDomain = domainRows.filter(isEligibleRow);
+  const seenAdapters = new Set(eligibleDomain.map((r) => r.adapter));
+  const extraOverall = overallRows.filter((r) => isEligibleRow(r) && !seenAdapters.has(r.adapter));
+  const sortFn = (a, b) =>
+    optimizeFor === 'efficiency'
+      ? b.efficiencyScore - a.efficiencyScore || b.qualityScore - a.qualityScore
+      : b.qualityScore - a.qualityScore || b.efficiencyScore - a.efficiencyScore;
+  const sorted = [...[...eligibleDomain].sort(sortFn), ...[...extraOverall].sort(sortFn)];
+  return {
+    domain,
+    optimizeFor,
+    candidates: sorted.map((r, idx) => ({
+      rank: idx + 1,
+      adapter: r.adapter,
+      family: r.family,
+      lifecycleState: r.lifecycleState || 'QUALIFIED',
+      capabilityFingerprint: r.capabilityFingerprint || null,
+      models: r.models || null,
+      costTier: r.costTier,
+      qualityScore: r.qualityScore,
+      efficiencyScore: r.efficiencyScore,
+      reliabilityPrior: r.reliabilityPrior,
+    })),
+  };
+}
+
 export function recommendForDomain(
   leaderboard,
   domain = 'general',
@@ -542,29 +656,28 @@ export function recommendForDomain(
     nowMs = Date.now(),
   } = {},
 ) {
+  const ordered = buildFallbackOrder(leaderboard, domain, { optimizeFor, forbidFamilies, nowMs });
+  if (ordered.candidates.length === 0) {
+    return { adapter: null, mode: 'none', reason: 'NO_ELIGIBLE_ADAPTER', fallbackQueue: [] };
+  }
+
   const forbidden = new Set(forbidFamilies.map((f) => String(f || '').trim().toLowerCase()).filter(Boolean));
-  const domainRows = leaderboard?.byDomain?.[domain]?.rankings || [];
-  const overallRows = leaderboard?.overall || [];
-  const isEligibleRow = (r) => {
-    if (r.enabled === false) return false;
+  const isColdEligible = (r) => {
+    if (!r.coldStart || r.enabled === false || r.privacyEligible === false || r.lifecycleState === 'QUARANTINED') return false;
     const circuitUntil = r.health?.circuitOpenUntil ? Date.parse(r.health.circuitOpenUntil) : NaN;
     if (Number.isFinite(circuitUntil) && circuitUntil > nowMs) return false;
+    const quotaUntil = r.health?.quotaRefreshAt ? Date.parse(r.health.quotaRefreshAt) : NaN;
+    if (Number.isFinite(quotaUntil) && quotaUntil > nowMs) return false;
     const rowFamilies = Array.isArray(r.families) && r.families.length > 0 ? r.families : [r.family];
     return !rowFamilies.some((f) => forbidden.has(String(f || '').trim().toLowerCase()));
   };
-  const eligibleDomain = domainRows.filter(isEligibleRow);
-  const eligible = eligibleDomain.length > 0 ? eligibleDomain : overallRows.filter(isEligibleRow);
-  if (eligible.length === 0) {
-    return { adapter: null, mode: 'none', reason: 'NO_ELIGIBLE_ADAPTER' };
-  }
 
   const seed = typeof exploreSeed === 'number' && Number.isFinite(exploreSeed)
     ? exploreSeed
     : Math.random();
 
   if (exploreRate > 0 && seed < exploreRate) {
-    const coldCandidates = (leaderboard?.overall || [])
-      .filter((r) => r.coldStart && isEligibleRow(r));
+    const coldCandidates = (leaderboard?.overall || []).filter(isColdEligible);
     if (coldCandidates.length > 0) {
       const idx = Math.min(
         coldCandidates.length - 1,
@@ -578,16 +691,12 @@ export function recommendForDomain(
         reason: 'COLD_START_EXPLORATION',
         qualityScore: pick.qualityScore,
         efficiencyScore: pick.efficiencyScore,
+        fallbackQueue: ordered.candidates,
       };
     }
   }
 
-  const sorted = [...eligible].sort((a, b) =>
-    optimizeFor === 'efficiency'
-      ? b.efficiencyScore - a.efficiencyScore || b.qualityScore - a.qualityScore
-      : b.qualityScore - a.qualityScore || b.efficiencyScore - a.efficiencyScore,
-  );
-  const best = sorted[0];
+  const best = ordered.candidates[0];
   return {
     adapter: best.adapter,
     family: best.family,
@@ -595,5 +704,6 @@ export function recommendForDomain(
     reason: optimizeFor === 'efficiency' ? 'EMPIRICAL_BEST_EFFICIENCY' : 'EMPIRICAL_BEST_QUALITY',
     qualityScore: best.qualityScore,
     efficiencyScore: best.efficiencyScore,
+    fallbackQueue: ordered.candidates,
   };
 }

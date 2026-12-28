@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import {
   analyzeLedgerEvents,
   buildEmpiricalLeaderboard,
+  buildFallbackOrder,
+  computeCapabilityFingerprint,
   decayWeight,
+  deriveLifecycleState,
   recommendForDomain,
 } from '../src/brain/via-negativa.mjs';
 import {
@@ -15,6 +18,8 @@ import {
   createLocalPosixBackend,
   validateFencingToken,
 } from '../src/brain/lock-backend.mjs';
+import { resolveVibeFromCatalog } from '../src/brain/models.mjs';
+import { invokeAdapter } from '../src/brain/adapters.mjs';
 import { runBrainCli } from '../src/brain/cli.mjs';
 
 function makeTempGitRepo(prefix = 'ag-vn-lb-') {
@@ -259,6 +264,104 @@ test('VN5+LB3: regression suite for temporal causality, disabled adapters, git s
     }
     // Overflow safety on validateFencingToken
     assert.equal(validateFencingToken(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER).ok, false);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('VN6+LB4+AD1: Phase 2 fallback queue (quota/privacy/quarantine), LockBackend.publish CAS, Vibe concrete-model preference, and local runtime loopback guard', async () => {
+  const nowIso = '2026-12-28T20:00:00.000Z';
+  const nowMs = Date.parse(nowIso);
+  const futureIso = '2026-12-28T23:00:00.000Z';
+
+  // Capability fingerprint changes when driverVersion or effort changes
+  const fp1 = computeCapabilityFingerprint({ adapter: 'dsh', model: 'pro.yml', effort: 'high', driverVersion: '0.3.0' });
+  const fp2 = computeCapabilityFingerprint({ adapter: 'dsh', model: 'pro.yml', effort: 'high', driverVersion: '0.4.0-rc.1' });
+  assert.notEqual(fp1, fp2);
+
+  // Lifecycle state transitions
+  assert.equal(deriveLifecycleState({ driverProbe: { invariantsOk: false } }), 'QUARANTINED');
+  assert.equal(deriveLifecycleState({ driverProbe: { invariantsOk: true, versionDrifted: true } }), 'PROBATION');
+  assert.equal(deriveLifecycleState({ healthEntry: { consecutiveFailures: 3 } }), 'DEGRADED');
+  assert.equal(deriveLifecycleState({ healthEntry: { consecutiveFailures: 0 }, coldStart: false }), 'QUALIFIED');
+
+  // Fallback queue eliminates quota-exhausted, privacy-blocked, and quarantined adapters
+  const repo = makeTempGitRepo('ag-p2-');
+  try {
+    const board = buildEmpiricalLeaderboard({
+      repoRoots: [repo],
+      nowMs,
+      policy: {
+        privacy: { allowExternalApi: false },
+        activeAdapters: ['quotaHit', 'extBlocked', 'quarantined', 'healthy1', 'healthy2'],
+        adapters: {
+          quotaHit: { family: 'openai', costTier: 'subscription', privacy: 'local-cli', enabled: true },
+          extBlocked: { family: 'meta', costTier: 'free-cli', privacy: 'external-api', enabled: true },
+          quarantined: { family: 'mistral', costTier: 'free-cli', privacy: 'local-cli', enabled: true },
+          healthy1: { family: 'minimax', costTier: 'subscription', privacy: 'local-cli', enabled: true },
+          healthy2: { family: 'deepseek', costTier: 'api-low', privacy: 'local-cli', enabled: true },
+        },
+      },
+      health: {
+        adapters: {
+          quotaHit: { successes: 10, failures: 1, reliabilityPrior: 0.95, quotaRefreshAt: futureIso },
+          quarantined: { successes: 1, failures: 6, consecutiveFailures: 6, reliabilityPrior: 0.3 },
+          healthy1: { successes: 10, failures: 0, reliabilityPrior: 0.95 },
+          healthy2: { successes: 5, failures: 0, reliabilityPrior: 0.9 },
+        },
+      },
+    });
+    const fb = buildFallbackOrder(board, 'general', { optimizeFor: 'efficiency', nowMs });
+    assert.deepEqual(fb.candidates.map((c) => c.adapter), ['healthy1', 'healthy2']);
+
+    // LockBackend.publish() enforces fencing token + Git Ref CAS
+    const backend = createLocalPosixBackend({ nodeId: 'p2-node' });
+    const lease = backend.acquire({ cwd: repo, owner: 'GEMINI' });
+    const badRev = backend.publish({
+      cwd: repo,
+      token: lease.token,
+      fencingToken: lease.fencingToken,
+      expectedRevision: 'deadbeef',
+    });
+    assert.equal(badRev.ok, false);
+    assert.equal(badRev.reason, 'REVISION_MISMATCH');
+
+    let executed = false;
+    const okPub = backend.publish({
+      cwd: repo,
+      token: lease.token,
+      fencingToken: lease.fencingToken,
+      action: () => {
+        executed = true;
+        return 'ok';
+      },
+    });
+    assert.equal(okPub.ok, true);
+    assert.equal(executed, true);
+    assert.equal(lease.release(), true);
+
+    // Vibe catalog prefers concrete versioned models over legacy *-latest aliases
+    const vibeModels = [
+      { id: 'mistral-medium-latest' },
+      { id: 'mistral-5-0-flash' },
+      { id: 'mistral-large-4-0' },
+      { id: 'mistral-5-0-nano' },
+    ];
+    assert.equal(resolveVibeFromCatalog(vibeModels, 'frontier'), 'mistral-large-4-0');
+    assert.equal(resolveVibeFromCatalog(vibeModels, 'standard'), 'mistral-5-0-flash');
+    assert.equal(resolveVibeFromCatalog(vibeModels, 'reflex'), 'mistral-5-0-nano');
+
+    // Local runtime adapter hard-blocks non-loopback hosts (clear BRAIN_AUDITOR_DEPTH so it passes inside governed auditor runs too)
+    const prevDepth = process.env.BRAIN_AUDITOR_DEPTH;
+    delete process.env.BRAIN_AUDITOR_DEPTH;
+    try {
+      await assert.rejects(
+        () => invokeAdapter('ollama', { app: 'ollama', baseUrl: 'http://192.168.1.50:11434' }, { mode: 'council', root: repo, prompt: 'hi' }),
+        /LOCAL_FIRST_VIOLATION/,
+      );
+    } finally {
+      if (prevDepth !== undefined) process.env.BRAIN_AUDITOR_DEPTH = prevDepth;
+    }
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

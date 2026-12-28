@@ -1,7 +1,7 @@
 import { hostname } from 'node:os';
-import { acquireWriter, lockStatus, project, releaseWriter } from './coordinator.mjs';
+import { acquireWriter, lockStatus, project, releaseWriter, revision } from './coordinator.mjs';
 
-export const LOCK_BACKEND_INTERFACE = Object.freeze(['acquire', 'renew', 'release', 'status']);
+export const LOCK_BACKEND_INTERFACE = Object.freeze(['acquire', 'renew', 'publish', 'release', 'status']);
 
 /**
  * Validates monotonic CAS fencing tokens (Kleppmann / distributed-lease invariant).
@@ -81,10 +81,15 @@ export function createLocalPosixBackend({ nodeId = hostname() } = {}) {
       if (!current) {
         return { ok: false, reason: 'LOCK_NOT_HELD', nodeId: resolvedNodeId, checkedAt: new Date().toISOString() };
       }
-      if (current.token !== token || current.nodeId !== resolvedNodeId || current.pidKind !== 'process') {
+      if (
+        current.token !== token ||
+        current.nodeId !== resolvedNodeId ||
+        current.pidKind !== 'process' ||
+        current.pid !== process.pid
+      ) {
         return {
           ok: false,
-          reason: current.token !== token ? 'LOCK_TOKEN_MISMATCH' : 'LOCK_NODE_MISMATCH',
+          reason: current.token !== token ? 'LOCK_TOKEN_MISMATCH' : current.pid !== process.pid ? 'LOCK_PID_MISMATCH' : 'LOCK_NODE_MISMATCH',
           nodeId: resolvedNodeId,
           holderOwner: current.owner || null,
           checkedAt: new Date().toISOString(),
@@ -108,6 +113,54 @@ export function createLocalPosixBackend({ nodeId = hostname() } = {}) {
         nodeId: resolvedNodeId,
         fencingToken: currentEpoch,
         checkedAt: new Date().toISOString(),
+      };
+    },
+
+    publish({ cwd, token, fencingToken, expectedRevision = '', action = null } = {}) {
+      const renewed = backend.renew({ cwd, token, fencingToken });
+      if (!renewed.ok) {
+        return {
+          ok: false,
+          reason: renewed.reason,
+          nodeId: resolvedNodeId,
+          fencingToken: Number(fencingToken),
+        };
+      }
+      const resolvedRoot = project(cwd).root;
+      const currentRevision = revision(resolvedRoot);
+      if (expectedRevision && currentRevision !== expectedRevision) {
+        return {
+          ok: false,
+          reason: 'REVISION_MISMATCH',
+          nodeId: resolvedNodeId,
+          fencingToken: renewed.fencingToken,
+          expectedRevision,
+          currentRevision,
+        };
+      }
+      const result = typeof action === 'function'
+        ? action({ root: resolvedRoot, fencingToken: renewed.fencingToken, revision: currentRevision })
+        : null;
+      if (result && typeof result.then === 'function') {
+        throw new Error('PUBLISH_ACTION_MUST_BE_SYNC: LockBackend.publish() requires a synchronous atomic action');
+      }
+      const postRenew = backend.renew({ cwd, token, fencingToken });
+      if (!postRenew.ok) {
+        return {
+          ok: false,
+          reason: 'LEASE_LOST_DURING_PUBLISH',
+          nodeId: resolvedNodeId,
+          fencingToken: renewed.fencingToken,
+        };
+      }
+      return {
+        ok: true,
+        reason: 'PUBLISHED',
+        nodeId: resolvedNodeId,
+        fencingToken: postRenew.fencingToken,
+        verifiedRevision: currentRevision,
+        postRevision: revision(resolvedRoot),
+        result,
       };
     },
 

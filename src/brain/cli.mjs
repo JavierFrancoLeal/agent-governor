@@ -353,6 +353,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       'mistral-vibe': { app: 'vibe', family: 'mistral', ledgerOwner: 'MISTRAL', costTier: 'free-cli', write: false },
       claude: { app: 'claude', family: 'anthropic', ledgerOwner: 'CLAUDE', costTier: 'subscription', write: true },
       kimi: { app: 'kimi', family: 'moonshot', ledgerOwner: 'KIMI', costTier: 'subscription', write: true },
+      ollama: { app: 'ollama', family: 'local-ollama', ledgerOwner: 'OLLAMA', costTier: 'free', write: false },
+      mlx: { app: 'mlx', family: 'local-mlx', ledgerOwner: 'MLX', costTier: 'free', write: false },
     };
     const preset = KNOWN_HARNESSES[targetId] || null;
     const requestedApp = stringFlag(flags, 'app');
@@ -899,7 +901,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
             question;
         pending.push(
-          invokeAdapter(id, spec, { mode: 'audit', root: memberRoom, prompt, tier: memberTier })
+          invokeAdapter(id, spec, { mode: isSymmetric ? 'audit' : 'council', root: memberRoom, prompt, tier: memberTier })
             .then(output => {
               recordSuccess(id);
               ordered[idx] = {
