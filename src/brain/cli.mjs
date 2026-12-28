@@ -51,7 +51,8 @@ import {
 } from './symmetric.mjs';
 import { executeRelay } from './relay.mjs';
 import { appendTaskEvent } from './task-ledger.mjs';
-import { buildEmpiricalLeaderboard } from './via-negativa.mjs';
+import { buildEmpiricalLeaderboard, buildFallbackOrder } from './via-negativa.mjs';
+import { probeAllDrivers } from './drivers/index.mjs';
 
 // The family of the session that invoked this CLI. A MiniMax Code session exports its own app
 // markers into every tool call it runs, so an audit that fails over to MiniMax from a MiniMax
@@ -325,18 +326,30 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   if (action === 'leaderboard') {
     const repoFlag = stringFlag(flags, 'repo');
     const domainFilter = stringFlag(flags, 'domain') || '';
+    const optimizeFor = stringFlag(flags, 'optimize') === 'quality' ? 'quality' : 'efficiency';
     const halfLifeRaw = stringFlag(flags, 'half-life');
     const halfLifeDays = halfLifeRaw ? Number(halfLifeRaw) : undefined;
     if (halfLifeDays !== undefined && (!Number.isFinite(halfLifeDays) || halfLifeDays <= 0)) {
       throw new Error('INVALID_HALF_LIFE: --half-life must be a positive number of days');
     }
+    const driverScan = probeAllDrivers();
+    const driverProbes = {};
+    for (const [id, info] of Object.entries(driverScan?.drivers || {})) {
+      driverProbes[id] = {
+        cliVersion: info.version || 'unknown',
+        versionDrifted: Boolean(info.versionChanged),
+        invariantsOk: !Array.isArray(info.invariantIssues) || !info.invariantIssues.some((i) => i.severity === 'error'),
+      };
+    }
     const board = buildEmpiricalLeaderboard({
       repoRoots: repoFlag ? [repoFlag] : [process.cwd()],
       allRepos: Boolean(flags['all-repos']),
       domainFilter,
+      driverProbes,
       ...(halfLifeDays ? { halfLifeDays } : {}),
     });
-    console.log(JSON.stringify(board, null, 2));
+    const fallbackOrder = buildFallbackOrder(board, domainFilter || 'security_governance', { optimizeFor });
+    console.log(JSON.stringify({ ...board, fallbackOrder }, null, 2));
     return;
   }
 
