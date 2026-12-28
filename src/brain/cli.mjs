@@ -12,8 +12,9 @@ import {
   saveCheckpoint,
 } from './coordinator.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GLOBAL_POLICY_PATH, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitments.mjs';
@@ -257,7 +258,7 @@ function printBrainHelp() {
       '',
       'Actions:',
       '  status | capsule | context | audit | council | arbitrate | resume | lock-status | recover',
-      '  models | route | health | policy | use-executor | join | classify | doctor | commitments | budget | radar | relay | deviations',
+      '  models | route | health | policy | use-executor | join | classify | conformance | doctor | commitments | budget | radar | relay | deviations',
       '  host-state | index',
       '',
       'No-op flags (never invoke an adapter, never run an audit):',
@@ -277,6 +278,39 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
   const [action, ...rest] = argv;
   const { flags, positional } = parseFlags(rest);
+
+  if (action === 'conformance') {
+    const provider = String(stringFlag(flags, 'provider') || positional[0] || '').trim().toLowerCase();
+    if (!provider || !/^[a-z][a-z0-9._-]*$/.test(provider) || Object.hasOwn(Object.prototype, provider)) {
+      throw new Error('Usage: agent-governor brain conformance --provider <id> [--file <conformance.json>] [--json]');
+    }
+    const selfcheckCandidates = [
+      process.env.TRASUNTO_SELFCHECK_ROOT,
+      join(homedir(), 'Trasunto', 'platform', 'trasunto-selfcheck'),
+      join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace', 'trasunto-selfcheck'),
+    ].filter(Boolean);
+    const selfcheck = selfcheckCandidates.find((d) => existsSync(join(d, 'src', 'conformance.mjs'))) || '';
+    if (!selfcheck) {
+      throw new Error('CONFORMANCE_RUNNER_NOT_FOUND: set TRASUNTO_SELFCHECK_ROOT or install trasunto-selfcheck.');
+    }
+    const file = stringFlag(flags, 'file') || join(selfcheck, 'conformance', `${provider}.json`);
+    if (!existsSync(file)) {
+      throw new Error(`CONFORMANCE_SPEC_NOT_FOUND: ${file}`);
+    }
+    const runner = join(selfcheck, 'src', 'conformance.mjs');
+    const res = spawnSync(process.execPath, [runner, file, ...(flags.json ? ['--json'] : [])], {
+      encoding: 'utf8',
+      timeout: 120_000,
+      env: process.env,
+    });
+    if (res.error || res.signal) {
+      throw new Error(`CONFORMANCE_RUNNER_FAILED: ${res.error?.message || `signal ${res.signal}`}`);
+    }
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    process.exitCode = res.status ?? 1;
+    return;
+  }
 
   if (action === 'classify') {
     const repoFlag = stringFlag(flags, 'repo') || process.cwd();

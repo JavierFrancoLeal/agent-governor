@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { runGovernorCheck } from "./governor.mjs";
@@ -198,6 +200,16 @@ const TOOLS = [
     description: "Brain Coordinator: inspect persistent circuit-breakers, Bayesian reliability priors, and 2x recurring failure patterns ready for 3R promotion.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "agent_governor_brain_conformance",
+    description:
+      "Brain Coordinator: run the host-agnostic conformance suite for one provider at 0 LLM tokens (constitution, Stratum-0 first, traceability footer, DISK_LOCK, commit gate, fresh audit crediting, --no-ptc, read-only auditor isolation, negative control).",
+    inputSchema: {
+      type: "object",
+      properties: { provider: { type: "string", description: "Adapter id, for example minimax." } },
+      required: ["provider"],
+    },
+  },
 ];
 
 function sendJsonRpc(msg) {
@@ -295,6 +307,50 @@ export function handleMcpToolCall(name, args = {}) {
 
     case "agent_governor_brain_health":
       return summarizeHealth();
+
+    case "agent_governor_brain_conformance": {
+      const provider = String(args.provider || "").trim().toLowerCase();
+      if (!provider || !/^[a-z][a-z0-9._-]*$/.test(provider) || Object.hasOwn(Object.prototype, provider)) {
+        throw new Error("agent_governor_brain_conformance requires a valid provider id");
+      }
+      const candidates = [
+        process.env.TRASUNTO_SELFCHECK_ROOT,
+        path.join(os.homedir(), "Trasunto", "platform", "trasunto-selfcheck"),
+        path.join(os.homedir(), "Documents", "deepseek-harness", "default-workspace", "trasunto-selfcheck"),
+      ].filter(Boolean);
+      const selfcheck = candidates.find((d) => fs.existsSync(path.join(d, "src", "conformance.mjs"))) || "";
+      if (!selfcheck) {
+        throw new Error("CONFORMANCE_RUNNER_NOT_FOUND: set TRASUNTO_SELFCHECK_ROOT");
+      }
+      const file = path.join(selfcheck, "conformance", `${provider}.json`);
+      if (!fs.existsSync(file)) {
+        throw new Error(`CONFORMANCE_SPEC_NOT_FOUND: ${file}`);
+      }
+      const res = spawnSync(process.execPath, [path.join(selfcheck, "src", "conformance.mjs"), file, "--json"], {
+        encoding: "utf8",
+        timeout: 120_000,
+        env: process.env,
+      });
+      if (res.error || res.signal) {
+        throw new Error(`CONFORMANCE_RUNNER_FAILED: ${res.error?.message || `signal ${res.signal}`}`);
+      }
+      if (!res.stdout) {
+        throw new Error("CONFORMANCE_EMPTY_OUTPUT: " + String(res.stderr || "").slice(0, 400));
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch (err) {
+        throw new Error(`CONFORMANCE_UNPARSEABLE_OUTPUT: ${err?.message || err}`);
+      }
+      if (!parsed || typeof parsed !== "object" || String(parsed.provider || "").toLowerCase() !== provider) {
+        throw new Error(`CONFORMANCE_PROVIDER_MISMATCH: expected "${provider}", got "${String(parsed?.provider || "")}"`);
+      }
+      if (typeof parsed.exitCode === "number" && res.status !== parsed.exitCode) {
+        throw new Error(`CONFORMANCE_EXIT_MISMATCH: process exited ${res.status} vs reported ${parsed.exitCode}`);
+      }
+      return parsed;
+    }
 
     default:
       throw new Error(`Unknown MCP tool: ${name}`);

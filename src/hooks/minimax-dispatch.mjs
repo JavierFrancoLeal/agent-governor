@@ -51,7 +51,7 @@ function isReadOnlyAuditorEnv(env = process.env) {
   const depth = Number(env?.BRAIN_AUDITOR_DEPTH || 0);
   return Number.isFinite(depth) && depth >= 1;
 }
-const SAFE_MCP_READONLY_RE = /^mcp__agent-governor__agent_governor_(?:check|red_first|dual_brain_gate|source_pin|browser_gate|contrast_pair|brain_status|brain_capsule|brain_models|brain_health)$/;
+const SAFE_MCP_READONLY_RE = /^mcp__agent-governor__agent_governor_(?:check|red_first|dual_brain_gate|source_pin|browser_gate|contrast_pair|brain_status|brain_capsule|brain_models|brain_health|brain_conformance)$/;
 const MAX_INNER_OPS = 8;
 const GUARD_TIMEOUT_MS = 5000;
 const TRACKER_TIMEOUT_MS = 6000;
