@@ -127,16 +127,36 @@ test('VN3: Leaderboard computes efficiency with costTier + health and supports C
   }
 });
 
-test('VN4: CLI brain leaderboard --repo <tmp> --json runs at 0 tokens', async () => {
+test('VN4: CLI brain leaderboard --repo <tmp> --json runs at 0 tokens with live fallbackOrder and byModelTier', async () => {
   const repo = makeTempGitRepo('ag-vn-cli-');
   const origLog = console.log;
   const captured = [];
   console.log = (...args) => captured.push(args.join(' '));
   try {
+    const ledgerDir = join(repo, '.git', 'brain-coordinator');
+    mkdirSync(ledgerDir, { recursive: true });
+    writeFileSync(
+      join(ledgerDir, 'task-ledger.jsonl'),
+      JSON.stringify({
+        eventType: 'AUDIT_VERDICT',
+        seq: 1,
+        timestamp: '2026-12-28T20:00:00.000Z',
+        candidateHash: 'M1',
+        actor: 'codex',
+        family: 'openai',
+        verdict: 'PASS',
+        meta: { model: 'gpt-6.2-sol', tier: 'standard', effort: 'medium' },
+      }) + '\n',
+    );
     await runBrainCli(['leaderboard', '--repo', repo, '--json']);
     const parsed = JSON.parse(captured.join('\n'));
     assert.equal(parsed.schemaVersion, 'via-negativa-leaderboard.v1');
     assert.ok(Array.isArray(parsed.overall));
+    assert.ok(Array.isArray(parsed.fallbackOrder?.candidates));
+    assert.ok(Array.isArray(parsed.byModelTier));
+    assert.equal(parsed.byModelTier.length, 1);
+    assert.equal(parsed.byModelTier[0].model, 'gpt-6.2-sol');
+    assert.equal(parsed.byModelTier[0].effort, 'medium');
   } finally {
     console.log = origLog;
     rmSync(repo, { recursive: true, force: true });
@@ -313,6 +333,29 @@ test('VN6+LB4+AD1: Phase 2 fallback queue (quota/privacy/quarantine), LockBacken
     });
     const fb = buildFallbackOrder(board, 'general', { optimizeFor: 'efficiency', nowMs });
     assert.deepEqual(fb.candidates.map((c) => c.adapter), ['healthy1', 'healthy2']);
+
+    // Uninstalled drivers (via probe OR generic-cli missing binary without probe) are excluded from fallbackOrder
+    const uninstalledBoard = buildEmpiricalLeaderboard({
+      repoRoots: [repo],
+      nowMs,
+      policy: {
+        activeAdapters: ['healthy1', 'missingBin', 'customMissingCli'],
+        adapters: {
+          healthy1: { family: 'minimax', costTier: 'subscription', privacy: 'local-cli', enabled: true },
+          missingBin: { family: 'openai', costTier: 'subscription', privacy: 'local-cli', enabled: true },
+          customMissingCli: { app: 'generic-cli', bin: 'nonexistent-custom-auditor-xyz', family: 'custom', costTier: 'free-cli', privacy: 'local-cli', enabled: true },
+        },
+      },
+      health: { adapters: {} },
+      driverProbes: {
+        healthy1: { installed: true, cliVersion: '0.9.2', versionDrifted: false, invariantsOk: true },
+        missingBin: { installed: false, cliVersion: 'unknown', versionDrifted: false, invariantsOk: true },
+        customMissingCli: { installed: true, cliVersion: '0.0.1', versionDrifted: false, invariantsOk: true },
+      },
+    });
+    const fbInstalled = buildFallbackOrder(uninstalledBoard, 'general', { nowMs });
+    assert.deepEqual(fbInstalled.candidates.map((c) => c.adapter), ['healthy1']);
+    assert.equal(uninstalledBoard.overall.find((r) => r.adapter === 'customMissingCli')?.installed, false);
 
     // LockBackend.publish() enforces fencing token + Git Ref CAS
     const backend = createLocalPosixBackend({ nodeId: 'p2-node' });

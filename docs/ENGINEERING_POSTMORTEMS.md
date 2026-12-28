@@ -88,8 +88,17 @@ tags:
   - The scanner now distinguishes additive signs before regular expressions from paired update operators followed by division.
   - The paired classifier tests in `test/minimax-dispatch-class.test.mjs` exercise the reported forms and ordinary read-only examples. The classifier covers a restricted subset of JavaScript and cannot provide runtime isolation.
 
+- **CASE-015** `[ci-drift]` · `2026-12-28` · `status: compiled`
+  - **Root Cause:** `brain leaderboard` and `brain route` lacked live `probeAllDrivers()` / `buildFallbackOrder()` wiring and `installed: false` filtering, `AUDIT_VERDICT` omitted `meta: { model, tier, effort }`, and Codex model fallback could re-read a drifted catalog after invocation.
+  - **Permanent Fix:** Wired `probeAllDrivers()` (including `installed` availability) and `buildFallbackOrder()` into `brain leaderboard` and `brain route`, persisted `meta: { model, tier, effort }` on `AUDIT_VERDICT` with pre-invocation `actualModel`/`actualTier`/`actualEffort` stamping, and added `byModelTier` empirical segmentation in `src/brain/via-negativa.mjs`.
+  - **Executable Oracle:** `test/via-negativa-and-lock-backend.test.mjs` (`VN4` CLI schema + `fallbackOrder` + `byModelTier`, and `VN6+LB4+AD1` `installed: false` filtering).
+
 ## Open Symptoms Radar
 <!-- Record unresolved 1x anomalies here with status: open -->
+
+- **CASE-016** `[ci-drift]` · `2026-12-28` · `status: open`
+  - **Symptom:** Mid-task priority detours can overwrite an agent's active in-session step checklist instead of preserving a parent-task stack, causing premature completion signals until a deterministic task-stack gate is implemented.
+  - **Planned Action:** Add a lightweight persistent task-stack (`push`/`pop`/`resume`) in `brain commitments` or a PreInvocation reminder gate once recurring.
 
 - **CASE-005** `[governed-browser]` · `2026-12-15` · `status: open`
   - **Symptom:** `governed-browser` click-gate classifier (`src/engines/governed-browser.mjs`) marks non-committing preview controls such as `--selector "#preview" --label "Preview payment"` as `RED` (`BRAKED`), identical to irreversible `--label "Pay" --submit`.

@@ -336,6 +336,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const driverProbes = {};
     for (const [id, info] of Object.entries(driverScan?.drivers || {})) {
       driverProbes[id] = {
+        installed: Boolean(info.installed),
         cliVersion: info.version || 'unknown',
         versionDrifted: Boolean(info.versionChanged),
         invariantsOk: !Array.isArray(info.invariantIssues) || !info.invariantIssues.some((i) => i.severity === 'error'),
@@ -491,10 +492,23 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
   if (action === 'route') {
     const state = buildHostState();
+    const driverScan = probeAllDrivers();
+    const driverProbes = {};
+    for (const [id, info] of Object.entries(driverScan?.drivers || {})) {
+      driverProbes[id] = {
+        installed: Boolean(info.installed),
+        cliVersion: info.version || 'unknown',
+        versionDrifted: Boolean(info.versionChanged),
+        invariantsOk: !Array.isArray(info.invariantIssues) || !info.invariantIssues.some((i) => i.severity === 'error'),
+      };
+    }
+    const board = buildEmpiricalLeaderboard({ repoRoots: [process.cwd()], driverProbes });
+    const empiricalFallback = buildFallbackOrder(board, 'security_governance', { optimizeFor: 'efficiency' });
     console.log(
       JSON.stringify(
         {
           ...state.routing,
+          empiricalFallback,
           updatedAt: state.updatedAt,
           offPeak: state.offPeak,
           alerts: state.alerts,
@@ -1187,6 +1201,13 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         prior: freshCp?.revision === auditedRevision ? (freshCp?.taskId || '') : '',
         revisionHash: auditedRevision,
       });
+      const effectiveModel = resolveModelForAdapter(res.spec, tier);
+      const reportedModel = Object.hasOwn(res.spec, 'actualModel') ? res.spec.actualModel : (effectiveModel.model || '');
+      const auditMeta = {
+        model: reportedModel,
+        tier: Object.hasOwn(res.spec, 'actualTier') ? res.spec.actualTier : (effectiveModel.tier || tier),
+        effort: Object.hasOwn(res.spec, 'actualEffort') ? res.spec.actualEffort : (effectiveModel.effort || ''),
+      };
       let ledgerRecorded = false;
       let cpRelease = null;
       try {
@@ -1240,6 +1261,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             family: res.spec.effectiveFamily || res.spec.family || '',
             eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
             verdict: auditVerdict,
+            meta: auditMeta,
           });
           ledgerRecorded = true;
         }
@@ -1259,6 +1281,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           family: res.spec.effectiveFamily || res.spec.family || '',
           eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
           verdict: auditVerdict,
+          meta: auditMeta,
         });
       }
       const requestedAuditor = typeof flags.auditor === 'string' && flags.auditor.trim()
@@ -1267,7 +1290,6 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       const didFailover = Boolean(requestedAuditor && res.id !== requestedAuditor);
       // The envelope carries the verdict, the scope and the provenance that really ran as fields:
       // the tracker must not re-derive any of them from the audit text.
-      const effectiveModel = resolveModelForAdapter(res.spec, tier);
       console.log(
         JSON.stringify(
           {
@@ -1275,8 +1297,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             ...(selfAudit ? { selfAudit: true } : {}),
             ...(didFailover ? { failover: true, failoverFrom: requestedAuditor, failoverReason: res.failures } : {}),
             family: res.spec.effectiveFamily || res.spec.family,
-            tier: effectiveModel.tier || tier,
-            model: effectiveModel.model || '',
+            tier: auditMeta.tier,
+            model: reportedModel,
             status: 'ok',
             verdict: auditVerdict,
             isolation,
@@ -1540,6 +1562,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         report,
         audit: auditRes.output,
       });
+      const resumeEffectiveModel = resolveModelForAdapter(auditRes.spec, 'frontier');
+      const resumeMeta = {
+        model: Object.hasOwn(auditRes.spec, 'actualModel') ? auditRes.spec.actualModel : (resumeEffectiveModel.model || ''),
+        tier: Object.hasOwn(auditRes.spec, 'actualTier') ? auditRes.spec.actualTier : (resumeEffectiveModel.tier || 'frontier'),
+        effort: Object.hasOwn(auditRes.spec, 'actualEffort') ? auditRes.spec.actualEffort : (resumeEffectiveModel.effort || ''),
+      };
       safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
         taskId,
         worktree: root,
@@ -1551,6 +1579,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         family: auditRes.spec.effectiveFamily || auditRes.spec.family || '',
         eventType: selfAudit ? 'AUDIT_VERDICT_SELF' : 'AUDIT_VERDICT',
         verdict: extractAuditVerdict(auditRes.output, auditRes.spec.effectiveFamily || auditRes.spec.family || ''),
+        meta: resumeMeta,
       });
       if (transferred) finishHandoff(context, currentOwner);
     } finally {

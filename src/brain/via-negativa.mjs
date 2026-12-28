@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { isAdapterAvailable } from './adapters.mjs';
 import { loadHealth } from './health.mjs';
 import { inferFamilyFromModel, listResolvedModels } from './models.mjs';
 import { isAdapterEligible, isAdapterEnabled, loadPolicy } from './policy.mjs';
@@ -269,8 +270,9 @@ export function analyzeLedgerEvents(
 
   const byAdapter = new Map();
   const byDomainAdapter = new Map();
+  const byModelTier = new Map();
 
-  function getBuckets(actor, family, domain) {
+  function getBuckets(actor, family, domain, meta = null) {
     if (!byAdapter.has(actor)) byAdapter.set(actor, emptyBucket(actor, family, 'all'));
     const overall = byAdapter.get(actor);
     if (!overall.family && family) overall.family = family;
@@ -281,7 +283,26 @@ export function analyzeLedgerEvents(
     const dom = byDomainAdapter.get(dk);
     if (!dom.family && family) dom.family = family;
     if (family && !dom.families.includes(family)) dom.families.push(family);
-    return [overall, dom];
+
+    const out = [overall, dom];
+    const model = String(meta?.model || '').trim();
+    if (model) {
+      const tier = String(meta?.tier || '').trim().toLowerCase() || 'unknown';
+      const effort = String(meta?.effort || '').trim().toLowerCase() || 'medium';
+      const mk = JSON.stringify([actor, model, tier, effort]);
+      if (!byModelTier.has(mk)) {
+        const b = emptyBucket(actor, family, 'all');
+        b.model = model;
+        b.tier = tier;
+        b.effort = effort;
+        byModelTier.set(mk, b);
+      }
+      const mb = byModelTier.get(mk);
+      if (!mb.family && family) mb.family = family;
+      if (family && !mb.families.includes(family)) mb.families.push(family);
+      out.push(mb);
+    }
+    return out;
   }
 
   for (const [cand, entries] of verdictsByCandidate.entries()) {
@@ -308,7 +329,7 @@ export function analyzeLedgerEvents(
       const w = decayWeight(ev.timestamp, nowMs, halfLifeDays);
       const kind = normalizeVerdictKind(ev.verdict);
       const famKey = family || actor;
-      const buckets = getBuckets(actor, family, domain);
+      const buckets = getBuckets(actor, family, domain, ev.meta);
 
       let outcome;
       if (kind === 'UNPARSED') {
@@ -339,6 +360,7 @@ export function analyzeLedgerEvents(
   return {
     byAdapter,
     byDomainAdapter,
+    byModelTier,
     eventCount: events.length,
     candidateCount: verdictsByCandidate.size,
   };
@@ -352,6 +374,7 @@ function mergeBuckets(targetMap, sourceMap) {
         family: src.family,
         families: [...(src.families || (src.family ? [src.family] : []))],
         domain: src.domain,
+        ...(src.model ? { model: src.model, tier: src.tier || '', effort: src.effort || '' } : {}),
         raw: { ...src.raw },
         decayed: { ...src.decayed },
         lastEventAt: src.lastEventAt,
@@ -408,6 +431,7 @@ export function scoreBucket(
     privacyEligible = true,
     effectiveFamily = '',
     driverProbe = null,
+    installedOverride = null,
   } = {},
 ) {
   const d = bucket.decayed;
@@ -431,11 +455,14 @@ export function scoreBucket(
   const primaryFamily = effectiveFamily || bucket.family || '';
   const families = [...new Set([primaryFamily, ...(bucket.families || [])].filter(Boolean))];
   const driverVersion = driverProbe?.cliVersion || 'unknown';
+  const installed = typeof installedOverride === 'boolean'
+    ? installedOverride
+    : (driverProbe && Object.hasOwn(driverProbe, 'installed') ? driverProbe.installed !== false : true);
   const lifecycleState = deriveLifecycleState({ healthEntry, driverProbe, coldStart });
   const capabilityFingerprint = computeCapabilityFingerprint({
     adapter: bucket.adapter,
-    model: resolvedModels?.standard || resolvedModels?.frontier || '',
-    effort: 'medium',
+    model: bucket.model || resolvedModels?.standard || resolvedModels?.frontier || '',
+    effort: bucket.effort || 'medium',
     driverVersion,
   });
 
@@ -444,7 +471,9 @@ export function scoreBucket(
     family: primaryFamily,
     families,
     domain: bucket.domain,
+    ...(bucket.model ? { model: bucket.model, tier: bucket.tier || '', effort: bucket.effort || '' } : {}),
     enabled: enabled !== false,
+    installed,
     privacyEligible: privacyEligible !== false,
     lifecycleState,
     driverVersion,
@@ -498,6 +527,7 @@ export function buildEmpiricalLeaderboard({
 
   const mergedOverall = new Map();
   const mergedByDomain = new Map();
+  const mergedByModelTier = new Map();
   let totalEvents = 0;
   const scannedRepos = [];
   const seenLedgers = new Set();
@@ -514,6 +544,7 @@ export function buildEmpiricalLeaderboard({
     const analyzed = analyzeLedgerEvents(events, { repoRoot: canonicalRoot, nowMs, halfLifeDays });
     mergeBuckets(mergedOverall, analyzed.byAdapter);
     mergeBuckets(mergedByDomain, analyzed.byDomainAdapter);
+    mergeBuckets(mergedByModelTier, analyzed.byModelTier);
   }
 
   // Ensure all configured adapters appear (as coldStart if they have 0 verdicts yet)
@@ -538,9 +569,16 @@ export function buildEmpiricalLeaderboard({
     const privacyEligible = !(spec.privacy === 'external-api' && !effectivePolicy?.privacy?.allowExternalApi) &&
       (elig.ok || !/allowExternalApi/i.test(String(elig.reason || '')));
     const effectiveFamily = inferFamilyFromModel(
-      compactModels?.frontier || compactModels?.standard || '',
-      spec.family || bucket.family || '',
+      bucket.model || compactModels?.frontier || compactModels?.standard || '',
+      bucket.family || spec.family || '',
     );
+    const driverProbe = driverProbes?.[bucket.adapter] || null;
+    const installedOverride =
+      spec.app === 'generic-cli' || spec.bin
+        ? isAdapterAvailable(bucket.adapter, spec)
+        : (driverProbe && Object.hasOwn(driverProbe, 'installed')
+            ? driverProbe.installed !== false
+            : (spec.app ? isAdapterAvailable(bucket.adapter, spec) : true));
     return scoreBucket(bucket, {
       healthEntry,
       costTier: spec.costTier || 'subscription',
@@ -548,7 +586,8 @@ export function buildEmpiricalLeaderboard({
       enabled: isAdapterEnabled(effectivePolicy, bucket.adapter),
       privacyEligible,
       effectiveFamily,
-      driverProbe: driverProbes?.[bucket.adapter] || null,
+      driverProbe,
+      installedOverride,
     });
   }
 
@@ -578,6 +617,10 @@ export function buildEmpiricalLeaderboard({
     };
   }
 
+  const byModelTier = [...mergedByModelTier.values()]
+    .map(enrichRow)
+    .sort((a, b) => b.qualityScore - a.qualityScore || b.efficiencyScore - a.efficiencyScore);
+
   return {
     schemaVersion: 'via-negativa-leaderboard.v1',
     generatedAt: new Date(nowMs).toISOString(),
@@ -587,6 +630,7 @@ export function buildEmpiricalLeaderboard({
     totalEvents,
     overall,
     efficiencyRanking,
+    byModelTier,
     byDomain,
   };
 }
@@ -610,7 +654,7 @@ export function buildFallbackOrder(
   const domainRows = leaderboard?.byDomain?.[domain]?.rankings || [];
   const overallRows = leaderboard?.overall || [];
   const isEligibleRow = (r) => {
-    if (r.enabled === false || r.privacyEligible === false) return false;
+    if (r.enabled === false || r.installed === false || r.privacyEligible === false) return false;
     if (r.lifecycleState === 'QUARANTINED') return false;
     const circuitUntil = r.health?.circuitOpenUntil ? Date.parse(r.health.circuitOpenUntil) : NaN;
     if (Number.isFinite(circuitUntil) && circuitUntil > nowMs) return false;
@@ -663,7 +707,7 @@ export function recommendForDomain(
 
   const forbidden = new Set(forbidFamilies.map((f) => String(f || '').trim().toLowerCase()).filter(Boolean));
   const isColdEligible = (r) => {
-    if (!r.coldStart || r.enabled === false || r.privacyEligible === false || r.lifecycleState === 'QUARANTINED') return false;
+    if (!r.coldStart || r.enabled === false || r.installed === false || r.privacyEligible === false || r.lifecycleState === 'QUARANTINED') return false;
     const circuitUntil = r.health?.circuitOpenUntil ? Date.parse(r.health.circuitOpenUntil) : NaN;
     if (Number.isFinite(circuitUntil) && circuitUntil > nowMs) return false;
     const quotaUntil = r.health?.quotaRefreshAt ? Date.parse(r.health.quotaRefreshAt) : NaN;

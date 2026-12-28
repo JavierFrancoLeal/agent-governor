@@ -312,6 +312,28 @@ function resolveDshOverlay(filename) {
   return candidates.find(p => existsSync(p)) || '';
 }
 
+function readDshOverlayModel(overlayPath) {
+  if (!overlayPath || !existsSync(overlayPath)) return '';
+  try {
+    const raw = readFileSync(overlayPath, 'utf8');
+    const re = /^\s*(?:["']model["']|model)\s*:\s*("(?:\\.|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|[^#\r\n]+)/gm;
+    let last = '';
+    for (let m = re.exec(raw); m; m = re.exec(raw)) {
+      let val = m[1].trim();
+      if (val.startsWith('"') && val.endsWith('"')) {
+        try { val = JSON.parse(val); } catch { val = val.slice(1, -1); }
+      } else if (val.startsWith("'") && val.endsWith("'")) {
+        val = val.slice(1, -1).replace(/''/g, "'");
+      }
+      val = String(val).trim();
+      if (val) last = val;
+    }
+    return last;
+  } catch {
+    return '';
+  }
+}
+
 export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve, reject) => {
     const MAX_BUFFER = 16 * 1024 * 1024;
@@ -477,6 +499,10 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
   }
 
   const resolved = resolveModelForAdapter(spec, tier);
+  spec.actualModel = resolved.model || '';
+  spec.actualTier = resolved.tier || tier;
+  spec.actualEffort = resolved.effort || '';
+  spec.effectiveFamily = inferFamilyFromModel(spec.actualModel, spec.family || '');
 
   if (spec.app === 'codex') {
     const bin = localBin('codex');
@@ -510,7 +536,12 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     } catch (err) {
       // Model-level fallback: if a cached slug became invalid/deprecated, retry using account default (omit -m).
       if (err.modelUnavailable && resolved.model) {
-        return await runSubprocess(bin, buildArgs(null), execOpts);
+        const out = await runSubprocess(bin, buildArgs(null), execOpts);
+        spec.actualModel = '';
+        spec.actualTier = resolved.tier || tier;
+        spec.actualEffort = effort;
+        spec.effectiveFamily = 'openai';
+        return out;
       }
       throw err;
     }
@@ -532,7 +563,13 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     }
     const perm = mode === 'execute' ? 'workspace-write' : 'read-only';
     const args = ['--profile', 'headless'];
-    if (overlay) args.push('--patch', overlay);
+    if (overlay) {
+      args.push('--patch', overlay);
+      spec.actualModel = readDshOverlayModel(overlay) || overlayName;
+    } else {
+      spec.actualModel = 'headless-default';
+    }
+    spec.effectiveFamily = inferFamilyFromModel(spec.actualModel, spec.family || 'deepseek');
     // In read-only audit/council mode, apply the Stratum-0 Cordis overlay (preferring
     // audit-pure-diff.yml when the full diff fits untruncated so deepseek-v4-pro finishes in 1
     // single turn instead of 13+ read loops; falling back to audit-readonly.yml when truncated or
@@ -544,7 +581,14 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       const readonlyOverlay =
         (usePureDiff ? resolveDshOverlay('audit-pure-diff.yml') : null) ||
         resolveDshOverlay('audit-readonly.yml');
-      if (readonlyOverlay) args.push('--patch', readonlyOverlay);
+      if (readonlyOverlay) {
+        args.push('--patch', readonlyOverlay);
+        const readonlyModel = readDshOverlayModel(readonlyOverlay);
+        if (readonlyModel) {
+          spec.actualModel = readonlyModel;
+          spec.effectiveFamily = inferFamilyFromModel(spec.actualModel, spec.family || 'deepseek');
+        }
+      }
       if (dshDiff.trim()) {
         const diffLabel = usePureDiff
           ? 'All tools are disabled; the git status and unified diff (unstaged/HEAD) are embedded below — answer directly in a single turn'
@@ -788,6 +832,9 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       : ['exec', ...(strictNoPtc ? ['--no-ptc'] : []), '--cwd', root, '--output-format', 'text', '--permission', 'smart', '--model', model];
     if (!/MiniMax-M3(?:$|[^.])/i.test(model)) {
       args.push('--effort', effort);
+      spec.actualEffort = effort;
+    } else {
+      spec.actualEffort = '';
     }
     if (isAudit) {
       // `mcode exec review` reviews the diff and never receives this prompt, so it can only answer
