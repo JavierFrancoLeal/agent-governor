@@ -1,8 +1,10 @@
 import {
   acceptHandoff,
   acquireWriter,
+  buildPlainWorkspaceManifest,
   finishHandoff,
   handoff,
+  initPlainWorkspaceBaseline,
   transferLedgerOwner,
   lockStatus,
   parseDiskLock,
@@ -11,6 +13,7 @@ import {
   releaseWriter,
   revision,
   saveCheckpoint,
+  verifyPlainWorkspaceBaseline,
 } from './coordinator.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -22,7 +25,8 @@ import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitm
 import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
-import { classifyTaskTier, isCouncilEligibleAdapter } from './task-router.mjs';
+import { classifyTaskTier, deriveAuditObligation, isCouncilEligibleAdapter } from './task-router.mjs';
+import { writeAtomicAuditReceipt } from '../hooks/brain-coordinator-state.mjs';
 import { buildScorecard, formatScorecardText } from '../hooks/shadow-scorecard.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
@@ -113,7 +117,7 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json', 'all-repos']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json', 'all-repos', 'allow-non-git', 'init-baseline']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
@@ -157,6 +161,63 @@ function parseFlags(argv) {
   return { flags, positional };
 }
 
+export function buildAuditHeadCommitFallback(root, { maxDiffBytes = 24 * 1024 } = {}) {
+  try {
+    const statRes = spawnSync('git', ['-C', root, 'show', '--stat', '--format=commit %H%n%s', 'HEAD'], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+    });
+    if (statRes.status !== 0 || !String(statRes.stdout || '').trim()) return null;
+    const diffRes = spawnSync('git', ['-C', root, 'show', '--format=', '--no-color', 'HEAD'], {
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    let diff = diffRes.status === 0 ? String(diffRes.stdout || '').trimEnd() : '';
+    if (Buffer.byteLength(diff, 'utf8') > maxDiffBytes) {
+      diff = `${Buffer.from(diff, 'utf8').subarray(0, maxDiffBytes).toString('utf8')}\n...[truncated]`;
+    }
+    return {
+      head_commit_stat: String(statRes.stdout || '').trimEnd(),
+      head_commit_diff: diff,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function diagnosePreSkippedAdapter(
+  requested,
+  chosenId,
+  { policy = {}, health = {}, forbidFamilies = [], isAvailable = isAdapterAvailable } = {},
+) {
+  const req = String(requested || '').trim();
+  if (!req || req === chosenId) return null;
+  const spec = policy?.adapters?.[req];
+  if (!spec) {
+    return { adapter: req, errorClass: 'UNKNOWN_ADAPTER', skippedBeforeRun: true };
+  }
+  if (spec.enabled === false) {
+    return { adapter: req, errorClass: 'ADAPTER_DISABLED', skippedBeforeRun: true };
+  }
+  const fam = String(spec.effectiveFamily || spec.family || '').trim().toLowerCase();
+  if (fam && Array.isArray(forbidFamilies) && forbidFamilies.map((f) => String(f || '').toLowerCase()).includes(fam)) {
+    return { adapter: req, errorClass: 'FORBIDDEN_SAME_FAMILY', skippedBeforeRun: true };
+  }
+  if (!isAvailable(spec)) {
+    return { adapter: req, errorClass: 'ADAPTER_UNAVAILABLE', skippedBeforeRun: true };
+  }
+  const h = health?.adapters?.[req];
+  if (h?.circuitOpenUntil && Date.parse(h.circuitOpenUntil) > Date.now()) {
+    return {
+      adapter: req,
+      errorClass: `CIRCUIT_OPEN:${h.lastErrorClass || 'UNKNOWN'}`,
+      circuitOpenUntil: h.circuitOpenUntil,
+      skippedBeforeRun: true,
+    };
+  }
+  return { adapter: req, errorClass: 'ROUTER_PREEMPTED', skippedBeforeRun: true };
+}
+
 async function runWithFallback(
   policy,
   roleName,
@@ -193,6 +254,17 @@ async function runWithFallback(
       err.all4RUnavailable = true;
       err.failures = failures;
       throw err;
+    }
+    if (tried.length === exclude.length) {
+      const requestedOverride =
+        roleName === 'auditor' ? auditorOverride : roleName === 'executor' ? executorOverride : arbiterOverride;
+      const preSkip = diagnosePreSkippedAdapter(requestedOverride, chosen.id, {
+        policy,
+        health,
+        forbidFamilies: roleName === 'auditor' ? forbidAuditorFamilies : roleName === 'arbiter' ? forbidArbiterFamilies : [],
+        isAvailable: isAdapterAvailable,
+      });
+      if (preSkip) failures.push(preSkip);
     }
     try {
       const output = await runner(chosen.id, chosen.spec, roles);
@@ -938,6 +1010,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       ...DEFAULT_MEMBER_TIERS,
       ...(policy.council?.memberTiers || {}),
     };
+    const councilObligation = deriveAuditObligation({
+      prompt: question,
+      hasMutations: false,
+      policyVersion: policy.version || 2,
+      source: 'council',
+    });
     const requested = typeof flags.members === 'string'
       ? flags.members.split(',').map(s => s.trim()).filter(Boolean)
       : [...defaultMembers];
@@ -963,9 +1041,15 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           continue;
         }
         const spec = elig.spec;
+        const derivedSymmetricTier =
+          councilObligation.tier === 'frontier'
+            ? 'frontier'
+            : councilObligation.tier === 'standard'
+              ? (memberTiers[id] === 'frontier' ? 'frontier' : 'standard')
+              : (memberTiers[id] || 'standard');
         const memberTier = typeof flags.tier === 'string'
           ? flags.tier
-          : (isSymmetric ? (memberTiers[id] || 'standard') : 'frontier');
+          : (isSymmetric ? derivedSymmetricTier : 'frontier');
         const resolved = resolveModelForAdapter(spec, memberTier);
         const effectiveFamily = inferFamilyFromModel(resolved.model, spec.family);
         if (seenFamilies.has(effectiveFamily)) {
@@ -1044,9 +1128,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
 
   const explicitRepo = typeof flags.repo === 'string' && flags.repo.trim() ? flags.repo.trim() : '';
-  const allowNonGitAction =
-    (action === 'audit' || action === 'status' || action === 'capsule') &&
-    Boolean(flags['allow-non-git'] || explicitRepo);
+  const allowNonGitAction = action === 'audit' || action === 'status' || action === 'capsule';
   const targetCwd = explicitRepo || process.cwd();
   const { root, dir, isGit = true } = project(targetCwd, { allowNonGit: allowNonGitAction });
   const policy = loadPolicy(root);
@@ -1168,6 +1250,65 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   }
 
   if (action === 'audit') {
+    if (typeof flags.auditor === 'string' && flags.auditor.trim().startsWith('-')) {
+      throw new Error(`Invalid --auditor value: ${flags.auditor}`);
+    }
+    const workspaceType = isGit ? 'git' : 'plain';
+    let plainCheck = null;
+    if (!isGit) {
+      if (flags['init-baseline']) {
+        try {
+          const initRes = initPlainWorkspaceBaseline(root);
+          console.log(JSON.stringify({
+            workspace_type: 'plain',
+            status: 'initialized',
+            root: initRes.root,
+            workspace_id: initRes.workspace_id,
+            baseline_path: initRes.baselinePath,
+            manifest_digest: initRes.manifest.digest,
+            file_count: initRes.manifest.file_count,
+          }, null, 2));
+          return;
+        } catch (err) {
+          console.log(JSON.stringify({
+            workspace_type: 'plain',
+            status: 'error',
+            reason: err?.code || 'PLAIN_BASELINE_INIT_FAILED',
+            error: err?.message || String(err),
+            root,
+          }, null, 2));
+          process.exitCode = 2;
+          return;
+        }
+      }
+      try {
+        plainCheck = verifyPlainWorkspaceBaseline(root);
+      } catch (err) {
+        console.log(JSON.stringify({
+          workspace_type: 'plain',
+          status: 'error',
+          reason: err?.code || 'PLAIN_WORKSPACE_MANIFEST_FAILED',
+          error: err?.message || String(err),
+          root,
+        }, null, 2));
+        process.exitCode = 2;
+        return;
+      }
+      if (!plainCheck.ok) {
+        console.log(JSON.stringify({
+          workspace_type: 'plain',
+          status: 'error',
+          reason: plainCheck.reason,
+          root: plainCheck.root,
+          workspace_id: plainCheck.workspace_id,
+          baseline_path: plainCheck.baselinePath,
+          manifest_digest: plainCheck.manifest?.digest || '',
+          hint: 'Initialize external tamper-evident baseline with: agent-governor brain audit --init-baseline',
+        }, null, 2));
+        process.exitCode = 2;
+        return;
+      }
+    }
     const rawTier = typeof flags.tier === 'string' ? flags.tier : 'frontier';
     const tier = rawTier.trim().toLowerCase() === 'auto'
       ? classifyTaskTier({ prompt: typeof flags.prompt === 'string' ? flags.prompt : '', repoRoot: root }).tier
@@ -1190,10 +1331,29 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const effectiveExecutor = explicitExecutor || priorExecutor;
     const inheritPriorExecFamily = sameRev && (!explicitExecutor || explicitExecutor === priorExecutor);
     const priorExecutorFamily = inheritPriorExecFamily ? (priorCp?.executorFamily || '') : '';
+    const cleanGitTree = isGit && !String(capsule.changes || '').trim();
+    const headCommitFallback = cleanGitTree ? buildAuditHeadCommitFallback(root) : null;
     const promptPayload =
       isolation === 'silo'
-        ? { isolation: 'silo', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes }
-        : { isolation: 'shared', revision: auditedRevision, objective: capsule.objective, changes: capsule.changes, dialogue: capsule.continuity?.dialogue || null };
+        ? {
+            isolation: 'silo',
+            workspace_type: workspaceType,
+            revision: auditedRevision,
+            objective: capsule.objective,
+            changes: capsule.changes,
+            ...(headCommitFallback || {}),
+            ...(plainCheck ? { plain_diff: plainCheck.diff } : {}),
+          }
+        : {
+            isolation: 'shared',
+            workspace_type: workspaceType,
+            revision: auditedRevision,
+            objective: capsule.objective,
+            changes: capsule.changes,
+            ...(headCommitFallback || {}),
+            ...(plainCheck ? { plain_diff: plainCheck.diff } : {}),
+            dialogue: capsule.continuity?.dialogue || null,
+          };
 
     // A versioned audit contract, when the repository carries one, is the yardstick the auditor must
     // judge against: without the pointer an auditor re-derives the intent and reports advisory
@@ -1204,9 +1364,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         'it defines the audited scope, the admissibility rule for a blocking finding, the severity ladder, ' +
         'the verdict format and the round cap. A finding that does not satisfy its admissibility rule is advisory.\n'
       : '';
+    const scopeInstruction = headCommitFallback
+      ? 'Working tree is clean at HEAD; inspect the committed HEAD diff (head_commit_stat / head_commit_diff) and relevant tests. Report findings with concrete file:line evidence.\n'
+      : 'Inspect the current staged, unstaged and untracked changes and relevant tests. Report findings with concrete file:line evidence.\n';
     const basePrompt =
       `Independent cross-family read-only audit (${isolation === 'silo' ? 'CLEAN-ROOM SILO: judge ONLY from real files/diff/tests' : 'SHARED CONTEXT'}). ` +
-      'Inspect the current staged, unstaged and untracked changes and relevant tests. Report findings with concrete file:line evidence.\n' +
+      scopeInstruction +
       contractHint +
       JSON.stringify(promptPayload);
     // P4: `mcode exec review` builds its own reviewer prompt and never receives this one, so every
@@ -1348,6 +1511,24 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           meta: auditMeta,
         });
       }
+      const explicitAuditId = (typeof flags['audit-id'] === 'string' && flags['audit-id'].trim())
+        || String(process.env.AGENT_GOVERNOR_AUDIT_ID || '').trim();
+      if (explicitAuditId && !selfAudit) {
+        try {
+          writeAtomicAuditReceipt({
+            audit_id: explicitAuditId,
+            workspace_id: root,
+            evidence_digest: auditedRevision,
+            tier: auditMeta.tier,
+            adapter: res.id,
+            family: res.spec.effectiveFamily || res.spec.family || '',
+            verdict: auditVerdict,
+            finished_at: new Date().toISOString(),
+          });
+        } catch (err) {
+          process.stderr.write(`[agent-governor] atomic receipt write warning: ${err?.message || String(err)}\n`);
+        }
+      }
       const requestedAuditor = typeof flags.auditor === 'string' && flags.auditor.trim()
         ? flags.auditor.trim()
         : (policy.roles?.auditor || '');
@@ -1357,6 +1538,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       console.log(
         JSON.stringify(
           {
+            workspace_type: workspaceType,
+            ...(plainCheck ? { manifest_digest: plainCheck.manifest.digest, baseline_path: plainCheck.baselinePath, plain_diff: plainCheck.diff } : {}),
             auditor: res.id,
             ...(selfAudit ? { selfAudit: true } : {}),
             ...(didFailover ? { failover: true, failoverFrom: requestedAuditor, failoverReason: res.failures } : {}),
