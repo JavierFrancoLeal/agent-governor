@@ -16,12 +16,14 @@ import {
   extractBackgroundTaskRef,
   enqueuePendingBackgroundAudit,
   reconcilePendingBackgroundAudits,
+  persistAuditRequest,
   recordUncreditableAudit,
   memberExplicitlyApproves,
   isStratum0OnlyOutput,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 import { classifyShellMutationEvidence } from './mutation-evidence.mjs';
+import { deriveAuditObligation } from '../brain/task-router.mjs';
 
 // An environment assignment in front of the binary (PATH=/tmp/evil codex ...) decides which program
 // really runs, while the token these regexes capture would still be the bare trusted name. A recognised
@@ -1221,15 +1223,17 @@ function parseCouncil(args, output, isBackgrounded = false) {
     if (!memberOut) continue;
     const requestedTier = tierOverride ?? pair.council.memberTiers?.[provider]
       ?? (provider === 'dsh' ? 'reflex' : 'standard');
+    const actualRawTier = String(result.tier ?? requestedTier ?? 'standard').trim().toLowerCase().replace(/^auto:/, '');
+    const rawTier = /reflex|flash/i.test(String(result.model || '')) ? 'reflex' : actualRawTier;
     const tier = proTier(requestedTier) && proTier(result.tier ?? requestedTier) &&
       !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
     // A member only votes when its own output carries an explicit approval the council recognises:
     // prose that merely ends in PASS is never a vote, and the member stays visible as uncreditable.
     if (!memberExplicitlyApproves(memberOut)) {
-      audits.push({ provider, tier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      audits.push({ provider, tier, rawTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
       continue;
     }
-    audits.push({ provider, tier, detail: 'council --symmetric' });
+    audits.push({ provider, tier, rawTier, detail: 'council --symmetric' });
   }
   return { ok: true, council: true, blocked, audits };
 }
@@ -1368,7 +1372,7 @@ function auditTarget(cmd, base) {
                 detail: matchedAudit.detail,
                 isBrainAudit: Boolean(matchedAudit.isBrainAudit),
               };
-          enqueuePendingBackgroundAudit(state, {
+          const enqueued = enqueuePendingBackgroundAudit(state, {
             taskId: bgRef.taskId,
             logPath: bgRef.logPath,
             transcriptOffset: bgRef.transcriptOffset,
@@ -1382,6 +1386,25 @@ function auditTarget(cmd, base) {
             target,
             createdAt: new Date().toISOString(),
           });
+          // F02 (I10) & F09: Only persist async request when enqueue succeeded (no collision),
+          // and correlate with explicit --audit-id from the CLI command when supplied.
+          if (enqueued && target?.root && target?.rev && !pendingAudit.council && pendingAudit.provider) {
+            try {
+              const cliAuditIdMatch = /(?:^|\s)--audit-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(cmd);
+              const explicitCliId = (cliAuditIdMatch && (cliAuditIdMatch[1] || cliAuditIdMatch[2] || cliAuditIdMatch[3])) || '';
+              const safeTaskAuditId = (explicitCliId || String(bgRef.taskId)).replace(/[^A-Za-z0-9._-]/g, '_');
+              persistAuditRequest(state, {
+                audit_id: safeTaskAuditId,
+                workspace_id: target.root,
+                evidence_digest: target.rev,
+                tier: pendingAudit.tier === 'pro' ? 'frontier' : (pendingAudit.tier || 'standard'),
+                adapter: pendingAudit.provider,
+                family: String(policy?.families?.[pendingAudit.provider] || ''),
+              });
+            } catch {
+              // non-fatal if receipt dir is unavailable
+            }
+          }
           changed = true;
         }
       } else if (matchedAudit && outputAttribution === 'unattributable' && !hasError) {
@@ -1487,6 +1510,39 @@ function auditTarget(cmd, base) {
           shellMutationRe: SHELL_MUTATION_RE,
           maskHeaderFn: maskShellForMutationScan,
         });
+        const isStratum0PassCmd =
+          !hasError &&
+          !shellEvidence.requiresAudit &&
+          !/(?:^|\s)(?:--help|-h|--version|-V)\b/.test(maskedCmd) &&
+          /(?:^|(?:&&|[;\n])\s*)(?:npm\s+(?:test|run\s+(?:test|check))|node\s+--test\b|agent-governor\s+check\b)/i.test(maskedCmd);
+        if (isStratum0PassCmd && state.auditObligation && state.auditObligation.source === 'mutation') {
+          state.turnStratum0Passed = true;
+          const cmdSnap = target || auditSnapshot(args.Cwd || args.cwd || state.lastMutationRoot || cwd);
+          const prevOb = state.auditObligation;
+          const prevReasons = Array.isArray(prevOb.reasons) ? prevOb.reasons : [];
+          const hasStickyFrontier =
+            Boolean(state.turnAmbiguousMutation) ||
+            prevReasons.includes('preserved:prior-frontier-obligation');
+          const mutated = Array.isArray(state.turnMutatedFiles) ? state.turnMutatedFiles : [];
+          const nextOb = deriveAuditObligation({
+            prompt: String(state.lastUserInput || ''),
+            diffFiles: mutated,
+            repoRoot: cmdSnap?.isGit ? cmdSnap.root : (state.lastMutationRoot || ''),
+            addedLines: !cmdSnap?.isGit ? Number(state.turnPlainChangedLines || 0) : 0,
+            hasMutations: true,
+            ambiguousScope: mutated.length === 0 || Boolean(state.turnAmbiguousMutation),
+            stratum0Passed: true,
+            evidenceDigest: cmdSnap?.rev || prevOb.evidence_digest || '',
+            policyVersion: '2',
+            source: 'mutation',
+          });
+          if (hasStickyFrontier && nextOb.tier !== 'frontier') {
+            nextOb.tier = 'frontier';
+            nextOb.reasons = [...nextOb.reasons, 'preserved:prior-frontier-obligation'];
+          }
+          state.auditObligation = nextOb;
+          changed = true;
+        }
         if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation || shellEvidence.requiresAudit)) {
           noteProMutation();
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
@@ -1496,6 +1552,23 @@ function auditTarget(cmd, base) {
             : shellEvidence.state;
           state.lastMutationReasons = shellEvidence.reasons;
           state.lastMutationSummary = `run_command: ${cmd.slice(0, 90)}`;
+          state.turnStratum0Passed = false;
+          state.turnAmbiguousMutation = true;
+          const shellMutSnap = target || auditSnapshot(args.Cwd || args.cwd || cwd);
+          if (shellMutSnap && shellMutSnap.isGit === true && shellMutSnap.rev && shellMutSnap.root) {
+            state.lastMutationRoot = shellMutSnap.root;
+          }
+          state.auditObligation = deriveAuditObligation({
+            prompt: String(state.lastUserInput || ''),
+            diffFiles: Array.isArray(state.turnMutatedFiles) ? state.turnMutatedFiles : [],
+            repoRoot: shellMutSnap?.root || '',
+            hasMutations: true,
+            ambiguousScope: true,
+            stratum0Passed: false,
+            evidenceDigest: shellMutSnap?.rev || '',
+            policyVersion: '2',
+            source: 'mutation',
+          });
           changed = true;
         }
       } else {
@@ -1534,6 +1607,7 @@ function auditTarget(cmd, base) {
             state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
           }
           state.lastMutationSummary = `${toolName}: ${path.basename(targetPath) || targetPath}`;
+          let resolvedMutSnap = null;
           if (targetPath) {
             try {
               const absTarget = path.resolve(cwd || process.cwd(), targetPath);
@@ -1545,6 +1619,7 @@ function auditTarget(cmd, base) {
               }
               if (mutDir && fs.existsSync(mutDir)) {
                 const mutSnap = auditSnapshot(mutDir);
+                resolvedMutSnap = mutSnap;
                 if (mutSnap && mutSnap.isGit === true && mutSnap.rev && mutSnap.root) {
                   state.lastMutationRoot = mutSnap.root;
                 } else {
@@ -1554,6 +1629,67 @@ function auditTarget(cmd, base) {
               }
             } catch {
               // non-fatal: synthetic or non-existent target path
+            }
+          }
+          // Pillar A: derive and persist mutation-driven audit obligation in production.
+          if (!isLowRiskDocPath(targetPath)) {
+            if (!Array.isArray(state.turnMutatedFiles)) state.turnMutatedFiles = [];
+            const relMut = targetPath.replace(/\\/g, '/');
+            if (relMut && !state.turnMutatedFiles.includes(relMut)) {
+              state.turnMutatedFiles = [...state.turnMutatedFiles, relMut].slice(-100);
+            }
+            let plainLines = 0;
+            if (!resolvedMutSnap?.isGit && targetPath && fs.existsSync(targetPath)) {
+              try {
+                const stFile = fs.statSync(targetPath);
+                if (stFile.isFile() && stFile.size <= 2 * 1024 * 1024) {
+                  plainLines = fs.readFileSync(targetPath, 'utf8').split(/\r?\n/).length;
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+            if (plainLines > 0) {
+              state.turnPlainChangedLines = Math.max(Number(state.turnPlainChangedLines || 0), plainLines);
+            }
+            state.turnStratum0Passed = false;
+            const prevOb = state.auditObligation;
+            const mutOb = deriveAuditObligation({
+              prompt: String(state.lastUserInput || ''),
+              diffFiles: state.turnMutatedFiles,
+              repoRoot: resolvedMutSnap?.isGit ? resolvedMutSnap.root : (target?.isGit ? target.root : ''),
+              addedLines: !resolvedMutSnap?.isGit ? Number(state.turnPlainChangedLines || 0) : 0,
+              hasMutations: true,
+              ambiguousScope: state.turnMutatedFiles.length === 0 || Boolean(state.turnAmbiguousMutation),
+              stratum0Passed: false,
+              evidenceDigest: resolvedMutSnap?.rev || target?.rev || '',
+              policyVersion: '2',
+              source: 'mutation',
+            });
+            // Preserve frontier if an unsatisfied prompt obligation already demanded frontier.
+            if (prevOb && prevOb.status !== 'satisfied' && prevOb.tier === 'frontier' && mutOb.tier !== 'frontier') {
+              mutOb.tier = 'frontier';
+              mutOb.reasons = [...mutOb.reasons, 'preserved:prior-frontier-obligation'];
+            }
+            state.auditObligation = mutOb;
+          } else if (
+            state.auditObligation &&
+            state.auditObligation.status !== 'satisfied' &&
+            state.auditObligation.workspace_revision &&
+            resolvedMutSnap?.rev
+          ) {
+            const normRoot = (r) => {
+              const s = String(r || '').trim();
+              if (!s) return '';
+              try { return fs.realpathSync(s); } catch { return path.resolve(s); }
+            };
+            const obRoot = normRoot(state.auditObligation.workspace_root);
+            const mutRoot = normRoot(resolvedMutSnap.root);
+            if (!obRoot || !mutRoot || obRoot === mutRoot) {
+              state.auditObligation = {
+                ...state.auditObligation,
+                workspace_revision: resolvedMutSnap.rev,
+              };
             }
           }
         }

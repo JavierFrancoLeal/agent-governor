@@ -4,9 +4,12 @@
 // and diff size. Always takes max(promptTier, diffTier, sizeTier) — never downgrades
 // security, hook, policy, or renamed sensitive files to reflex.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from './symmetric.mjs';
+import { isAdapterEnabled, isDeepSeekOffPeakUtc } from './policy.mjs';
+import { isCircuitOpen } from './health.mjs';
 
 export const TIER_ORDER = Object.freeze(['reflex', 'standard', 'frontier']);
 export const TIER_RANK = Object.freeze({ reflex: 0, standard: 1, frontier: 2 });
@@ -55,7 +58,158 @@ const PROMPT_SIGNAL_RULES = [
 ];
 
 export const FRONTIER_PATH_RE =
-  /(?:^|\/)(?:hooks|rules|security|auth|crypto|contracts|schemas)\/|(?:^|\/)(?:policy\.json|hooks\.json|CONSTITUTION\.md|AGENTS\.md|GEMINI\.md|PROTOCOLO\.md|SKILL\.md|UPSTREAM_MANIFEST\.json|adapters\.mjs|coordinator\.mjs|task-router\.mjs|shadow-router\.mjs|shadow-scorecard\.mjs|mutation-evidence\.mjs|brain-coordinator-[^/]+\.mjs|minimax-dispatch\.mjs|antigravity-dispatch\.mjs)$/i;
+  /(?:^|\/)(?:hooks|rules|security|auth|crypto|contracts|schemas|prompts)\/|(?:^|\/)(?:policy\.json|hooks\.json|CONSTITUTION\.md|AGENTS\.md|GEMINI\.md|PROTOCOLO\.md|SKILL\.md|UPSTREAM_MANIFEST\.json|adapters\.mjs|coordinator\.mjs|task-router\.mjs|shadow-router\.mjs|shadow-scorecard\.mjs|mutation-evidence\.mjs|brain-coordinator-[^/]+\.mjs|minimax-dispatch\.mjs|antigravity-dispatch\.mjs)$/i;
+
+const STRUCTURAL_PROMPT_SIGNAL_RULES = [
+  {
+    tag: 'structural_router_containment',
+    re: /\b(router|routing|stop[- ]?gate|containment|tier[- ]?inversion|quorum|council|governance|audit[- ]?obligation|policy\.json|hooks?\.json|fail[- ]?closed|toctou|blast[- ]?radius|red[- ]?first)\b/i,
+  },
+  {
+    tag: 'structural_architecture',
+    re: /\b(arquitectur\w*|architecture|redesign\w*|redise[ñn]\w*|system\s+design|protocolo|protocol|orchestrat\w*|multi-?brain|cross-?family|migration\s+plan|plan\s+de\s+migraci[oó]n|refactor\s+(?:core|engine|pipeline))\b/i,
+  },
+  {
+    tag: 'structural_security_legal',
+    re: /\b(ed25519|sha-?256|hmac|jwt|oauth|csrf|ssrf|xss|sql\s*injection|cve|vulnerab\w*|cripto\w*|crypto\w*|seguridad|security|auth(?:entic|oriz)\w*|secret\w*|private\s*key|sandbox|rls|firewall|tamper|bypass|legal\w*|jur[ií]dic\w*|contrat\w*|liability|fiscal\w*|tax\w*|revenu\s*qu[eé]bec|imp[oô]t\w*|regulat\w*|normativ\w*)\b/i,
+  },
+];
+
+const COMMIT_PUSH_PROMPT_RE = /\b(git\s+(?:commit|push|merge|rebase|cherry-pick|tag)|commit\s+and\s+push|push\s+to\s+(?:origin|main|remote))\b/i;
+
+export function detectStructuralPromptSignals(prompt = '') {
+  const text = String(prompt || '');
+  const matched = [];
+  for (const rule of STRUCTURAL_PROMPT_SIGNAL_RULES) {
+    if (rule.re.test(text)) matched.push(rule.tag);
+  }
+  return matched;
+}
+
+/**
+ * Single Core Stratum-0 Risk -> Persisted Audit Obligation function.
+ * Fail-closed by default:
+ * - Any sensitive path (router, gates, policies, prompts, security, legal/fiscal), multi-file edit,
+ *   commit/push, ambiguous scope, structural question (even with 0 writes), or non-passing Stratum-0
+ *   requires `frontier` (2 independent families).
+ * - Bounded `standard` lane: single local utility script edit (non-sensitive, <=250 lines, non-ambiguous)
+ *   with Stratum-0 tests passing releases with 2 independent `standard` receipts.
+ */
+export function deriveAuditObligation({
+  prompt = '',
+  diffFiles = [],
+  addedLines = 0,
+  deletedLines = 0,
+  repoRoot = '',
+  evidenceDigest = '',
+  policyVersion = '2',
+  hasGitCommitOrPush = false,
+  stratum0Passed = false,
+  ambiguousScope = false,
+  hasMutations = false,
+  source = 'core',
+  nowIso = new Date().toISOString(),
+} = {}) {
+  let files = Array.isArray(diffFiles) ? diffFiles.map((f) => String(f || '').replace(/\\/g, '/')).filter(Boolean) : [];
+  let added = Number(addedLines) || 0;
+  let deleted = Number(deletedLines) || 0;
+  let repoInspectionFailed = false;
+
+  // F06: For 0-write prompt/council obligations (hasMutations=false), repoRoot only binds workspace_root
+  // and must NOT pull dirty working-tree files into the prompt obligation.
+  const shouldInspectRepo = Boolean(repoRoot) && (Boolean(hasMutations) || (source !== 'prompt' && source !== 'council'));
+  if (shouldInspectRepo && (files.length === 0 || (added === 0 && deleted === 0))) {
+    const inspected = inspectRepoDiffForRouting(repoRoot);
+    if (inspected.ok) {
+      if (files.length === 0) files = inspected.files;
+      if (added === 0 && deleted === 0) {
+        added = inspected.addedLines;
+        deleted = inspected.deletedLines;
+      }
+    } else {
+      // Fail-closed (F06): if repoRoot was supplied and inspection failed, never allow standard lane.
+      repoInspectionFailed = true;
+    }
+  }
+
+  const reasons = [];
+  const structuralSignals = detectStructuralPromptSignals(prompt);
+  for (const tag of structuralSignals) reasons.push(`prompt:${tag}`);
+
+  const commitOrPush = Boolean(hasGitCommitOrPush) || COMMIT_PUSH_PROMPT_RE.test(String(prompt || ''));
+  if (commitOrPush) reasons.push('action:commit-or-push');
+
+  const effectiveHasMutations = Boolean(hasMutations) || files.length > 0;
+  const totalChangedLines = Math.max(0, added) + Math.max(0, deleted);
+  const sensitiveFiles = files.filter((f) => FRONTIER_PATH_RE.test(f));
+  if (sensitiveFiles.length > 0) reasons.push(`path:frontier:${sensitiveFiles[0]}`);
+  if (files.length > 1) reasons.push(`scope:multi-file(${files.length})`);
+  if (totalChangedLines > 250) reasons.push(`size:large(${totalChangedLines}L)`);
+  if (ambiguousScope || repoInspectionFailed || (effectiveHasMutations && files.length === 0)) {
+    reasons.push('scope:ambiguous-fail-closed');
+  }
+
+  let tier = 'none';
+  const isAmbiguous = Boolean(ambiguousScope) || repoInspectionFailed;
+  if (isAmbiguous) {
+    // Fail-closed: ambiguous scope or failed repo inspection ALWAYS requires frontier.
+    tier = 'frontier';
+  } else if (!effectiveHasMutations && !commitOrPush) {
+    if (structuralSignals.length > 0) {
+      tier = 'frontier';
+      reasons.push('obligation:structural-no-write');
+    } else {
+      tier = 'none';
+      reasons.push('obligation:none');
+    }
+  } else {
+    const forcesFrontier =
+      sensitiveFiles.length > 0 ||
+      structuralSignals.length > 0 ||
+      commitOrPush ||
+      files.length !== 1 ||
+      totalChangedLines > 250 ||
+      stratum0Passed !== true;
+
+    if (forcesFrontier) {
+      tier = 'frontier';
+      if (stratum0Passed !== true && files.length === 1 && sensitiveFiles.length === 0) {
+        reasons.push('stratum0:not-passed');
+      }
+    } else {
+      tier = 'standard';
+      reasons.push('lane:bounded-single-utility-stratum0-pass');
+    }
+  }
+
+  const normPolicyVersion = String(policyVersion || '2');
+  const trimmedPrompt = String(prompt || '').trim();
+  const baseDigest = String(evidenceDigest || '').trim();
+  // Bind 0-write prompt/council obligations to both workspace digest and prompt hash
+  // so receipts from structural question A can never satisfy structural question B.
+  const normDigest =
+    !effectiveHasMutations && (source === 'prompt' || source === 'council') && trimmedPrompt
+      ? createHash('sha256').update(`${source}|${baseDigest}|${trimmedPrompt}`).digest('hex')
+      : (baseDigest || createHash('sha256').update(`${source}|${trimmedPrompt}|${files.join(',')}`).digest('hex'));
+  const obligationId = createHash('sha256')
+    .update(`${normPolicyVersion}|${tier}|${normDigest}|${source}`)
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    obligation_id: obligationId,
+    tier,
+    min_families: tier === 'none' ? 0 : 2,
+    evidence_digest: normDigest,
+    workspace_revision: baseDigest,
+    workspace_root: String(repoRoot || '').trim(),
+    policy_version: normPolicyVersion,
+    reasons,
+    source: String(source || 'core'),
+    created_at: nowIso,
+    status: tier === 'none' ? 'satisfied' : 'open',
+  };
+}
 
 const LOW_RISK_DOC_EXTS = new Set(['.md', '.markdown', '.txt', '.rst']);
 
@@ -228,6 +382,29 @@ const COST_TIER_RANK = Object.freeze({
   'api-payg': 3,
 });
 
+function effectiveCostRank(adapter) {
+  const ct = String(adapter?.costTier || '');
+  if (ct === 'api-low') {
+    return adapter?.offPeak === true ? 2 : 2.5;
+  }
+  return COST_TIER_RANK[ct] ?? 2.5;
+}
+
+function adapterMeetsCapacityFloor(adapter, requiredTier) {
+  const reqRank = TIER_RANK[requiredTier] ?? 1;
+  if (typeof adapter?.maxTier === 'string' && adapter.maxTier.trim()) {
+    const maxRank = TIER_RANK[adapter.maxTier.trim().toLowerCase()];
+    if (maxRank === undefined || maxRank < reqRank) return false;
+  }
+  if (Array.isArray(adapter?.supportedTiers)) {
+    const ranks = adapter.supportedTiers
+      .map((t) => TIER_RANK[String(t).trim().toLowerCase()])
+      .filter((r) => r !== undefined);
+    if (ranks.length === 0 || Math.max(...ranks) < reqRank) return false;
+  }
+  return true;
+}
+
 function isQuotaExhaustedAdapter(adapter) {
   if (!adapter || typeof adapter !== 'object') return true;
   if (adapter.quotaPct === 0) return true;
@@ -237,18 +414,129 @@ function isQuotaExhaustedAdapter(adapter) {
 }
 
 /**
+ * Build a single frozen, versioned `rankedAdapters` snapshot shared by Router & Stop Gate.
+ * Both consumers read the exact same snapshot per decision (no drift between routing and gating).
+ */
+export function buildRankedAdaptersSnapshot({
+  policy = null,
+  health = null,
+  nowMs = Date.now(),
+  hostState = null,
+  isAvailable = null,
+} = {}) {
+  const deepseekWindow = isDeepSeekOffPeakUtc(nowMs);
+  const policyVersion = String(policy?.version || '2');
+  const activeIds = Array.isArray(policy?.activeAdapters) ? policy.activeAdapters : Object.keys(policy?.adapters || {});
+
+  const rawAdapters = [];
+  for (const id of activeIds) {
+    const spec = policy?.adapters?.[id];
+    if (!spec || (policy && !isAdapterEnabled(policy, id))) continue;
+    const circuitOpen = Boolean(health && isCircuitOpen(health, id, nowMs));
+    const quotaEntry = hostState?.quotas?.[id];
+    const quotaPct = Number.isFinite(Number(quotaEntry?.remainingPct))
+      ? Number(quotaEntry.remainingPct)
+      : (Number.isFinite(Number(spec.quotaPct)) ? Number(spec.quotaPct) : null);
+    const available = typeof isAvailable === 'function' ? Boolean(isAvailable(id, spec)) : true;
+    const isDeepSeek = spec.family === 'deepseek';
+    const offPeak = isDeepSeek ? deepseekWindow.offPeak : false;
+    const supportedTiers = Array.isArray(spec.supportedTiers) && spec.supportedTiers.length > 0
+      ? spec.supportedTiers.map((t) => String(t).trim().toLowerCase()).filter((t) => TIER_RANK[t] !== undefined)
+      : [
+          ...(spec.reflexModel ? ['reflex'] : []),
+          ...(spec.standardModel ? ['standard'] : []),
+          ...(spec.model ? ['frontier'] : []),
+        ];
+    const declaredMaxTier = typeof spec.maxTier === 'string' && TIER_RANK[spec.maxTier.trim().toLowerCase()] !== undefined
+      ? spec.maxTier.trim().toLowerCase()
+      : '';
+    const declaredMaxRank = declaredMaxTier ? TIER_RANK[declaredMaxTier] : 2;
+    const rawSupported = supportedTiers.length > 0 ? [...new Set(supportedTiers)] : ['reflex', 'standard', 'frontier'];
+    const filteredSupported = rawSupported.filter((t) => (TIER_RANK[t] ?? 0) <= declaredMaxRank);
+    // F07: If an adapter declares maxTier (e.g. 'standard') with only `model` configured, keep tiers up to declaredMaxRank.
+    const effectiveSupported =
+      filteredSupported.length > 0
+        ? filteredSupported
+        : TIER_ORDER.slice(0, declaredMaxRank + 1);
+    const maxRank = Math.min(declaredMaxRank, Math.max(...effectiveSupported.map((t) => TIER_RANK[t] ?? 0)));
+    const maxTier = TIER_ORDER[maxRank] || 'reflex';
+
+    const ct = String(spec.costTier || 'api-payg');
+    const priority = circuitOpen || quotaPct === 0
+      ? 99
+      : ct === 'subscription'
+        ? 1
+        : ct === 'free-cli'
+          ? 2
+          : ct === 'api-low'
+            ? (offPeak ? 3 : 4)
+            : 5;
+
+    rawAdapters.push(Object.freeze({
+      id,
+      family: String(spec.family || '').trim().toLowerCase(),
+      costTier: ct,
+      offPeak,
+      circuitOpen,
+      quotaPct,
+      available,
+      supportedTiers: Object.freeze(effectiveSupported),
+      maxTier,
+      priority,
+      note: circuitOpen
+        ? 'circuit-open'
+        : quotaPct === 0
+          ? 'quota-exhausted'
+          : !available
+            ? 'unavailable'
+            : offPeak
+              ? 'off-peak 50% discount active'
+              : ct,
+    }));
+  }
+
+  rawAdapters.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  const snapshotId = createHash('sha256')
+    .update(JSON.stringify({ v: 1, pv: policyVersion, offPeak: deepseekWindow.offPeak, a: rawAdapters }))
+    .digest('hex')
+    .slice(0, 16);
+
+  return Object.freeze({
+    snapshot_version: 1,
+    snapshot_id: snapshotId,
+    policy_version: policyVersion,
+    created_at: new Date(nowMs).toISOString(),
+    deepseek_off_peak: deepseekWindow.offPeak,
+    rankedAdapters: Object.freeze(rawAdapters),
+  });
+}
+
+/**
  * Resolve eligible cross-family providers AFTER requiredTier and minFamilies have been decided.
- * Enforces P0 anti-inversion: quota exhaustion NEVER downgrades a frontier requirement to reflex.
+ * Enforces P0 anti-inversion:
+ *   1. Filter FIRST by capacity floor (tier >= requiredTier), closed circuit, available quota, distinct family.
+ *   2. Optimize ONLY within the eligible pool by economic tier + off-peak window + deterministic tie-breaker (priority -> id).
  */
 export function selectTierMatchedQuorum({
   requiredTier = 'standard',
   minFamilies = 2,
   rankedAdapters = [],
+  snapshot = null,
   executorFamily = '',
 } = {}) {
+  const sourceAdapters = snapshot && Array.isArray(snapshot.rankedAdapters) ? snapshot.rankedAdapters : rankedAdapters;
+  const snapshotMeta = snapshot
+    ? {
+        snapshot_id: String(snapshot.snapshot_id || ''),
+        snapshot_version: Number(snapshot.snapshot_version || 1),
+        policy_version: String(snapshot.policy_version || '2'),
+      }
+    : {};
+
   const normTier = String(requiredTier || 'standard').toLowerCase();
   if (normTier === 'none') {
     return {
+      ...snapshotMeta,
       satisfied: true,
       status: 'NO_AUDIT_REQUIRED',
       requiredTier: 'none',
@@ -264,11 +552,15 @@ export function selectTierMatchedQuorum({
   const excluded = [];
   const eligible = [];
 
-  for (const adapter of Array.isArray(rankedAdapters) ? rankedAdapters : []) {
+  for (const adapter of Array.isArray(sourceAdapters) ? sourceAdapters : []) {
     if (!adapter || !adapter.id) continue;
     const fam = normalizeStrictFamily(adapter.family);
     if (!fam) {
       excluded.push({ id: adapter.id, family: '', reason: 'missing-family' });
+      continue;
+    }
+    if (adapter.available === false) {
+      excluded.push({ id: adapter.id, family: fam, reason: 'unavailable' });
       continue;
     }
     if (adapter.circuitOpen) {
@@ -283,19 +575,16 @@ export function selectTierMatchedQuorum({
       excluded.push({ id: adapter.id, family: fam, reason: 'same-family-as-executor' });
       continue;
     }
-    if (Array.isArray(adapter.supportedTiers)) {
-      const tiers = adapter.supportedTiers.map((t) => String(t).trim().toLowerCase()).filter(Boolean);
-      if (!tiers.includes(normTier)) {
-        excluded.push({ id: adapter.id, family: fam, reason: `tier-unsupported:${normTier}` });
-        continue;
-      }
+    if (!adapterMeetsCapacityFloor(adapter, normTier)) {
+      excluded.push({ id: adapter.id, family: fam, reason: `tier-unsupported:${normTier}` });
+      continue;
     }
     eligible.push({ ...adapter, family: fam });
   }
 
   eligible.sort((a, b) => {
-    const costA = COST_TIER_RANK[String(a.costTier || '')] ?? 2;
-    const costB = COST_TIER_RANK[String(b.costTier || '')] ?? 2;
+    const costA = effectiveCostRank(a);
+    const costB = effectiveCostRank(b);
     if (costA !== costB) return costA - costB;
     const prioA = Number.isFinite(Number(a.priority)) ? Number(a.priority) : 50;
     const prioB = Number.isFinite(Number(b.priority)) ? Number(b.priority) : 50;
@@ -314,6 +603,7 @@ export function selectTierMatchedQuorum({
       family: fam,
       tier: normTier,
       costTier: adapter.costTier || 'unknown',
+      offPeak: Boolean(adapter.offPeak),
       priority: Number(adapter.priority) || 1,
     });
     if (selected.length >= targetCount) break;
@@ -327,6 +617,7 @@ export function selectTierMatchedQuorum({
       : 'QUORUM_BLOCKED_INSUFFICIENT_FAMILIES';
 
   return {
+    ...snapshotMeta,
     satisfied,
     status,
     requiredTier: normTier,

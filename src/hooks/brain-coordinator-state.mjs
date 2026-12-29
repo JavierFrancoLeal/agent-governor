@@ -5,10 +5,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { parseStructuredCouncilOutput } from '../brain/symmetric.mjs';
 import { normalizeMinimaxReview } from '../brain/adapters.mjs';
+import { TIER_RANK } from '../brain/task-router.mjs';
 
 export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(os.homedir(), '.agent-governor', 'state'));
+export const RECEIPTS_DIR = path.resolve(process.env.AGENT_GOVERNOR_RECEIPTS_DIR || path.join(os.homedir(), '.agent-governor', 'receipts'));
 export const POLICY_PATH = path.join(os.homedir(), '.agent-governor', 'policy.json');
 // A minimax vote only ever arrives as the explicit VERDICT line its adapter renders; review prose
 // that merely ends in PASS must never be read as a vote for that family.
@@ -169,6 +172,13 @@ export function defaultState() {
       minimax: defaultProviderState(),
     },
     pendingBackgroundAudits: [],
+    // Persisted risk-derived audit obligation & digest-bound atomic receipts (Pillars A & D)
+    auditObligation: null,
+    turnMutatedFiles: [],
+    turnStratum0Passed: false,
+    turnAmbiguousMutation: false,
+    pendingAuditRequests: [],
+    auditReceipts: [],
     // Legacy DSH mirrors preserved for backward compatibility with existing tests & telemetry
     lastDshStep: 0,
     lastDshProStep: 0,
@@ -214,6 +224,20 @@ export function normalizeState(parsed) {
   );
   merged.pendingBackgroundAudits = Array.isArray(parsed.pendingBackgroundAudits)
     ? parsed.pendingBackgroundAudits.filter(e => e && typeof e === 'object' && typeof e.taskId === 'string').slice(-20)
+    : [];
+  merged.auditObligation = parsed.auditObligation && typeof parsed.auditObligation === 'object' && !Array.isArray(parsed.auditObligation)
+    ? parsed.auditObligation
+    : null;
+  merged.turnMutatedFiles = Array.isArray(parsed.turnMutatedFiles)
+    ? parsed.turnMutatedFiles.filter((f) => typeof f === 'string' && f.trim()).slice(-100)
+    : [];
+  merged.turnStratum0Passed = Boolean(parsed.turnStratum0Passed);
+  merged.turnAmbiguousMutation = Boolean(parsed.turnAmbiguousMutation);
+  merged.pendingAuditRequests = Array.isArray(parsed.pendingAuditRequests)
+    ? parsed.pendingAuditRequests.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string').slice(-40)
+    : [];
+  merged.auditReceipts = Array.isArray(parsed.auditReceipts)
+    ? parsed.auditReceipts.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string').slice(-40)
     : [];
   // Backfill legacy DSH-only state files into canonical provider-agnostic fields
   if (Number(merged.lastDshStep || 0) > Number(merged.byProvider.dsh.lastStep || 0)) {
@@ -667,16 +691,18 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
     if (!memberOut) continue;
     const requestedTier = councilMeta?.tierOverride ?? policy.council?.memberTiers?.[provider]
       ?? (provider === 'dsh' ? 'reflex' : 'standard');
+    const actualRawTier = String(result.tier ?? requestedTier ?? 'standard').trim().toLowerCase().replace(/^auto:/, '');
+    const rawTier = councilMeta?.forceReflex || /reflex|flash/i.test(String(result.model || '')) ? 'reflex' : actualRawTier;
     const tier = proTierRe.test(requestedTier) && proTierRe.test(result.tier ?? requestedTier) &&
       !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
     const effectiveTier = councilMeta?.forceReflex ? 'reflex' : tier;
     if (!memberExplicitlyApproves(memberOut)) {
       // The member produced no approval the council itself recognises: it is neither a vote nor a
       // failure, and it stays visible in telemetry.
-      audits.push({ provider, tier: effectiveTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
       continue;
     }
-    audits.push({ provider, tier: effectiveTier, detail: 'council --symmetric' });
+    audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric' });
   }
   return { ok: true, blocked: false, audits };
 }
@@ -737,6 +763,10 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   let malformed = false;
   if (envelope) {
     const ENVELOPE_FIELD_TYPES = {
+      workspace_type: 'string',
+      manifest_digest: 'string',
+      baseline_path: 'string',
+      plain_diff: 'object',
       auditor: 'string',
       selfAudit: 'boolean',
       failover: 'boolean',
@@ -753,7 +783,9 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     };
     for (const [field, type] of Object.entries(ENVELOPE_FIELD_TYPES)) {
       if (!Object.hasOwn(envelope, field)) continue;
-      if (typeof envelope[field] === type) continue;
+      const val = envelope[field];
+      const matchesType = type === 'object' ? (val !== null && typeof val === 'object' && !Array.isArray(val)) : (typeof val === type);
+      if (matchesType) continue;
       state.metrics.unknownEnvelopeShapes = (state.metrics.unknownEnvelopeShapes || 0) + 1;
       state.lastUnknownEnvelopeShape = {
         field,
@@ -993,24 +1025,39 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
               state.lastDshProStep = 0;
             }
           }
-          if (matchesLastVote) {
-            ps.lastStep = 0;
-            if (id === 'dsh') state.lastDshStep = 0;
+            if (matchesLastVote) {
+              ps.lastStep = 0;
+              if (id === 'dsh') state.lastDshStep = 0;
+            }
+          }
+          // F01/F02 (I11): A scoped veto invalidates only receipts for that exact candidate revision.
+          if (Array.isArray(state.auditReceipts)) {
+            state.auditReceipts = state.auditReceipts.filter((r) => {
+              if (!r || typeof r !== 'object') return false;
+              const sameCandidate = sameAuditedRoot(r.workspace_id, snap.root) && r.evidence_digest === snap.rev;
+              const samePromptOb =
+                state.auditObligation?.source === 'prompt' &&
+                (!state.auditObligation.workspace_root || sameAuditedRoot(state.auditObligation.workspace_root, snap.root)) &&
+                (!state.auditObligation.workspace_revision || state.auditObligation.workspace_revision === snap.rev) &&
+                r.obligation_id &&
+                r.obligation_id === state.auditObligation.obligation_id;
+              return !sameCandidate && !samePromptOb;
+            });
+          }
+        } else {
+          state.lastProAuditRevision = '';
+          state.lastSecondBrainProStep = 0;
+          state.lastSecondBrainStep = 0;
+          state.lastDshProStep = 0;
+          state.lastDshStep = 0;
+          state.auditReceipts = [];
+          for (const ps of Object.values(state.byProvider || {})) {
+            if (ps && typeof ps === 'object') {
+              ps.lastProStep = 0;
+              ps.lastStep = 0;
+            }
           }
         }
-      } else {
-        state.lastProAuditRevision = '';
-        state.lastSecondBrainProStep = 0;
-        state.lastSecondBrainStep = 0;
-        state.lastDshProStep = 0;
-        state.lastDshStep = 0;
-        for (const ps of Object.values(state.byProvider || {})) {
-          if (ps && typeof ps === 'object') {
-            ps.lastProStep = 0;
-            ps.lastStep = 0;
-          }
-        }
-      }
       recordAuditRound(state, { verdict: 'veto', revision: snap?.rev || '' });
     }
     noteDecision(hasBlockingVerdict ? 'veto' : 'failure', hasBlockingVerdict ? 'blocking-verdict' : 'transport-or-missing-output');
@@ -1023,6 +1070,47 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   }
   recordAuditRound(state, { verdict: 'vote', revision: snap?.rev || '' });
   noteDecision('vote', '');
+  // Pillar A+D bridge: record a digest-bound receipt when a verified cross-family vote is credited
+  // by brain audit / council so following the Stop Gate's recommended commands satisfies auditObligation.
+  if (effectiveFamily && snap?.root && snap?.rev) {
+    if (!Array.isArray(state.auditReceipts)) state.auditReceipts = [];
+    const envTierRaw = typeof envelope?.tier === 'string' ? envelope.tier.trim().toLowerCase().replace(/^auto:/, '') : '';
+    const rawAuditTier = typeof audit.rawTier === 'string' ? audit.rawTier.trim().toLowerCase().replace(/^auto:/, '') : '';
+    // F05 (I16): If effective classification downgraded this audit to reflex (e.g. flash model), never elevate receipt to frontier.
+    const receiptTier =
+      audit.tier === 'reflex'
+        ? 'reflex'
+        : envTierRaw === 'frontier' || envTierRaw === 'standard' || envTierRaw === 'reflex'
+          ? envTierRaw
+          : rawAuditTier === 'frontier' || rawAuditTier === 'standard' || rawAuditTier === 'reflex'
+            ? rawAuditTier
+            : (audit.tier === 'pro' ? 'frontier' : 'reflex');
+    const activeOb = state.auditObligation;
+    // F01/F05 (I5/I11/I17): Only bind to a prompt obligation when BOTH workspace_root AND workspace_revision match.
+    const matchesPromptRoot = Boolean(
+      activeOb &&
+      activeOb.source === 'prompt' &&
+      Number(state.lastMutationStep || 0) === 0 &&
+      (!activeOb.workspace_root || sameAuditedRoot(snap.root, activeOb.workspace_root)) &&
+      (!activeOb.workspace_revision || activeOb.workspace_revision === snap.rev),
+    );
+    const receiptDigest = matchesPromptRoot ? String(activeOb.evidence_digest || snap.rev) : String(snap.rev);
+    const syntheticId = `vote-${audit.provider}-${stepIdx}-${receiptDigest.slice(0, 12)}`;
+    const voteReceipt = {
+      audit_id: syntheticId,
+      obligation_id: matchesPromptRoot ? (activeOb?.obligation_id || '') : '',
+      workspace_id: snap.root,
+      evidence_digest: receiptDigest,
+      tier: receiptTier,
+      adapter: audit.provider,
+      family: effectiveFamily,
+      verdict: 'PASS',
+      finished_at: new Date().toISOString(),
+    };
+    const prevIdx = state.auditReceipts.findIndex((r) => r && r.audit_id === syntheticId);
+    if (prevIdx >= 0) state.auditReceipts[prevIdx] = voteReceipt;
+    else state.auditReceipts = [...state.auditReceipts, voteReceipt].slice(-40);
+  }
   pState.failedCount = 0;
   state.secondBrainFailedCount = 0;
   // Never overwrite a newer audit root/revision with an older out-of-order completion.
@@ -1189,10 +1277,12 @@ export function enqueuePendingBackgroundAudit(state, entry) {
       // without re-deriving it from the audit text.
       state.lastAuditDecision = 'uncreditable';
       state.lastAuditDecisionReason = 'task-id-collision';
+      return false;
     }
-    return;
+    return true;
   }
   state.pendingBackgroundAudits = [...state.pendingBackgroundAudits, entry].slice(-MAX_PENDING_BG_AUDITS);
+  return true;
 }
 
 // The auditor a finished background task names in its own result. A result that names MiniMax is
@@ -1337,4 +1427,306 @@ export function reconcileAndReadState(convId, policy) {
   }
   const locked = updateStateLocked(convId, (s) => reconcilePendingBackgroundAudits(convId, s, policy));
   return { exists: true, corrupt: false, state: locked.state };
+}
+
+function sanitizeAuditId(rawId) {
+  const s = String(rawId || '').trim();
+  if (!s || /[/\\\0]/.test(s) || s === '.' || s === '..' || !/^[A-Za-z0-9._-]{3,128}$/.test(s)) {
+    throw new Error(`Invalid audit_id: ${s}`);
+  }
+  return s;
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Pillar D: Persist an async audit request BEFORE launch so background tasks (>10s)
+ * cannot be credited by exit-0 or transcript scraping alone.
+ */
+export function persistAuditRequest(state, {
+  audit_id,
+  workspace_id,
+  evidence_digest,
+  tier = 'frontier',
+  adapter = '',
+  family = '',
+  receiptDir = RECEIPTS_DIR,
+} = {}) {
+  const safeId = sanitizeAuditId(audit_id);
+  const req = {
+    audit_id: safeId,
+    workspace_id: String(workspace_id || '').trim(),
+    evidence_digest: String(evidence_digest || '').trim(),
+    tier: String(tier || 'frontier').trim().toLowerCase(),
+    adapter: String(adapter || '').trim(),
+    family: String(family || '').trim().toLowerCase(),
+    status: 'in_progress',
+    requested_at: new Date().toISOString(),
+  };
+  if (state && typeof state === 'object') {
+    if (!Array.isArray(state.pendingAuditRequests)) state.pendingAuditRequests = [];
+    const existing = state.pendingAuditRequests.find((r) => r && r.audit_id === safeId);
+    if (existing) {
+      const sameReq =
+        sameAuditedRoot(existing.workspace_id, req.workspace_id) &&
+        existing.evidence_digest === req.evidence_digest &&
+        existing.adapter === req.adapter &&
+        existing.tier === req.tier;
+      if (!sameReq) {
+        return { ...existing, refused: true, reason: 'audit-id-collision' };
+      }
+      return existing;
+    }
+    state.pendingAuditRequests = [...state.pendingAuditRequests, req].slice(-40);
+  }
+  if (receiptDir) {
+    // F03 (I5/I10): Remove any stale receipt file for this audit_id before launching a new request.
+    try { fs.unlinkSync(path.join(receiptDir, `${safeId}.receipt.json`)); } catch {}
+    writeJsonAtomic(path.join(receiptDir, `${safeId}.request.json`), req);
+  }
+  return req;
+}
+
+/**
+ * Pillar D: Write an atomic digest-bound receipt upon audit completion.
+ */
+export function writeAtomicAuditReceipt(receipt, { receiptDir = RECEIPTS_DIR } = {}) {
+  if (!receipt || typeof receipt !== 'object') {
+    throw new Error('Receipt must be an object');
+  }
+  const safeId = sanitizeAuditId(receipt.audit_id);
+  const normalized = {
+    audit_id: safeId,
+    workspace_id: String(receipt.workspace_id || '').trim(),
+    evidence_digest: String(receipt.evidence_digest || '').trim(),
+    tier: String(receipt.tier || '').trim().toLowerCase(),
+    adapter: String(receipt.adapter || '').trim(),
+    family: String(receipt.family || '').trim().toLowerCase(),
+    verdict: String(receipt.verdict || '').trim().toUpperCase(),
+    finished_at: String(receipt.finished_at || new Date().toISOString()),
+  };
+  if (!normalized.workspace_id || !normalized.evidence_digest || !normalized.adapter || !normalized.family || !normalized.verdict) {
+    throw new Error('Receipt missing required fields (workspace_id, evidence_digest, adapter, family, verdict)');
+  }
+  const receiptPath = path.join(receiptDir, `${safeId}.receipt.json`);
+  writeJsonAtomic(receiptPath, normalized);
+  return { receiptPath, receipt: normalized };
+}
+
+/**
+ * Pillar D: Reconcile persisted async audit requests strictly against atomic digest-bound receipts.
+ * - `in_progress` requests (no atomic receipt yet) are NEVER credited.
+ * - Any 1-byte workspace change after snapshot invalidates the receipt (`toctou-digest-mismatch`).
+ * - Workspace mismatch, corrupt JSON, or non-positive verdicts fail closed.
+ */
+export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir = RECEIPTS_DIR } = {}) {
+  const credited = [];
+  const rejected = [];
+  const stillPending = [];
+  if (!state || typeof state !== 'object' || !Array.isArray(state.pendingAuditRequests) || state.pendingAuditRequests.length === 0) {
+    return { credited, rejected, pending: stillPending };
+  }
+  if (!Array.isArray(state.auditReceipts)) state.auditReceipts = [];
+  const writerFamily = String(policy?.families?.[policy?.primaryBrain] || policy?.families?.antigravity || 'google').trim().toLowerCase();
+
+  for (const req of state.pendingAuditRequests) {
+    if (!req || typeof req.audit_id !== 'string') continue;
+    let safeId;
+    try {
+      safeId = sanitizeAuditId(req.audit_id);
+    } catch {
+      rejected.push({ audit_id: String(req.audit_id || ''), reason: 'invalid-audit-id' });
+      continue;
+    }
+    const receiptPath = path.join(receiptDir, `${safeId}.receipt.json`);
+    if (!fs.existsSync(receiptPath)) {
+      // Still in_progress — NEVER credit on exit-0 or transcript scraping alone.
+      stillPending.push(req);
+      continue;
+    }
+    let receipt = null;
+    try {
+      const st = fs.lstatSync(receiptPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        rejected.push({ audit_id: safeId, reason: 'invalid-receipt-file' });
+        continue;
+      }
+      receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+    } catch {
+      rejected.push({ audit_id: safeId, reason: 'corrupt-receipt' });
+      continue;
+    }
+
+    if (!receipt || typeof receipt !== 'object' || receipt.audit_id !== safeId) {
+      rejected.push({ audit_id: safeId, reason: 'audit-id-mismatch' });
+      continue;
+    }
+    if (
+      !sameAuditedRoot(receipt.workspace_id, req.workspace_id) ||
+      (currentSnap?.root && !sameAuditedRoot(receipt.workspace_id, currentSnap.root))
+    ) {
+      rejected.push({ audit_id: safeId, reason: 'workspace-mismatch' });
+      continue;
+    }
+    // TOCTOU protection: receipt digest MUST match both request snapshot AND current workspace digest.
+    const currentDigest = String(currentSnap?.rev || '').trim();
+    if (
+      !receipt.evidence_digest ||
+      receipt.evidence_digest !== req.evidence_digest ||
+      (currentDigest && receipt.evidence_digest !== currentDigest)
+    ) {
+      rejected.push({ audit_id: safeId, reason: 'toctou-digest-mismatch' });
+      continue;
+    }
+
+    const fam = String(receipt.family || policy?.families?.[receipt.adapter] || '').trim().toLowerCase();
+    if (!fam || fam === writerFamily) {
+      rejected.push({ audit_id: safeId, reason: 'self-or-missing-family' });
+      continue;
+    }
+
+    const verdict = String(receipt.verdict || '').trim().toUpperCase();
+    if (/^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES)$/.test(verdict)) {
+      rejected.push({ audit_id: safeId, reason: 'blocking-verdict' });
+      const vetoDigest = currentDigest || receipt.evidence_digest;
+      state.auditReceipts = state.auditReceipts.filter((r) => {
+        if (!r || typeof r !== 'object') return false;
+        const sameCandidate = sameAuditedRoot(r.workspace_id, receipt.workspace_id) && r.evidence_digest === vetoDigest;
+        // F02 (I11): Also invalidate prompt-obligation receipts bound to this workspace_revision on async veto.
+        const samePromptOb =
+          state.auditObligation?.source === 'prompt' &&
+          (!state.auditObligation.workspace_root || sameAuditedRoot(state.auditObligation.workspace_root, receipt.workspace_id)) &&
+          (!state.auditObligation.workspace_revision || state.auditObligation.workspace_revision === vetoDigest) &&
+          r.obligation_id &&
+          r.obligation_id === state.auditObligation.obligation_id;
+        return !sameCandidate && !samePromptOb;
+      });
+      // F04 (I10/I18): Avoid double-counting rejectedRounds when the transcript channel already recorded this veto.
+      if (!state.roundCap || state.roundCap.lastRevision !== vetoDigest || state.roundCap.lastVerdict !== 'REJECT') {
+        recordAuditRound(state, { verdict: 'veto', revision: vetoDigest });
+      }
+      continue;
+    }
+    if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) {
+      rejected.push({ audit_id: safeId, reason: 'non-positive-verdict' });
+      continue;
+    }
+
+    // F03 (I16): A receipt (especially after failover) MUST declare its own valid tier; never inherit req.tier.
+    const declaredReceiptTier = String(receipt.tier || '').trim().toLowerCase().replace(/^auto:/, '');
+    if (!declaredReceiptTier || TIER_RANK[declaredReceiptTier] === undefined) {
+      rejected.push({ audit_id: safeId, reason: 'failover-provenance-unknown' });
+      continue;
+    }
+    const normTier = declaredReceiptTier;
+    const accepted = {
+      audit_id: safeId,
+      workspace_id: receipt.workspace_id,
+      evidence_digest: receipt.evidence_digest,
+      tier: normTier,
+      adapter: String(receipt.adapter || req.adapter || ''),
+      family: fam,
+      verdict,
+      finished_at: String(receipt.finished_at || new Date().toISOString()),
+    };
+
+    const existingIdx = state.auditReceipts.findIndex((r) => r && r.audit_id === safeId);
+    if (existingIdx >= 0) {
+      state.auditReceipts[existingIdx] = accepted;
+    } else {
+      state.auditReceipts = [...state.auditReceipts, accepted].slice(-40);
+    }
+    credited.push(accepted);
+  }
+
+  state.pendingAuditRequests = stillPending;
+  return { credited, rejected, pending: stillPending };
+}
+
+/**
+ * Pillar A: Evaluate whether the persisted `state.auditObligation` is satisfied
+ * by digest-bound atomic receipts (or matching verified provider votes) meeting the tier floor.
+ */
+export function evaluateAuditObligationSatisfaction(state, policy, currentSnap) {
+  const ob = state?.auditObligation;
+  if (!ob || typeof ob !== 'object' || !ob.tier || ob.tier === 'none') {
+    return { active: false, satisfied: true, requiredTier: 'none', minFamilies: 0, verifiedFamilies: [], count: 0, obligation: null };
+  }
+  const reqTier = String(ob.tier).trim().toLowerCase();
+  const reqRank = TIER_RANK[reqTier] ?? 2;
+  const minFamilies = Math.max(1, Number(ob.min_families || policy?.minIndependentVerifiers || 2));
+  const writerFamily = String(policy?.families?.[policy?.primaryBrain] || policy?.families?.antigravity || 'google').trim().toLowerCase();
+  const hasMutations = Number(state.lastMutationStep || 0) > 0 || Number(state.lastProMutationStep || 0) > 0 || ob.source === 'mutation';
+  // F04 (I6): Unresolvable currentSnap on a mutating obligation MUST fail closed (never reuse stale digest).
+  if (hasMutations && (!currentSnap || !currentSnap.root || !currentSnap.rev)) {
+    return {
+      active: true,
+      satisfied: false,
+      reason: 'unresolvable-snapshot',
+      requiredTier: reqTier,
+      minFamilies,
+      verifiedFamilies: [],
+      count: 0,
+      obligation: ob,
+    };
+  }
+  // F02/F05 (I5/I11/I17): If obligation is bound to a specific workspace_root, currentSnap (when present) must match it.
+  const requiredRoot = String(ob.workspace_root || (hasMutations ? currentSnap?.root : '') || '').trim();
+  if (requiredRoot && currentSnap?.root && !sameAuditedRoot(currentSnap.root, requiredRoot)) {
+    return {
+      active: true,
+      satisfied: false,
+      reason: 'obligation-workspace-mismatch',
+      requiredTier: reqTier,
+      minFamilies,
+      verifiedFamilies: [],
+      count: 0,
+      obligation: ob,
+    };
+  }
+  // F04 (I6/I11): If obligation is bound to a workspace_revision (including structural prompt obligations),
+  // fail closed when currentSnap is missing or its revision no longer matches.
+  if (ob.workspace_revision && (!currentSnap || !currentSnap.rev || currentSnap.rev !== ob.workspace_revision)) {
+    return {
+      active: true,
+      satisfied: false,
+      reason: 'obligation-revision-stale-or-unresolvable',
+      requiredTier: reqTier,
+      minFamilies,
+      verifiedFamilies: [],
+      count: 0,
+      obligation: ob,
+    };
+  }
+  const expectedDigest = hasMutations ? String(currentSnap.rev) : String(ob.evidence_digest || '');
+
+  const verifiedFamilies = new Set();
+  for (const r of Array.isArray(state.auditReceipts) ? state.auditReceipts : []) {
+    if (!r || typeof r !== 'object') continue;
+    const verdict = String(r.verdict || '').trim().toUpperCase();
+    if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) continue;
+    const fam = String(r.family || policy?.families?.[r.adapter] || '').trim().toLowerCase();
+    if (!fam || fam === writerFamily) continue;
+    const rRank = TIER_RANK[String(r.tier || '').trim().toLowerCase()];
+    if (rRank === undefined || rRank < reqRank) continue;
+    if (expectedDigest && String(r.evidence_digest || '') !== expectedDigest) continue;
+    if (requiredRoot && (!r.workspace_id || !sameAuditedRoot(r.workspace_id, requiredRoot))) continue;
+    verifiedFamilies.add(fam);
+  }
+
+  const list = [...verifiedFamilies];
+  return {
+    active: true,
+    satisfied: list.length >= minFamilies,
+    requiredTier: reqTier,
+    minFamilies,
+    verifiedFamilies: list,
+    count: list.length,
+    obligation: ob,
+  };
 }

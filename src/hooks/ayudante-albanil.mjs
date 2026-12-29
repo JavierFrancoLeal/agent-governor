@@ -9,6 +9,7 @@ import { updateStateLocked, readActivePairConfig, shouldYieldForAuditor } from '
 import { auditSnapshot } from './audit-snapshot.mjs';
 const { checkBackpackBudget } = await import("../brain/budget.mjs");
 const { formatOpenLoopsHint } = await import("../brain/commitments.mjs");
+const { deriveAuditObligation } = await import("../brain/task-router.mjs");
 
 const PLUGINS_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 
@@ -59,13 +60,14 @@ function resolveLedgerPath(startDir) {
   return fallback;
 }
 
-function syncTurnState(conversationId, bypassRequested, promptKey, initialNumSteps, invocationNum, cwd) {
+function syncTurnState(conversationId, bypassRequested, promptKey, initialNumSteps, invocationNum, cwd, fullPrompt = '') {
   if (!conversationId) return { isNewTurn: true, diag: '', casebookDiag: '' };
   try {
     let isNewTurn = true;
     let diag = '';
     let casebookDiag = '';
-    const repoRoot = auditSnapshot(cwd)?.root || '';
+    const snap = auditSnapshot(cwd);
+    const repoRoot = snap?.root || '';
     const hasPostmortems = Boolean(repoRoot && fs.existsSync(path.join(repoRoot, 'docs', 'ENGINEERING_POSTMORTEMS.md')));
     updateStateLocked(conversationId, (state) => {
       const hasSteps = Number.isFinite(initialNumSteps) && initialNumSteps >= 0;
@@ -85,6 +87,36 @@ function syncTurnState(conversationId, bypassRequested, promptKey, initialNumSte
         state.bypassRequested = bypassRequested;
         if (hasSteps) state.lastInitialNumSteps = initialNumSteps;
         state.turnUpdatedAt = new Date().toISOString();
+      }
+      if (isNewTurn && !bypassRequested) {
+        const promptObligation = deriveAuditObligation({
+          prompt: fullPrompt || promptKey,
+          hasMutations: false,
+          repoRoot: snap?.root || '',
+          evidenceDigest: snap?.rev || '',
+          policyVersion: '2',
+          source: 'prompt',
+        });
+        const existingOb = state.auditObligation;
+        const existingUnsatisfied = Boolean(
+          existingOb &&
+          existingOb.tier &&
+          existingOb.tier !== 'none' &&
+          existingOb.status !== 'satisfied',
+        );
+        if (promptObligation.tier !== 'none') {
+          // Never downgrade an existing unsatisfied frontier obligation.
+          if (!existingUnsatisfied || existingOb.tier !== 'frontier' || promptObligation.tier === 'frontier') {
+            state.auditObligation = promptObligation;
+          }
+        } else if (!existingUnsatisfied && existingOb?.source === 'prompt') {
+          state.auditObligation = null;
+        }
+        if (!existingUnsatisfied) {
+          state.turnMutatedFiles = [];
+          state.turnStratum0Passed = false;
+          state.turnAmbiguousMutation = false;
+        }
       }
 
       const m = state.metrics || {};
@@ -160,6 +192,7 @@ try {
     initialNumSteps,
     invocationNum,
     cwd,
+    prompt,
   );
 
   if (!shouldInject) {

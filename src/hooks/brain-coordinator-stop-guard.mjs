@@ -9,12 +9,22 @@ import fs from 'node:fs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 import {
   reconcileAndReadState,
+  updateStateLocked,
   readActivePairConfig,
   getEffectiveAuditView,
+  reconcileAuditReceipts,
+  evaluateAuditObligationSatisfaction,
   shouldYieldForAuditor,
   isRoundCapFrozen,
   buildRoundCapEscalationCard,
 } from './brain-coordinator-state.mjs';
+import { buildRankedAdaptersSnapshot, selectTierMatchedQuorum } from '../brain/task-router.mjs';
+import { loadPolicy } from '../brain/policy.mjs';
+import { loadHealth } from '../brain/health.mjs';
+
+const UI_ANTI_COLLAPSE_NOTE =
+  ' IMPORTANT (UI anti-collapse): Antigravity collapses every earlier message under "Worked for ..."; ' +
+  'deliver the COMPLETE final user-facing answer in your post-audit reply, not just an audit addendum.';
 
 function formatAuditorHint(pairConfig, needsPro) {
   const provider = pairConfig.strictProvider ? pairConfig.secondBrain : 'any';
@@ -75,7 +85,8 @@ try {
         decision: 'continue',
         reason:
           '[BRAIN COORDINATOR STOP GATE] Enforcement state file is corrupt (fail-closed). ' +
-          `Run a qualifying cross-family audit (${formatAuditorHint(pairConfig, true)}) now to re-establish verified state.`,
+          `Run a qualifying cross-family audit (${formatAuditorHint(pairConfig, true)}) now to re-establish verified state.` +
+          UI_ANTI_COLLAPSE_NOTE,
       }),
     );
     process.exit(0);
@@ -95,7 +106,9 @@ try {
     process.stdout.write(
       JSON.stringify({
         decision: 'continue',
-        reason: `[BRAIN COORDINATOR ROUND CAP] ${card.summary} Stop editing and present these 3 options to the human operator (5R): ${opts}`,
+        reason:
+          `[BRAIN COORDINATOR ROUND CAP] ${card.summary} Stop editing and present these 3 options to the human operator (5R): ${opts}` +
+          UI_ANTI_COLLAPSE_NOTE,
       }),
     );
     process.exit(0);
@@ -110,7 +123,76 @@ try {
     cwdSnap && (!cwdSnap.rev || cwdSnap.isGit === false) && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
       ? auditSnapshot(state.lastMutationRoot) || cwdSnap
       : cwdSnap;
-  const view = getEffectiveAuditView(state, pairConfig, effectiveSnap, lastProMut);
+
+  // Pillar D: reconcile persisted async audit requests strictly against atomic digest-bound receipts.
+  let effectiveState = state;
+  if (Array.isArray(state.pendingAuditRequests) && state.pendingAuditRequests.length > 0) {
+    const rec = updateStateLocked(convId, (s) => {
+      reconcileAuditReceipts(s, pairConfig, effectiveSnap);
+      return true;
+    });
+    effectiveState = rec.state || state;
+  }
+
+  // Pillar A + B: evaluate persisted risk-derived audit obligation using the same frozen snapshot.
+  const obEval = evaluateAuditObligationSatisfaction(effectiveState, pairConfig, effectiveSnap);
+  if (obEval.active) {
+    if (obEval.satisfied) {
+      if (effectiveState.auditObligation && effectiveState.auditObligation.status !== 'satisfied') {
+        updateStateLocked(convId, (s) => {
+          if (s.auditObligation && s.auditObligation.obligation_id === obEval.obligation.obligation_id) {
+            s.auditObligation.status = 'satisfied';
+            return true;
+          }
+          return false;
+        });
+      }
+      // If obligation covers mutations (bound to effectiveSnap.rev) or 0-write structural turn, release cleanly.
+      // If there are unrepresented legacy mutations on top of a prompt-only obligation, fall through to legacy gate.
+      if (obEval.obligation.source !== 'prompt' || (lastMut === 0 && lastProMut === 0)) {
+        process.stdout.write('{}');
+        process.exit(0);
+      }
+    } else {
+      let snapshotNote = '';
+      try {
+        const fullPolicy = loadPolicy(effectiveSnap?.root || '');
+        const frozenSnap = buildRankedAdaptersSnapshot({ policy: fullPolicy, health: loadHealth() });
+        const effectiveExecutorId = fullPolicy?.roles?.executor || pairConfig.primaryBrain;
+        const writerFamily = String(
+          fullPolicy?.adapters?.[effectiveExecutorId]?.family ||
+          pairConfig.families?.[effectiveExecutorId] ||
+          pairConfig.families?.[pairConfig.primaryBrain] ||
+          'google',
+        );
+        const quorumPick = selectTierMatchedQuorum({
+          requiredTier: obEval.requiredTier,
+          minFamilies: obEval.minFamilies,
+          snapshot: frozenSnap,
+          executorFamily: writerFamily,
+        });
+        const recAdapters = quorumPick.selected.map((a) => `${a.id}(${a.family})`).join(', ');
+        snapshotNote = quorumPick.satisfied
+          ? ` [snapshot=${frozenSnap.snapshot_id} recommended=${recAdapters}]`
+          : ` [snapshot=${frozenSnap.snapshot_id} status=${quorumPick.status} — fewer than ${obEval.minFamilies} healthy independent families available; escalate to human without retrying unavailable adapters]`;
+      } catch {
+        snapshotNote = '';
+      }
+      const ob = obEval.obligation;
+      const reason =
+        `[BRAIN COORDINATOR STOP GATE] Blocked turn completion: persisted ${obEval.requiredTier} audit obligation ` +
+        `(obligation_id=${ob.obligation_id}, policy_version=${ob.policy_version}, digest=${String(ob.evidence_digest || '').slice(0, 12)}) ` +
+        `requires ${obEval.minFamilies} independent families at tier>=${obEval.requiredTier} ` +
+        `(verified ${obEval.count}/${obEval.minFamilies}).${snapshotNote} ` +
+        `Run \`agent-governor brain audit --tier ${obEval.requiredTier} --auditor <adapter>\` ` +
+        `(or \`agent-governor brain council --symmetric\` for structural decisions) now and include the \`Brain Coordinator:\` traceability line.` +
+        UI_ANTI_COLLAPSE_NOTE;
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
+      process.exit(0);
+    }
+  }
+
+  const view = getEffectiveAuditView(effectiveState, pairConfig, effectiveSnap, lastProMut);
   const needsAnyAudit = lastMut > view.lastAuditStep;
   const needsProAudit = lastProMut > 0 && !view.satisfied;
   const quorumHint = needsProAudit
@@ -128,9 +210,8 @@ try {
       `without a qualifying cross-family audit${pinNote} (${tierHint}). ` +
       (quorumHint || `Run ${formatAuditorHint(pairConfig, needsProAudit)}`) +
       ' against the real files/diff now, ' +
-      'reconcile any blockers, and include the `Brain Coordinator:` traceability line in your reply. ' +
-      'IMPORTANT (UI anti-collapse): Antigravity collapses every earlier message under "Worked for ..."; ' +
-      'deliver the COMPLETE final user-facing answer in your post-audit reply, not just an audit addendum.';
+      'reconcile any blockers, and include the `Brain Coordinator:` traceability line in your reply.' +
+      UI_ANTI_COLLAPSE_NOTE;
 
     process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
     process.exit(0);

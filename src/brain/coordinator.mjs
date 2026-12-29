@@ -18,12 +18,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 
 function git(cwd, ...args) {
-  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trimEnd();
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();
 }
 
 function sleepSync(ms) {
@@ -954,6 +954,241 @@ const NONGIT_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__py
 const NONGIT_HARD_MAX_FILES = 50000;
 const NONGIT_MAX_FILE_BYTES = 256 * 1024;
 
+function resolveSymlinkWithinRoot(root, absPath, relPath) {
+  let targetResolved = '';
+  try {
+    targetResolved = realpathSync(absPath);
+  } catch {
+    // Dangling symlink: resolve link target relative to parent directory
+    const rawLink = readlinkSync(absPath);
+    targetResolved = resolve(dirname(absPath), rawLink);
+  }
+  const withinRoot = targetResolved === root || targetResolved.startsWith(root + sep);
+  if (!withinRoot) {
+    const err = new Error(`PLAIN_WORKSPACE_SYMLINK_ESCAPE: symlink "${relPath}" escapes workspace root "${root}" -> "${targetResolved}"`);
+    err.code = 'PLAIN_WORKSPACE_SYMLINK_ESCAPE';
+    throw err;
+  }
+  return targetResolved;
+}
+
+function hashFileSha256(absPath, size) {
+  const h = createHash('sha256');
+  if (size <= NONGIT_MAX_FILE_BYTES) {
+    h.update(readFileSync(absPath));
+  } else {
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    const fd = openSync(absPath, 'r');
+    try {
+      let bytesRead;
+      while ((bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
+        h.update(chunkBuf.subarray(0, bytesRead));
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return h.digest('hex');
+}
+
+/**
+ * Pillar C: Build a deterministic, sorted SHA-256 manifest for a non-git ("plain") workspace.
+ * Rejects any symlink that escapes the workspace root (fail-closed).
+ */
+export function buildPlainWorkspaceManifest(cwd) {
+  const root = realpathSync(cwd);
+  const files = [];
+  const walk = (relDir) => {
+    const absDir = relDir ? join(root, relDir) : root;
+    const names = readdirSync(absDir).sort();
+    for (const name of names) {
+      if (name === '.DS_Store') continue;
+      const relPath = relDir ? `${relDir}/${name}` : name;
+      const absPath = join(root, relPath);
+      const st = lstatSync(absPath);
+      if (st.isSymbolicLink()) {
+        // Fail-closed: reject any symlink whose resolved target escapes the workspace root.
+        resolveSymlinkWithinRoot(root, absPath, relPath);
+        if (files.length >= NONGIT_HARD_MAX_FILES) {
+          throw Error(`Plain workspace exceeds fail-closed manifest cap (${NONGIT_HARD_MAX_FILES} files): ${root}`);
+        }
+        const linkTarget = readlinkSync(absPath);
+        files.push({
+          path: relPath,
+          type: 'symlink',
+          mode: st.mode,
+          size: linkTarget.length,
+          sha256: createHash('sha256').update(`symlink:${linkTarget}`).digest('hex'),
+        });
+      } else if (st.isDirectory()) {
+        if (NONGIT_SKIP_DIRS.has(name)) continue;
+        walk(relPath);
+      } else if (st.isFile()) {
+        if (files.length >= NONGIT_HARD_MAX_FILES) {
+          throw Error(`Plain workspace exceeds fail-closed manifest cap (${NONGIT_HARD_MAX_FILES} files): ${root}`);
+        }
+        files.push({
+          path: relPath,
+          type: 'file',
+          mode: st.mode,
+          size: st.size,
+          sha256: hashFileSha256(absPath, st.size),
+        });
+      }
+    }
+  };
+  walk('');
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const workspaceId = createHash('sha256').update(root).digest('hex').slice(0, 16);
+  const digest = createHash('sha256')
+    .update(JSON.stringify({ v: 'plain-v1', root, files }))
+    .digest('hex');
+
+  return {
+    workspace_type: 'plain',
+    workspace_id: workspaceId,
+    root,
+    file_count: files.length,
+    files,
+    digest,
+    created_at: new Date().toISOString(),
+  };
+}
+
+function realpathDeepest(targetPath) {
+  let cur = resolve(targetPath);
+  const trailing = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    trailing.unshift(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
+  }
+  let base = cur;
+  try {
+    base = realpathSync(cur);
+  } catch {
+    base = cur;
+  }
+  return trailing.length > 0 ? join(base, ...trailing) : base;
+}
+
+export function plainBaselinePathFor(root, { storeDir = '' } = {}) {
+  const realRoot = realpathSync(root);
+  const workspaceId = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+  const baseDir = resolve(storeDir || process.env.AGENT_GOVERNOR_NONGIT_DIR || join(homedir(), '.agent-governor', 'nongit'));
+  // F07: Canonicalize the full target path (including <workspaceId> subdir) so symlinked subdirs cannot escape back into root.
+  const baselinePath = realpathDeepest(join(baseDir, workspaceId, 'baseline.json'));
+  if (baselinePath === realRoot || baselinePath.startsWith(realRoot + sep)) {
+    throw new Error(`PLAIN_BASELINE_INSIDE_WORKSPACE: external baseline store must live outside "${realRoot}"`);
+  }
+  return { workspaceId, baselinePath };
+}
+
+export function initPlainWorkspaceBaseline(cwd, { storeDir = '' } = {}) {
+  const manifest = buildPlainWorkspaceManifest(cwd);
+  const { workspaceId, baselinePath } = plainBaselinePathFor(manifest.root, { storeDir });
+  mkdirSync(dirname(baselinePath), { recursive: true, mode: 0o700 });
+  const tmp = `${baselinePath}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+  renameSync(tmp, baselinePath);
+  return {
+    workspace_type: 'plain',
+    workspace_id: workspaceId,
+    root: manifest.root,
+    baselinePath,
+    manifest,
+  };
+}
+
+export function verifyPlainWorkspaceBaseline(cwd, { storeDir = '' } = {}) {
+  const manifest = buildPlainWorkspaceManifest(cwd);
+  const { workspaceId, baselinePath } = plainBaselinePathFor(manifest.root, { storeDir });
+  if (!existsSync(baselinePath)) {
+    return {
+      ok: false,
+      reason: 'PLAIN_BASELINE_MISSING',
+      workspace_type: 'plain',
+      workspace_id: workspaceId,
+      root: manifest.root,
+      baselinePath,
+      manifest,
+    };
+  }
+  let baseline;
+  try {
+    const st = lstatSync(baselinePath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: 'PLAIN_BASELINE_CORRUPT',
+        workspace_type: 'plain',
+        workspace_id: workspaceId,
+        root: manifest.root,
+        baselinePath,
+        manifest,
+      };
+    }
+    baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  } catch {
+    return {
+      ok: false,
+      reason: 'PLAIN_BASELINE_CORRUPT',
+      workspace_type: 'plain',
+      workspace_id: workspaceId,
+      root: manifest.root,
+      baselinePath,
+      manifest,
+    };
+  }
+  const expectedBaselineDigest = Array.isArray(baseline?.files)
+    ? createHash('sha256').update(JSON.stringify({ v: 'plain-v1', root: baseline.root, files: baseline.files })).digest('hex')
+    : '';
+  if (
+    !baseline ||
+    baseline.workspace_type !== 'plain' ||
+    baseline.root !== manifest.root ||
+    !Array.isArray(baseline.files) ||
+    !/^[a-f0-9]{64}$/.test(String(baseline.digest || '')) ||
+    baseline.digest !== expectedBaselineDigest
+  ) {
+    return {
+      ok: false,
+      reason: 'PLAIN_BASELINE_CORRUPT',
+      workspace_type: 'plain',
+      workspace_id: workspaceId,
+      root: manifest.root,
+      baselinePath,
+      manifest,
+    };
+  }
+
+  const baseMap = new Map(baseline.files.map((f) => [f.path, f]));
+  const curMap = new Map(manifest.files.map((f) => [f.path, f]));
+  const added = [];
+  const modified = [];
+  const deleted = [];
+  for (const [p, cur] of curMap.entries()) {
+    const prev = baseMap.get(p);
+    if (!prev) added.push(p);
+    else if (prev.sha256 !== cur.sha256 || prev.type !== cur.type) modified.push(p);
+  }
+  for (const p of baseMap.keys()) {
+    if (!curMap.has(p)) deleted.push(p);
+  }
+
+  return {
+    ok: true,
+    workspace_type: 'plain',
+    workspace_id: workspaceId,
+    root: manifest.root,
+    baselinePath,
+    baselineDigest: baseline.digest,
+    manifest,
+    diff: { added, modified, deleted },
+  };
+}
+
 function nonGitRevision(cwd) {
   const root = realpathSync(cwd);
   const hash = createHash('sha256');
@@ -1020,7 +1255,7 @@ export function revision(cwd, { allowNonGit = false } = {}) {
     hash.update(String(data.length) + ':');
     hash.update(data);
   };
-  const query = (...args) => execFileSync('git', ['-C', cwd, ...args], { maxBuffer: 64 * 1024 * 1024 });
+  const query = (...args) => execFileSync('git', ['-C', cwd, ...args], { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     add(query('rev-parse', 'HEAD'));
   } catch (err) {
