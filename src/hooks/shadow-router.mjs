@@ -132,19 +132,25 @@ export function ensurePrivateDir(dirPath) {
   fs.chmodSync(dirPath, 0o700);
 }
 
-export function appendPrivateJsonl(filePath, obj) {
-  ensurePrivateDir(path.dirname(filePath));
-  if (fs.existsSync(filePath)) {
+export function rotateLogIfNeeded(filePath, { maxBytes = MAX_SCORECARD_LOG_BYTES } = {}) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
     fs.chmodSync(filePath, 0o600);
-    try {
-      const st = fs.statSync(filePath);
-      if (st.size >= MAX_SCORECARD_LOG_BYTES) {
-        fs.renameSync(filePath, `${filePath}.1`);
-      }
-    } catch {
-      // Ignore concurrent rotation race
+    const st = fs.statSync(filePath);
+    if (st.size >= maxBytes) {
+      const rotatedPath = `${filePath}.rot.${Date.now()}.${crypto.randomBytes(2).toString('hex')}`;
+      fs.renameSync(filePath, rotatedPath);
+      return rotatedPath;
     }
+  } catch {
+    // Ignore concurrent rotation race
   }
+  return null;
+}
+
+export function appendPrivateJsonl(filePath, obj, { maxBytes = MAX_SCORECARD_LOG_BYTES } = {}) {
+  ensurePrivateDir(path.dirname(filePath));
+  rotateLogIfNeeded(filePath, { maxBytes });
   const line = `${JSON.stringify(obj)}\n`;
   const fd = fs.openSync(filePath, 'a', 0o600);
   try {
@@ -298,6 +304,7 @@ function readDshMetricsSnapshot(convId) {
     flashAudits: Number(m.flashAudits || 0),
     postAuditReworks: Number(m.postAuditReworks || 0),
     secondBrainFailedCount: Number((st && st.secondBrainFailedCount) || 0),
+    lastMutationEvidence: String((st && st.lastMutationEvidence) || ''),
   };
 }
 
@@ -513,8 +520,13 @@ export function handleHookPayload(payload) {
       observed,
     );
 
+    const turnHadMutation = observed.turnCodeMutations > 0 || observed.turnDocMutations > 0;
+    const effectEvidence = turnHadMutation
+      ? (currentMetrics.lastMutationEvidence === 'unknown' ? 'unknown' : 'confirmed')
+      : 'none';
+    const requiredTier = effectEvidence === 'none' ? 'none' : active.predictedTier;
     const outcomeRecord = {
-      schemaVersion: 'shadow-router.v1',
+      schemaVersion: 'shadow-router.v2',
       type: 'shadow_outcome',
       timestamp: nowIso,
       turnId: active.turnId,
@@ -527,6 +539,12 @@ export function handleHookPayload(payload) {
       predictedRank: active.predictedRank,
       predictedModel: active.predictedModel,
       signalTags: active.signalTags || [],
+      effectEvidence,
+      requiredTier,
+      councilGateOutcome: payload.councilGateOutcome || 'not_required',
+      quotaStallObserved: Boolean(payload.quotaStallObserved),
+      incumbentDecision: observed.turnProAudits > 0 ? 'frontier_audit' : 'no_audit',
+      candidateDecision: requiredTier === 'none' ? 'no_audit' : `${requiredTier}_quorum`,
       observed,
       ...evalResult,
     };

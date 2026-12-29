@@ -39,13 +39,30 @@ export function normalizeTier(tier) {
   return tier === 'habit' || tier === 'neocortex' ? 'standard' : tier;
 }
 
-export function buildScorecard(logPath, { days = 7, nowMs = Date.now() } = {}) {
+export function buildScorecard(logPath, { days = 7, nowMs = Date.now(), minLabeledTurns = 30 } = {}) {
   const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
   const predictions = new Map();
   const outcomesByTurn = new Map();
 
-  if (fs.existsSync(logPath)) {
-    const raw = fs.readFileSync(logPath, 'utf8');
+  const logCandidates = [];
+  const logDir = path.dirname(logPath);
+  const logBase = path.basename(logPath);
+  if (fs.existsSync(logDir)) {
+    try {
+      const rotated = fs
+        .readdirSync(logDir)
+        .filter((name) => name === `${logBase}.1` || name.startsWith(`${logBase}.rot.`))
+        .sort()
+        .map((name) => path.join(logDir, name));
+      logCandidates.push(...rotated);
+    } catch {
+      // ignore unreadable dir
+    }
+  }
+  logCandidates.push(logPath);
+  for (const candidatePath of logCandidates) {
+    if (!fs.existsSync(candidatePath)) continue;
+    const raw = fs.readFileSync(candidatePath, 'utf8');
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       let rec;
@@ -87,6 +104,13 @@ export function buildScorecard(logPath, { days = 7, nowMs = Date.now() } = {}) {
     AUTO_OR_UNCLASSIFIED: 0,
   };
   const underpredictedSignals = {};
+  const calibrationCounts = {
+    v2LabeledTurns: 0,
+    falseEscalations: 0,
+    missedGovernanceGates: 0,
+    quotaStalls: 0,
+    unknownEffectTurns: 0,
+  };
 
   for (const pred of predictions.values()) {
     if (pred.humanEscalatedFromPrevTurn) falsifiableCounts.HUMAN_ESCALATED_NEXT_TURN += 1;
@@ -124,6 +148,28 @@ export function buildScorecard(logPath, { days = 7, nowMs = Date.now() } = {}) {
     } else if (out.outcomeLabel in counterfactualCounts) {
       counterfactualCounts[out.outcomeLabel] += 1;
     }
+
+    if (out.councilGateOutcome === 'missed') {
+      calibrationCounts.missedGovernanceGates += 1;
+    }
+    if (out.quotaStallObserved) {
+      calibrationCounts.quotaStalls += 1;
+    }
+    const validEffect = out.effectEvidence === 'none' || out.effectEvidence === 'confirmed' || out.effectEvidence === 'unknown';
+    const validGate =
+      out.councilGateOutcome === 'not_required' ||
+      out.councilGateOutcome === 'approved' ||
+      out.councilGateOutcome === 'blocked' ||
+      out.councilGateOutcome === 'missed';
+    if (validEffect && validGate) {
+      calibrationCounts.v2LabeledTurns += 1;
+      if (out.effectEvidence === 'none' && Number(out.observed?.turnProAudits || 0) > 0) {
+        calibrationCounts.falseEscalations += 1;
+      }
+      if (out.effectEvidence === 'unknown') {
+        calibrationCounts.unknownEffectTurns += 1;
+      }
+    }
   }
 
   const totalCompletedTurns = outcomes.length;
@@ -134,8 +180,13 @@ export function buildScorecard(logPath, { days = 7, nowMs = Date.now() } = {}) {
   const alignmentRate =
     comparableTurns > 0 ? Number(((falsifiableCounts.HUMAN_ALIGNED / comparableTurns) * 100).toFixed(1)) : 0;
 
+  const minReq = Math.max(1, Number(minLabeledTurns) || 30);
+  const promotionReady =
+    calibrationCounts.missedGovernanceGates === 0 &&
+    calibrationCounts.v2LabeledTurns >= minReq;
+
   return {
-    schemaVersion: 'shadow-scorecard.v1',
+    schemaVersion: 'shadow-scorecard.v2',
     windowDays: days,
     logPath,
     totalPredictions: predictions.size,
@@ -156,6 +207,12 @@ export function buildScorecard(logPath, { days = 7, nowMs = Date.now() } = {}) {
     unverifiedCounterfactuals: {
       note: 'Observable complexity only — NEVER proves an unchosen cheaper model would have matched quality.',
       ...counterfactualCounts,
+    },
+    calibration: {
+      ...calibrationCounts,
+      minLabeledTurns: minReq,
+      promotionReady,
+      promotionRule: 'missedGovernanceGates === 0 && v2LabeledTurns >= minLabeledTurns',
     },
   };
 }

@@ -107,7 +107,7 @@ try {
   // When cwd is non-git (rev === '') but the last mutation targeted a real git repo,
   // validate quorum against that edited repo while preserving strict cross-repo isolation for git cwds.
   const effectiveSnap =
-    cwdSnap && !cwdSnap.rev && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
+    cwdSnap && (!cwdSnap.rev || cwdSnap.isGit === false) && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
       ? auditSnapshot(state.lastMutationRoot) || cwdSnap
       : cwdSnap;
   const view = getEffectiveAuditView(state, pairConfig, effectiveSnap, lastProMut);

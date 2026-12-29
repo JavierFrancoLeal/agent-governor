@@ -21,6 +21,7 @@ import {
   isStratum0OnlyOutput,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
+import { classifyShellMutationEvidence } from './mutation-evidence.mjs';
 
 // An environment assignment in front of the binary (PATH=/tmp/evil codex ...) decides which program
 // really runs, while the token these regexes capture would still be the bare trusted name. A recognised
@@ -1482,11 +1483,35 @@ function auditTarget(cmd, base) {
             }
           }
         }
-        if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation || SHELL_MUTATION_RE.test(maskShellForMutationScan(cmd)))) {
+        const shellEvidence = classifyShellMutationEvidence(cmd, {
+          shellMutationRe: SHELL_MUTATION_RE,
+          maskHeaderFn: maskShellForMutationScan,
+        });
+        if (!isPureCommitOrUpload && (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation || shellEvidence.requiresAudit)) {
           noteProMutation();
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
           state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          state.lastMutationEvidence = (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation)
+            ? 'confirmed'
+            : shellEvidence.state;
+          state.lastMutationReasons = shellEvidence.reasons;
           state.lastMutationSummary = `run_command: ${cmd.slice(0, 90)}`;
+          changed = true;
+        }
+      } else {
+        // Even if a command exited nonzero (hasError), a confirmed write (e.g. partial file write)
+        // must still be recorded fail-closed so the stop guard cannot treat it as a clean read.
+        const errEvidence = classifyShellMutationEvidence(cmd, {
+          shellMutationRe: SHELL_MUTATION_RE,
+          maskHeaderFn: maskShellForMutationScan,
+        });
+        if (errEvidence.requiresAudit) {
+          noteProMutation();
+          state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+          state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          state.lastMutationEvidence = errEvidence.state;
+          state.lastMutationReasons = [...errEvidence.reasons, 'exit:nonzero-partial-write'];
+          state.lastMutationSummary = `run_command(nonzero): ${cmd.slice(0, 80)}`;
           changed = true;
         }
       }
@@ -1520,8 +1545,11 @@ function auditTarget(cmd, base) {
               }
               if (mutDir && fs.existsSync(mutDir)) {
                 const mutSnap = auditSnapshot(mutDir);
-                if (mutSnap && mutSnap.rev && mutSnap.root) {
+                if (mutSnap && mutSnap.isGit === true && mutSnap.rev && mutSnap.root) {
                   state.lastMutationRoot = mutSnap.root;
+                } else {
+                  // Clear stale git lastMutationRoot when mutating a non-git workspace so Stop cannot cross-credit another repo.
+                  state.lastMutationRoot = '';
                 }
               }
             } catch {
@@ -1554,7 +1582,7 @@ function auditTarget(cmd, base) {
     if (auditEvaluated && Number(state.lastProMutationStep || 0) > 0) {
       const cwdSnap = auditSnapshot(cwd);
       const effSnap =
-        cwdSnap && !cwdSnap.rev && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
+        cwdSnap && (!cwdSnap.rev || cwdSnap.isGit === false) && state.lastMutationRoot && fs.existsSync(state.lastMutationRoot)
           ? auditSnapshot(state.lastMutationRoot) || cwdSnap
           : cwdSnap;
       const view = getEffectiveAuditView(state, policy, effSnap, Number(state.lastProMutationStep || 0));

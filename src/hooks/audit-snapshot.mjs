@@ -12,11 +12,11 @@ export function auditSnapshot(cwd) {
     let top = dir;
     while (!fs.existsSync(path.join(top, '.git'))) {
       const parent = path.dirname(top);
-      if (parent === top) return { root: dir, rev: '' };
+      if (parent === top) return { root: dir, rev: revision(dir, { allowNonGit: true }), isGit: false };
       top = parent;
     }
     const root = fs.realpathSync(execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-    return { root, rev: revision(root) };
+    return { root, rev: revision(root), isGit: true };
   } catch {
     return null;
   }
