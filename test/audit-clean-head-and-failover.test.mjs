@@ -9,6 +9,7 @@ import {
   buildAuditHeadCommitFallback,
   diagnosePreSkippedAdapter,
 } from '../src/brain/cli.mjs';
+import { buildVibeAuditPrompt } from '../src/brain/adapters.mjs';
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trimEnd();
@@ -73,4 +74,19 @@ test('AF2: diagnosePreSkippedAdapter explains silent failover when requested aud
     isAvailable: () => false,
   });
   assert.equal(unavail.errorClass, 'ADAPTER_UNAVAILABLE');
+});
+
+test('AF3: buildVibeAuditPrompt uses embedded-diff fast-path when head_commit_diff is present on clean tree', () => {
+  const promptWithHead = JSON.stringify({
+    isolation: 'silo',
+    changes: '',
+    head_commit_stat: 'commit abc123\nfeat: demo',
+    head_commit_diff: '+export const x = 1;',
+  });
+  const built = buildVibeAuditPrompt({ prompt: promptWithHead, vibeStatus: '', vibeDiff: '' });
+  assert.match(built, /Do NOT call bash or any tools unless strictly necessary/);
+  assert.match(built, /VERDICT: PASS or VERDICT: REJECT/);
+
+  const builtEmpty = buildVibeAuditPrompt({ prompt: '{"isolation":"silo","changes":""}', vibeStatus: '', vibeDiff: '' });
+  assert.match(builtEmpty, /read_file only/);
 });

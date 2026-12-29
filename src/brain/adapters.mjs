@@ -487,6 +487,21 @@ export function isAdapterAvailable(adapterId, spec) {
   }
 }
 
+export function buildVibeAuditPrompt({ prompt = '', vibeStatus = '', vibeDiff = '' } = {}) {
+  const promptStr = String(prompt || '');
+  const hasEmbeddedDiff = Boolean(String(vibeDiff || '').trim()) || promptStr.includes('"head_commit_diff"');
+  const vibePromptParts = [
+    hasEmbeddedDiff
+      ? '[CLEAN-ROOM SILO: Do NOT call bash or any tools unless strictly necessary — the complete git status and unified diff are embedded verbatim below. Answer directly with concrete file:line findings and end with VERDICT: PASS or VERDICT: REJECT.]'
+      : '[READ-ONLY TOOL NOTE: shell/bash is disabled in this silo. Inspect files directly using read_file only — do NOT call bash.]',
+    '',
+    promptStr,
+    ...(vibeStatus ? ['', `Git status:\n${vibeStatus}`] : []),
+    ...(String(vibeDiff || '').trim() ? ['', 'Unified diff:', '```diff', vibeDiff, '```'] : []),
+  ];
+  return vibePromptParts.join('\n');
+}
+
 export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
   if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
   const rawDepth = String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
@@ -658,18 +673,9 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
     }
     const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
     const { status: vibeStatus, diff: vibeDiff } = collectRepoDiffForMinimax(root);
-    const vibePromptParts = [
-      vibeDiff.trim()
-        ? '[CLEAN-ROOM SILO: Do NOT call bash or any tools unless strictly necessary — the complete git status and unified diff are embedded verbatim below. Answer directly with concrete file:line findings and end with VERDICT: PASS or VERDICT: REJECT.]'
-        : '[READ-ONLY TOOL NOTE: shell/bash is disabled in this silo. Inspect files directly using read_file only — do NOT call bash.]',
-      '',
-      String(prompt || ''),
-      ...(vibeStatus ? ['', `Git status:\n${vibeStatus}`] : []),
-      ...(vibeDiff.trim() ? ['', 'Unified diff:', '```diff', vibeDiff, '```'] : []),
-    ];
     writeFileSync(
       tmpPrompt,
-      vibePromptParts.join('\n'),
+      buildVibeAuditPrompt({ prompt, vibeStatus, vibeDiff }),
       { encoding: 'utf8', mode: 0o600 },
     );
     const buildVibeArgs = (model) => {
