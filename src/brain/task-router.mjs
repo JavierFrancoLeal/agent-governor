@@ -629,18 +629,58 @@ export function selectTierMatchedQuorum({
 }
 
 /**
- * Council eligibility metadata: minimax (`mcode exec review`) only reviews diffs,
- * so open-ended non-diff architecture questions should skip it rather than fail.
+ * Council eligibility metadata: driven by declared driver capability (never hardcoded per-family vetoes).
+ * MiniMax supports clean-room councils via `mcode exec --no-ptc --mode lightweight` (adapters.mjs).
  */
-export function isCouncilEligibleAdapter(adapterId, { hasDiff = false } = {}) {
-  const id = String(adapterId || '').toLowerCase();
-  if (id === 'minimax' && !hasDiff) {
+export function isCouncilEligibleAdapter(adapterId, { hasDiff = false, supportsCouncilWithoutDiff } = {}) {
+  const id = String(adapterId || '').trim().toLowerCase();
+  if (!id) {
+    return { eligible: false, reason: 'ADAPTER_ID_REQUIRED' };
+  }
+  if (supportsCouncilWithoutDiff === false && !hasDiff) {
     return {
       eligible: false,
-      reason: 'MINIMAX_PROMPT_UNSUPPORTED: mcode exec review only reviews the diff, so it cannot answer this request; name another family.',
+      reason: `COUNCIL_WITHOUT_DIFF_UNSUPPORTED: adapter "${id}" does not declare supportsCouncilWithoutDiff`,
     };
   }
   return { eligible: true, reason: 'ok' };
+}
+
+/**
+ * Quarantine gate for future 7th+ frontier models without a registered driver (G-MINIMAX-04).
+ * Unclassified models default to read-only, zero write authority, and zero quorum credit until
+ * identity, conformance fixtures, negative invariants, and independence checks pass.
+ */
+export function classifyUnclassifiedModelQuarantine(adapterId, { knownDrivers = [], hasVerifiedEvidence = false } = {}) {
+  const id = String(adapterId || '').trim().toLowerCase();
+  const known = new Set(
+    (Array.isArray(knownDrivers) ? knownDrivers : []).map((d) => String(d || '').trim().toLowerCase()).filter(Boolean),
+  );
+  if (!id || !known.has(id)) {
+    return {
+      quarantined: true,
+      mode: 'read-only',
+      canWrite: false,
+      quorumCredit: false,
+      reason: 'UNCLASSIFIED_MODEL_QUARANTINE',
+    };
+  }
+  if (!hasVerifiedEvidence) {
+    return {
+      quarantined: true,
+      mode: 'read-only',
+      canWrite: false,
+      quorumCredit: false,
+      reason: 'UNVERIFIED_DRIVER_EVIDENCE',
+    };
+  }
+  return {
+    quarantined: false,
+    mode: 'admitted',
+    canWrite: true,
+    quorumCredit: true,
+    reason: 'VERIFIED_DRIVER_ADMITTED',
+  };
 }
 
 const VALID_FAMILY_RE = /^[a-z][a-z0-9_-]{0,63}$/i;

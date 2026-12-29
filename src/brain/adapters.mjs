@@ -782,6 +782,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       try {
         const councilArgs = [
           'exec', '--no-ptc', '--cwd', siloDir,
+          '--mode', 'lightweight',
           '--output-format', 'text',
           '--permission', 'smart',
           '--max-steps', '2',

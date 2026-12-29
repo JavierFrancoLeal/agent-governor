@@ -92,11 +92,12 @@ test('C2-RED: project() and revision() support non-git workspaces when allowNonG
   }
 });
 
-test('C2-RED: isCouncilEligibleAdapter excludes minimax when hasDiff=false', async () => {
+test('C2-RED: isCouncilEligibleAdapter admits minimax via native clean-room council and blocks only when capability explicitly false', async () => {
   const { isCouncilEligibleAdapter } = await import(path.join(REPO_ROOT, 'src/brain/task-router.mjs'));
-  assert.equal(isCouncilEligibleAdapter('minimax', { hasDiff: false }).eligible, false);
+  assert.equal(isCouncilEligibleAdapter('minimax', { hasDiff: false }).eligible, true);
   assert.equal(isCouncilEligibleAdapter('minimax', { hasDiff: true }).eligible, true);
   assert.equal(isCouncilEligibleAdapter('codex', { hasDiff: false }).eligible, true);
+  assert.equal(isCouncilEligibleAdapter('custom-diff-only', { hasDiff: false, supportsCouncilWithoutDiff: false }).eligible, false);
 });
 
 test('C2-R2: selectTierMatchedQuorum rejects missing family and deduplicates whitespace-padded families', async () => {
