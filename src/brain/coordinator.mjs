@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 
 function git(cwd, ...args) {
@@ -163,17 +164,26 @@ export function recoverControlLock(cwd, expectedToken, { allowNoTicket = false }
   return removed > 0;
 }
 
-export function project(cwd) {
-  if (cwd && typeof cwd === 'object' && cwd.root && cwd.dir && cwd.gitDir) {
+export function project(cwd, { allowNonGit = false } = {}) {
+  if (cwd && typeof cwd === 'object' && cwd.root && cwd.dir && (cwd.gitDir || cwd.isGit === false)) {
     mkdirSync(cwd.dir, { recursive: true, mode: 0o700 });
     return cwd;
   }
-  const lines = git(cwd, 'rev-parse', '--show-toplevel', '--absolute-git-dir').split(/\r?\n/).filter(Boolean);
-  const root = realpathSync(lines[0]);
-  const gitDir = lines[1];
-  const dir = join(gitDir, 'brain-coordinator');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return { root, dir, gitDir };
+  try {
+    const lines = git(cwd, 'rev-parse', '--show-toplevel', '--absolute-git-dir').split(/\r?\n/).filter(Boolean);
+    const root = realpathSync(lines[0]);
+    const gitDir = lines[1];
+    const dir = join(gitDir, 'brain-coordinator');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return { root, dir, gitDir, isGit: true };
+  } catch (err) {
+    if (!allowNonGit) throw err;
+    const root = realpathSync(cwd);
+    const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
+    const dir = join(homedir(), '.agent-governor', 'nongit', key);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return { root, dir, gitDir: null, isGit: false };
+  }
 }
 
 function assertNoLegacyWriterLock(gitDir) {
@@ -940,7 +950,70 @@ export function transferLedgerOwner(context, fromOwner, toOwner) {
   return true;
 }
 
-export function revision(cwd) {
+const NONGIT_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.next', 'dist', 'build']);
+const NONGIT_HARD_MAX_FILES = 50000;
+const NONGIT_MAX_FILE_BYTES = 256 * 1024;
+
+function nonGitRevision(cwd) {
+  const root = realpathSync(cwd);
+  const hash = createHash('sha256');
+  const add = value => {
+    const data = Buffer.isBuffer(value) ? value : Buffer.from(value);
+    hash.update(String(data.length) + ':');
+    hash.update(data);
+  };
+  add('non-git-v2');
+  add(root);
+  const entries = [];
+  const walk = (relDir) => {
+    const absDir = relDir ? join(root, relDir) : root;
+    const names = readdirSync(absDir).sort();
+    for (const name of names) {
+      if (name === '.DS_Store') continue;
+      const relPath = relDir ? `${relDir}/${name}` : name;
+      const absPath = join(root, relPath);
+      const st = lstatSync(absPath);
+      if (st.isDirectory()) {
+        if (NONGIT_SKIP_DIRS.has(name)) continue;
+        walk(relPath);
+      } else {
+        if (entries.length >= NONGIT_HARD_MAX_FILES) {
+          throw Error(`Non-git workspace exceeds fail-closed revision cap (${NONGIT_HARD_MAX_FILES} files): ${root}`);
+        }
+        entries.push({ relPath, absPath, st });
+      }
+    }
+  };
+  walk('');
+  entries.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+  for (const { relPath, absPath, st } of entries) {
+    add(relPath);
+    add(String(st.mode));
+    if (st.isSymbolicLink()) {
+      add(readlinkSync(absPath));
+    } else if (st.isFile()) {
+      add(String(st.size));
+      if (st.size <= NONGIT_MAX_FILE_BYTES) {
+        add(readFileSync(absPath));
+      } else {
+        // Stream-hash full file content even above 256 KiB so content changes can never collide.
+        const fd = openSync(absPath, 'r');
+        try {
+          let bytesRead;
+          while ((bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
+            hash.update(chunkBuf.subarray(0, bytesRead));
+          }
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
+  }
+  return hash.digest('hex');
+}
+
+export function revision(cwd, { allowNonGit = false } = {}) {
   const hash = createHash('sha256');
   const add = value => {
     const data = Buffer.isBuffer(value) ? value : Buffer.from(value);
@@ -948,7 +1021,12 @@ export function revision(cwd) {
     hash.update(data);
   };
   const query = (...args) => execFileSync('git', ['-C', cwd, ...args], { maxBuffer: 64 * 1024 * 1024 });
-  add(query('rev-parse', 'HEAD'));
+  try {
+    add(query('rev-parse', 'HEAD'));
+  } catch (err) {
+    if (!allowNonGit) throw err;
+    return nonGitRevision(cwd);
+  }
   for (const args of [['diff', '--cached'], ['diff']]) {
     add(query(...args, '--binary', '--no-ext-diff', '--no-textconv'));
   }

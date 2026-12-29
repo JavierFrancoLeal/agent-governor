@@ -4,8 +4,9 @@
 // and diff size. Always takes max(promptTier, diffTier, sizeTier) — never downgrades
 // security, hook, policy, or renamed sensitive files to reflex.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from './symmetric.mjs';
 
 export const TIER_ORDER = Object.freeze(['reflex', 'standard', 'frontier']);
 export const TIER_RANK = Object.freeze({ reflex: 0, standard: 1, frontier: 2 });
@@ -53,8 +54,8 @@ const PROMPT_SIGNAL_RULES = [
   },
 ];
 
-const FRONTIER_PATH_RE =
-  /(?:^|\/)(?:hooks|rules|security|auth|crypto|contracts|schemas)\/|(?:^|\/)(?:policy\.json|hooks\.json|CONSTITUTION\.md|AGENTS\.md|GEMINI\.md|PROTOCOLO\.md|SKILL\.md|UPSTREAM_MANIFEST\.json|adapters\.mjs|coordinator\.mjs|brain-coordinator-[^/]+\.mjs|minimax-dispatch\.mjs|antigravity-dispatch\.mjs)$/i;
+export const FRONTIER_PATH_RE =
+  /(?:^|\/)(?:hooks|rules|security|auth|crypto|contracts|schemas)\/|(?:^|\/)(?:policy\.json|hooks\.json|CONSTITUTION\.md|AGENTS\.md|GEMINI\.md|PROTOCOLO\.md|SKILL\.md|UPSTREAM_MANIFEST\.json|adapters\.mjs|coordinator\.mjs|task-router\.mjs|shadow-router\.mjs|shadow-scorecard\.mjs|mutation-evidence\.mjs|brain-coordinator-[^/]+\.mjs|minimax-dispatch\.mjs|antigravity-dispatch\.mjs)$/i;
 
 const LOW_RISK_DOC_EXTS = new Set(['.md', '.markdown', '.txt', '.rst']);
 
@@ -217,5 +218,309 @@ export function classifyTaskTier({
     changedFiles: files.length,
     totalChangedLines,
     reasons,
+  };
+}
+
+const COST_TIER_RANK = Object.freeze({
+  'free-cli': 0,
+  subscription: 1,
+  'api-low': 2,
+  'api-payg': 3,
+});
+
+function isQuotaExhaustedAdapter(adapter) {
+  if (!adapter || typeof adapter !== 'object') return true;
+  if (adapter.quotaPct === 0) return true;
+  if (Number(adapter.priority) >= 99) return true;
+  if (/quota[-_ ]?exhausted/i.test(String(adapter.note || ''))) return true;
+  return false;
+}
+
+/**
+ * Resolve eligible cross-family providers AFTER requiredTier and minFamilies have been decided.
+ * Enforces P0 anti-inversion: quota exhaustion NEVER downgrades a frontier requirement to reflex.
+ */
+export function selectTierMatchedQuorum({
+  requiredTier = 'standard',
+  minFamilies = 2,
+  rankedAdapters = [],
+  executorFamily = '',
+} = {}) {
+  const normTier = String(requiredTier || 'standard').toLowerCase();
+  if (normTier === 'none') {
+    return {
+      satisfied: true,
+      status: 'NO_AUDIT_REQUIRED',
+      requiredTier: 'none',
+      minFamilies: 0,
+      selected: [],
+      excluded: [],
+      escalateToHuman: false,
+    };
+  }
+
+  const targetCount = Math.max(1, Number(minFamilies) || 2);
+  const execFam = String(executorFamily || '').trim().toLowerCase();
+  const excluded = [];
+  const eligible = [];
+
+  for (const adapter of Array.isArray(rankedAdapters) ? rankedAdapters : []) {
+    if (!adapter || !adapter.id) continue;
+    const fam = normalizeStrictFamily(adapter.family);
+    if (!fam) {
+      excluded.push({ id: adapter.id, family: '', reason: 'missing-family' });
+      continue;
+    }
+    if (adapter.circuitOpen) {
+      excluded.push({ id: adapter.id, family: fam, reason: 'circuit-open' });
+      continue;
+    }
+    if (isQuotaExhaustedAdapter(adapter)) {
+      excluded.push({ id: adapter.id, family: fam, reason: 'quota-exhausted' });
+      continue;
+    }
+    if (execFam && fam === execFam) {
+      excluded.push({ id: adapter.id, family: fam, reason: 'same-family-as-executor' });
+      continue;
+    }
+    if (Array.isArray(adapter.supportedTiers)) {
+      const tiers = adapter.supportedTiers.map((t) => String(t).trim().toLowerCase()).filter(Boolean);
+      if (!tiers.includes(normTier)) {
+        excluded.push({ id: adapter.id, family: fam, reason: `tier-unsupported:${normTier}` });
+        continue;
+      }
+    }
+    eligible.push({ ...adapter, family: fam });
+  }
+
+  eligible.sort((a, b) => {
+    const costA = COST_TIER_RANK[String(a.costTier || '')] ?? 2;
+    const costB = COST_TIER_RANK[String(b.costTier || '')] ?? 2;
+    if (costA !== costB) return costA - costB;
+    const prioA = Number.isFinite(Number(a.priority)) ? Number(a.priority) : 50;
+    const prioB = Number.isFinite(Number(b.priority)) ? Number(b.priority) : 50;
+    if (prioA !== prioB) return prioA - prioB;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  const selected = [];
+  const seenFamilies = new Set();
+  for (const adapter of eligible) {
+    const fam = adapter.family;
+    if (seenFamilies.has(fam)) continue;
+    seenFamilies.add(fam);
+    selected.push({
+      id: adapter.id,
+      family: fam,
+      tier: normTier,
+      costTier: adapter.costTier || 'unknown',
+      priority: Number(adapter.priority) || 1,
+    });
+    if (selected.length >= targetCount) break;
+  }
+
+  const satisfied = selected.length >= targetCount;
+  const status = satisfied
+    ? 'QUORUM_ELIGIBLE'
+    : normTier === 'frontier'
+      ? 'QUORUM_BLOCKED_INSUFFICIENT_FRONTIER'
+      : 'QUORUM_BLOCKED_INSUFFICIENT_FAMILIES';
+
+  return {
+    satisfied,
+    status,
+    requiredTier: normTier,
+    minFamilies: targetCount,
+    selected,
+    excluded,
+    escalateToHuman: !satisfied,
+  };
+}
+
+/**
+ * Council eligibility metadata: minimax (`mcode exec review`) only reviews diffs,
+ * so open-ended non-diff architecture questions should skip it rather than fail.
+ */
+export function isCouncilEligibleAdapter(adapterId, { hasDiff = false } = {}) {
+  const id = String(adapterId || '').toLowerCase();
+  if (id === 'minimax' && !hasDiff) {
+    return {
+      eligible: false,
+      reason: 'MINIMAX_PROMPT_UNSUPPORTED: mcode exec review only reviews the diff, so it cannot answer this request; name another family.',
+    };
+  }
+  return { eligible: true, reason: 'ok' };
+}
+
+const VALID_FAMILY_RE = /^[a-z][a-z0-9_-]{0,63}$/i;
+
+function normalizeStrictFamily(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().toLowerCase();
+  return VALID_FAMILY_RE.test(trimmed) ? trimmed : '';
+}
+
+function canonicalizeTargetPath(rawPath, repoRoot = '') {
+  const raw = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!raw) return '';
+  const isAbs = raw.startsWith('/');
+  let cur = isAbs ? '/' : (repoRoot ? resolve(repoRoot) : process.cwd());
+  try {
+    cur = realpathSync(cur);
+  } catch {
+    // keep resolved base
+  }
+  const parts = raw.split('/').filter((seg) => seg && seg !== '.');
+  let hops = 0;
+  for (let idx = 0; idx < parts.length; idx += 1) {
+    const seg = parts[idx];
+    if (seg === '..') {
+      cur = dirname(cur);
+      continue;
+    }
+    const next = join(cur, seg);
+    try {
+      const st = lstatSync(next);
+      if (st.isSymbolicLink() && hops < 40) {
+        hops += 1;
+        const linkTarget = readlinkSync(next).replace(/\\/g, '/');
+        const linkParts = linkTarget.split('/').filter((s) => s && s !== '.');
+        if (linkTarget.startsWith('/')) {
+          cur = '/';
+        }
+        parts.splice(idx, 1, ...linkParts);
+        idx -= 1;
+        continue;
+      }
+      cur = next;
+    } catch {
+      cur = next;
+    }
+  }
+  return cur.replace(/\\/g, '/');
+}
+
+/**
+ * Pre-Write Council Gate (fail-closed) for protected governance/frontier surfaces.
+ * Resolves symlinks (including dangling symlinks) and relative traversals via realpathSync.
+ * Cryptographically verifies symmetric envelopes and rejects BLOCK/UNPARSED verdicts.
+ */
+export function evaluateGovernanceCouncilGate({
+  targetPaths = [],
+  repoRoot = '',
+  councilEnvelope = null,
+  minIndependentFamilies = 2,
+} = {}) {
+  const list = Array.isArray(targetPaths) ? targetPaths : [targetPaths];
+  const protectedPaths = [];
+
+  for (const p of list) {
+    if (typeof p !== 'string' || !p.trim() || p.includes('\0')) {
+      return {
+        allowed: false,
+        required: true,
+        status: 'COUNCIL_GATE_BLOCKED',
+        reason: 'unresolvable or invalid target path (fail-closed)',
+        distinctFamilies: [],
+        protectedPaths: [{ raw: String(p), canonical: '' }],
+      };
+    }
+    const rawNorm = p.replace(/\\/g, '/').trim();
+    const canon = canonicalizeTargetPath(rawNorm, repoRoot);
+    if (FRONTIER_PATH_RE.test(rawNorm) || (canon && FRONTIER_PATH_RE.test(canon))) {
+      protectedPaths.push({ raw: rawNorm, canonical: canon });
+    }
+  }
+
+  if (protectedPaths.length === 0) {
+    return {
+      allowed: true,
+      required: false,
+      status: 'NON_GOVERNANCE_PATH',
+      reason: 'no protected governance paths targeted',
+      protectedPaths: [],
+    };
+  }
+
+  const requiredFamilies = Math.max(2, Number(minIndependentFamilies) || 2);
+  const sha = String(councilEnvelope?.envelopeSha256 || '').trim();
+  const hasValidSha = /^[0-9a-f]{64}$/i.test(sha);
+  if (!hasValidSha || !councilEnvelope || typeof councilEnvelope !== 'object') {
+    return {
+      allowed: false,
+      required: true,
+      status: 'COUNCIL_GATE_BLOCKED',
+      reason: 'missing valid 64-hex council envelopeSha256 before modifying protected governance paths',
+      distinctFamilies: [],
+      protectedPaths,
+    };
+  }
+
+  // Always cryptographically verify the full symmetric envelope (fail-closed against synthetic/tampered objects).
+  const verified = verifySymmetricEnvelope(councilEnvelope);
+  if (!verified.ok) {
+    return {
+      allowed: false,
+      required: true,
+      status: 'COUNCIL_GATE_BLOCKED',
+      reason: `council envelope integrity check failed: ${verified.reason || 'sha256 mismatch'}`,
+      distinctFamilies: [],
+      protectedPaths,
+    };
+  }
+
+  const vc = councilEnvelope?.deviationMatrix?.verdictCounts;
+  if (vc && Number(vc.BLOCK || 0) > 0) {
+    return {
+      allowed: false,
+      required: true,
+      status: 'COUNCIL_GATE_BLOCKED',
+      reason: `council envelope contains ${vc.BLOCK} BLOCK veto(es)`,
+      distinctFamilies: [],
+      protectedPaths,
+    };
+  }
+
+  const familiesSet = new Set();
+  if (Array.isArray(councilEnvelope.results)) {
+    for (const r of councilEnvelope.results) {
+      if (!r || r.status !== 'ok' || !r.family) continue;
+      const parsed = parseStructuredCouncilOutput(r.output);
+      if (parsed.verdict === 'BLOCK') {
+        return {
+          allowed: false,
+          required: true,
+          status: 'COUNCIL_GATE_BLOCKED',
+          reason: `council member ${r.adapter || r.family} issued BLOCK veto`,
+          distinctFamilies: [],
+          protectedPaths,
+        };
+      }
+      if (parsed.verdict === 'APPROVE' || parsed.verdict === 'CONCERN') {
+        const fam = normalizeStrictFamily(r.family);
+        if (fam) familiesSet.add(fam);
+      }
+    }
+  }
+  const families = [...familiesSet];
+
+  if (families.length < requiredFamilies) {
+    return {
+      allowed: false,
+      required: true,
+      status: 'COUNCIL_GATE_BLOCKED',
+      reason: `insufficient non-blocking independent council families (${families.length}/${requiredFamilies})`,
+      distinctFamilies: families,
+      protectedPaths,
+    };
+  }
+
+  return {
+    allowed: true,
+    required: true,
+    status: 'COUNCIL_GATE_APPROVED',
+    envelopeSha256: sha,
+    distinctFamilies: families,
+    protectedPaths,
   };
 }

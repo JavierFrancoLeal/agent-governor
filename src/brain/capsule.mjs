@@ -14,9 +14,9 @@ function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trimEnd();
 }
 
-export function buildCapsule(cwd, { isolation = 'shared', executorOverride = '', auditorOverride = '', tier = 'frontier' } = {}) {
+export function buildCapsule(cwd, { isolation = 'shared', executorOverride = '', auditorOverride = '', tier = 'frontier', allowNonGit = false } = {}) {
   const mode = isolation === 'silo' ? 'silo' : 'shared';
-  const { root, dir } = project(cwd);
+  const { root, dir, isGit = true } = project(cwd, { allowNonGit });
   const policy = loadPolicy(root);
   const health = loadHealth();
   const roles = resolveRoles(policy, {
@@ -43,7 +43,7 @@ export function buildCapsule(cwd, { isolation = 'shared', executorOverride = '',
   }
   const ledgerOwner = dialogue ? parseDiskLock(dialogue) : null;
 
-  const rawLock = lockStatus(root);
+  const rawLock = isGit ? lockStatus(root) : null;
   const safeLock = rawLock
     ? { owner: rawLock.owner, app: rawLock.app || null, activeRefs: rawLock.activeRefs, createdAt: rawLock.createdAt || null }
     : null;
@@ -51,9 +51,10 @@ export function buildCapsule(cwd, { isolation = 'shared', executorOverride = '',
   const publicArtifacts = {
     isolation: mode,
     root,
-    head: git(root, 'rev-parse', 'HEAD'),
-    revision: revision(root),
-    changes: git(root, 'status', '--short', '--untracked-files=all'),
+    isGit,
+    head: isGit ? git(root, 'rev-parse', 'HEAD') : 'non-git',
+    revision: revision(root, { allowNonGit: !isGit }),
+    changes: isGit ? git(root, 'status', '--short', '--untracked-files=all') : '',
     objective: native?.objective || checkpoint?.objective || '',
     lock: safeLock,
     ledgerOwner,
