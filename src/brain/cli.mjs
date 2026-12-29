@@ -22,7 +22,8 @@ import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitm
 import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable } from './adapters.mjs';
 import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
-import { classifyTaskTier } from './task-router.mjs';
+import { classifyTaskTier, isCouncilEligibleAdapter } from './task-router.mjs';
+import { buildScorecard, formatScorecardText } from '../hooks/shadow-scorecard.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
@@ -886,6 +887,32 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (action === 'shadow-report') {
+    const dir = typeof flags.dir === 'string' && flags.dir.trim()
+      ? flags.dir.trim()
+      : (process.env.SHADOW_ROUTER_DIR && process.env.SHADOW_ROUTER_DIR.trim())
+        ? process.env.SHADOW_ROUTER_DIR.trim()
+        : join(homedir(), '.gemini', 'config', 'telemetry');
+    const days = flags.days !== undefined && Number(flags.days) > 0 ? Number(flags.days) : 7;
+    const minLabeledTurns = flags['min-turns'] !== undefined && Number(flags['min-turns']) > 0 ? Number(flags['min-turns']) : 30;
+    const logPath = join(dir, 'shadow-router.jsonl');
+    const card = buildScorecard(logPath, { days, minLabeledTurns });
+    if (flags.json) {
+      console.log(JSON.stringify(card, null, 2));
+    } else {
+      console.log(formatScorecardText(card));
+      console.log('');
+      console.log('[E] ROUTER CALIBRATION (Shadow Mode v2 — Promotion Gate)');
+      console.log(`  - v2LabeledTurns:        ${card.calibration.v2LabeledTurns} (min: ${card.calibration.minLabeledTurns})`);
+      console.log(`  - falseEscalations:      ${card.calibration.falseEscalations}`);
+      console.log(`  - missedGovernanceGates: ${card.calibration.missedGovernanceGates}`);
+      console.log(`  - quotaStalls:           ${card.calibration.quotaStalls}`);
+      console.log(`  - unknownEffectTurns:    ${card.calibration.unknownEffectTurns}`);
+      console.log(`  - promotionReady:        ${card.calibration.promotionReady} (${card.calibration.promotionRule})`);
+    }
+    return;
+  }
+
   if (action === 'deviations') {
     const ledgerPath = typeof flags.ledger === 'string' ? flags.ledger : DEFAULT_DEVIATIONS_LEDGER;
     const verification = readDeviationsLedger(ledgerPath);
@@ -921,6 +948,11 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       const pending = [];
       for (let idx = 0; idx < requested.length; idx += 1) {
         const id = requested[idx];
+        const councilElig = isCouncilEligibleAdapter(id, { hasDiff: false });
+        if (!councilElig.eligible) {
+          ordered[idx] = { adapter: id, status: 'unsupported', error: councilElig.reason };
+          continue;
+        }
         const elig = isAdapterEligible(policy, id, { isAvailable: isAdapterAvailable });
         if (!elig.ok) {
           ordered[idx] = { adapter: id, status: 'ineligible', reason: elig.reason };
@@ -1011,7 +1043,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     return;
   }
 
-  const { root, dir } = project(process.cwd());
+  const explicitRepo = typeof flags.repo === 'string' && flags.repo.trim() ? flags.repo.trim() : '';
+  const allowNonGitAction =
+    (action === 'audit' || action === 'status' || action === 'capsule') &&
+    Boolean(flags['allow-non-git'] || explicitRepo);
+  const targetCwd = explicitRepo || process.cwd();
+  const { root, dir, isGit = true } = project(targetCwd, { allowNonGit: allowNonGitAction });
   const policy = loadPolicy(root);
 
   if (action === 'capsule') {
@@ -1021,6 +1058,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       executorOverride: typeof flags.executor === 'string' ? flags.executor : '',
       auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
       tier: typeof flags.tier === 'string' ? flags.tier : 'frontier',
+      allowNonGit: !isGit,
     });
     if (isolation === 'shared' && typeof flags['memory-query'] === 'string' && flags['memory-query'].trim()) {
       capsule.continuity.memoryRecall = queryRouterMemory(flags['memory-query'], {
@@ -1047,8 +1085,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       JSON.stringify(
         {
           root,
-          revision: revision(root),
-          lock: lockStatus(root),
+          isGit,
+          revision: revision(root, { allowNonGit: !isGit }),
+          lock: isGit ? lockStatus(root) : null,
           ledgerOwner,
           hasNativeCheckpoint: existsSync(nativePath),
           hasHandoffCheckpoint: existsSync(checkpointPath),
@@ -1135,12 +1174,13 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       : rawTier;
     // Clean-Room Silo is the DEFAULT for audits so executor narrative never biases the auditor.
     const isolation = flags.isolation === 'shared' ? 'shared' : 'silo';
-    const auditedRevision = revision(root);
+    const auditedRevision = revision(root, { allowNonGit: !isGit });
     const capsule = buildCapsule(root, {
       isolation,
       executorOverride: typeof flags.executor === 'string' ? flags.executor : '',
       auditorOverride: typeof flags.auditor === 'string' ? flags.auditor : '',
       tier,
+      allowNonGit: !isGit,
     });
     const cpPath = join(dir, 'handoff.json');
     const priorCp = existsSync(cpPath) ? JSON.parse(readFileSync(cpPath, 'utf8')) : null;
@@ -1185,7 +1225,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         },
         (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt: basePrompt, tier }),
       );
-      if (revision(root) !== auditedRevision) {
+      if (revision(root, { allowNonGit: !isGit }) !== auditedRevision) {
         throw new Error('Worktree changed during audit; audit is invalid');
       }
       const recordedExecutor = effectiveExecutor || res.roles.executor.id || undefined;
@@ -1232,11 +1272,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       };
       let ledgerRecorded = false;
       let cpRelease = null;
-      try {
-        cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
-        const lockedCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp;
-        selfAudit = selfAuditWith(lockedCp);
-        if (lockedCp?.phase !== 'executor-running' && revision(root) === auditedRevision) {
+      if (isGit) {
+        try {
+          cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
+          const lockedCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp;
+          selfAudit = selfAuditWith(lockedCp);
+          if (lockedCp?.phase !== 'executor-running' && revision(root, { allowNonGit: !isGit }) === auditedRevision) {
           saveCheckpoint(root, {
             ...(lockedCp || {}),
             taskId: auditTaskId,
@@ -1292,7 +1333,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       } finally {
         if (cpRelease) cpRelease();
       }
-      if (!ledgerRecorded && revision(root) === auditedRevision) {
+      }
+      if (!ledgerRecorded && revision(root, { allowNonGit: !isGit }) === auditedRevision) {
         selfAudit = selfAuditWith(existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp);
         safeAppendTaskEvent(join(dir, 'task-ledger.jsonl'), {
           taskId: auditTaskId,
