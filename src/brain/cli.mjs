@@ -52,6 +52,7 @@ import {
 import { executeRelay } from './relay.mjs';
 import { appendTaskEvent } from './task-ledger.mjs';
 import { buildEmpiricalLeaderboard, buildFallbackOrder } from './via-negativa.mjs';
+import { runCanaryCorpus } from './canary.mjs';
 import { probeAllDrivers } from './drivers/index.mjs';
 
 // The family of the session that invoked this CLI. A MiniMax Code session exports its own app
@@ -487,6 +488,27 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
 
   if (action === 'models') {
     console.log(JSON.stringify(listResolvedModels(loadPolicy()), null, 2));
+    return;
+  }
+
+  if (action === 'canary') {
+    const repoFlag = stringFlag(flags, 'repo') || process.cwd();
+    const live = Boolean(flags.live);
+    const tierFlag = stringFlag(flags, 'tier') || 'reflex';
+    const adaptersRaw = stringFlag(flags, 'adapters') || '';
+    const adaptersList = adaptersRaw
+      ? adaptersRaw.split(',').map((s) => s.trim()).filter(Boolean)
+      : null;
+    const noPersist = Boolean(flags['no-persist']);
+    const report = await runCanaryCorpus({
+      repoRoot: repoFlag,
+      live,
+      adapters: adaptersList,
+      tier: tierFlag,
+      persist: !noPersist,
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.status === 'FAIL') process.exitCode = 1;
     return;
   }
 

@@ -188,17 +188,16 @@ export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIB
 export function resolveVibeFromCatalog(models, tier = 'frontier') {
   const list = (models || []).filter((m) => m && m.id);
   if (list.length === 0) return null;
+  // Vibe CLI 3.2.7 rejects `-latest` aliases (e.g. `Unknown model: mistral-medium-latest`),
+  // so prefer concrete versioned slugs whenever at least one concrete model is available.
+  const concrete = list.filter((m) => !/-latest$/i.test(m.id));
+  const pool = concrete.length > 0 ? concrete : list;
   const sortPreferConcrete = (arr) =>
-    [...arr].sort((a, b) => {
-      const aLatest = /-latest$/i.test(a.id) ? 1 : 0;
-      const bLatest = /-latest$/i.test(b.id) ? 1 : 0;
-      if (aLatest !== bLatest) return aLatest - bLatest;
-      return compareVersionsDesc(a.id, b.id);
-    });
-  const pick = (re) => sortPreferConcrete(list.filter((m) => re.test(m.id)))[0]?.id || null;
-  if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || sortPreferConcrete(list)[0].id;
-  if (tier === 'standard') return pick(/flash/i) || pick(/medium/i) || pick(/large/i) || sortPreferConcrete(list)[0].id;
-  return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || sortPreferConcrete(list)[0].id;
+    [...arr].sort((a, b) => compareVersionsDesc(a.id, b.id));
+  const pick = (re) => sortPreferConcrete(pool.filter((m) => re.test(m.id)))[0]?.id || null;
+  if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || sortPreferConcrete(pool)[0].id;
+  if (tier === 'standard') return pick(/flash/i) || pick(/medium/i) || pick(/large/i) || sortPreferConcrete(pool)[0].id;
+  return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || sortPreferConcrete(pool)[0].id;
 }
 
 // Parse Kimi Code config.toml ($HOME/.kimi-code/config.toml) or legacy config.json.

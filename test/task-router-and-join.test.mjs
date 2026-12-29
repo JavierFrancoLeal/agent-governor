@@ -86,7 +86,7 @@ test('TR1: dynamic MiniMax & Mistral Vibe catalogs discover future models withou
     const vStandard = models.resolveModelForAdapter(vibeSpec, 'standard', { vibeCatalog: vibeCat });
     assert.equal(vReflex.model, 'mistral-6-0-nano');
     assert.equal(vReflex.effort, 'low');
-    assert.equal(vStandard.model, 'mistral-medium-latest');
+    assert.equal(vStandard.model, 'mistral-6-0-nano');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
