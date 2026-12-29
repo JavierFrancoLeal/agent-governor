@@ -1,0 +1,55 @@
+{
+  "schemaVersion": "invariants-v1",
+  "constitutionRef": "~/.agent-governor/CONSTITUTION.md",
+  "updatedAt": "2026-12-29T00:00:00.000Z",
+  "invariants": [
+    {
+      "id": "no-write-without-lock",
+      "severity": "P0",
+      "scope": "core-lifecycle",
+      "rule": "No repository mutation may occur without holding the single-writer lock for that Git worktree."
+    },
+    {
+      "id": "no-self-audit",
+      "severity": "P0",
+      "scope": "core-quorum",
+      "rule": "An executor family may never credit its own diff or satisfy quorum on its own work."
+    },
+    {
+      "id": "quorum-2-independent-families",
+      "severity": "P0",
+      "scope": "core-quorum",
+      "rule": "Substantive mutations and structural decisions require verified verdicts from at least 2 distinct model families."
+    },
+    {
+      "id": "no-undeclared-capability-use",
+      "severity": "P0",
+      "scope": "driver-admission",
+      "rule": "Routing may never invoke a mode or flag on a driver whose compatibility evidence is missing, stale, failed, or unverified."
+    },
+    {
+      "id": "authority-policy-only",
+      "severity": "P0",
+      "scope": "driver-admission",
+      "rule": "Drivers declare identity and capabilities only; execution authority lives exclusively in policy.json."
+    },
+    {
+      "id": "native-surface-preserved",
+      "severity": "P1",
+      "scope": "driver-diversity",
+      "rule": "Never homogenize a brain into another CLI mold; preserve family-native flags, protocols, and artifacts without lossy normalization."
+    },
+    {
+      "id": "lossless-council-synthesis",
+      "severity": "P0",
+      "scope": "council-synthesis",
+      "rule": "100% of P0/P1 claims from ok council members must be explicitly disposed (ADOPTED, REJECTED_WITH_REASON, or DEFERRED) before implementation."
+    },
+    {
+      "id": "irreversible-action-requires-human",
+      "severity": "P0",
+      "scope": "human-liability-valve",
+      "rule": "Irreversible or external actions (push, publish, payment, delete, credential mutation) require explicit human authorization."
+    }
+  ]
+}
