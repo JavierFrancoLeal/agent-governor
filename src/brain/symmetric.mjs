@@ -165,6 +165,7 @@ export function buildSymmetricEnvelope({
   requestedMembers = DEFAULT_SYMMETRIC_MEMBERS,
   results = [],
   arbiterResolution = null,
+  synthesisCoverage = null,
   createdAt = new Date().toISOString(),
 }) {
   const inputPayload = {
@@ -212,6 +213,7 @@ export function buildSymmetricEnvelope({
     results,
     deviationMatrix,
     arbiterPolicy,
+    ...(synthesisCoverage ? { synthesisCoverage } : {}),
   };
   const envelopeSha256 = sha256Hex(body);
   return { ...body, envelopeSha256 };

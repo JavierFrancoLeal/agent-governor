@@ -27,6 +27,7 @@ import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { classifyTaskTier, deriveAuditObligation, isCouncilEligibleAdapter } from './task-router.mjs';
 import { writeAtomicAuditReceipt } from '../hooks/brain-coordinator-state.mjs';
+import { extractCouncilClaims } from './council-coverage.mjs';
 import { buildScorecard, formatScorecardText } from '../hooks/shadow-scorecard.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
@@ -1102,6 +1103,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           health: loadHealth(),
           isAvailable: isAdapterAvailable,
         });
+        const extracted = extractCouncilClaims({ results: ordered });
         const envelope = buildSymmetricEnvelope({
           question,
           requestedMembers: requested,
@@ -1112,6 +1114,12 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
                 family: arbiterCheck.arbiter.spec?.effectiveFamily || arbiterCheck.arbiter.spec?.family || null,
               }
             : null,
+          synthesisCoverage: {
+            gate: 'M-SYNTH-01',
+            totalClaims: extracted.claims.length,
+            requiredP0P1Claims: extracted.claims.filter((c) => c.severity === 'P0' || c.severity === 'P1'),
+            parseErrors: extracted.parseErrors,
+          },
         });
         if (typeof flags.ledger === 'string' || flags.save) {
           const ledgerPath = typeof flags.ledger === 'string' ? flags.ledger : DEFAULT_DEVIATIONS_LEDGER;
