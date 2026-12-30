@@ -114,6 +114,34 @@ try {
     process.exit(0);
   }
 
+  // M-SYNTH-01 Lossless Council Synthesis Gate: block plan/turn completion when any council
+  // emitted unaccounted P0/P1 claims (or malformed claim JSON) pending disposition verification.
+  const pendingCoverages = state.pendingCouncilCoverages && typeof state.pendingCouncilCoverages === 'object' && !Array.isArray(state.pendingCouncilCoverages)
+    ? Object.values(state.pendingCouncilCoverages).filter((e) => e && e.pass === false)
+    : [];
+  if (pendingCoverages.length === 0 && state.pendingCouncilCoverage && state.pendingCouncilCoverage.pass === false) {
+    pendingCoverages.push(state.pendingCouncilCoverage);
+  }
+  if (pendingCoverages.length > 0) {
+    const missing = pendingCoverages.reduce((sum, c) => sum + Number(c.unaccountedCount || 0), 0);
+    const errs = pendingCoverages.reduce((sum, c) => sum + Number(c.parseErrorCount || 0), 0);
+    const allIds = pendingCoverages.flatMap((c) => Array.isArray(c.unaccountedIds) ? c.unaccountedIds : []);
+    const ids = allIds.length > 0 ? ` [${allIds.slice(0, 5).join(', ')}]` : '';
+    const ackFlag = errs > 0 ? ' --ack-parse-errors' : '';
+    process.stdout.write(
+      JSON.stringify({
+        decision: 'continue',
+        reason:
+          `[M-SYNTH-01 SYNTHESIS COVERAGE GATE] Blocked turn completion: ${pendingCoverages.length} council envelope(s) have ` +
+          `${missing} unaccounted P0/P1 claim(s) and ${errs} parse error(s)${ids}. ` +
+          `Dispose every P0/P1 claim (ADOPTED, REJECTED_WITH_REASON, or DEFERRED) and run ` +
+          `\`agent-governor brain verify-coverage --envelope <env.json> --dispositions <disp.json>${ackFlag}\` before closing.` +
+          UI_ANTI_COLLAPSE_NOTE,
+      }),
+    );
+    process.exit(0);
+  }
+
   const lastMut = Number(state.lastMutationStep || 0);
   const lastProMut = Number(state.lastProMutationStep || 0);
   const cwdSnap = auditSnapshot(cwd);

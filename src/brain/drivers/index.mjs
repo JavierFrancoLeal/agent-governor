@@ -30,16 +30,62 @@ export function listDrivers() {
   return Object.values(DRIVER_REGISTRY);
 }
 
+function driverHomeCandidates(driver, homeDir) {
+  const custom = typeof driver?.candidatePaths === 'function'
+    ? driver.candidatePaths({ homeDir })
+    : [];
+  const candidates = [
+    ...(Array.isArray(custom) ? custom : []),
+    joinPath(homeDir, '.local', 'bin', driver.bin),
+  ];
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+function joinPath(...parts) {
+  return path.join(...parts);
+}
+
+export function resolveDriverBinary(driverOrId, { homeDir = os.homedir(), env = process.env } = {}) {
+  const driver = typeof driverOrId === 'string' ? getDriver(driverOrId) : driverOrId;
+  if (!driver?.bin || typeof driver.bin !== 'string') return '';
+  for (const candidate of driverHomeCandidates(driver, homeDir)) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // try the next candidate
+    }
+  }
+  const seen = new Set();
+  for (const dir of String(env?.PATH || '').split(path.delimiter).filter(Boolean)) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const candidate = joinPath(dir, driver.bin);
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // try the next PATH entry
+    }
+  }
+  return '';
+}
+
+export function resolveBinaryByBin(binName, options = {}) {
+  const name = String(binName || '').trim();
+  if (!name) return '';
+  const driver = listDrivers().find((entry) => entry.bin === name);
+  if (driver) return resolveDriverBinary(driver, options);
+  const homeDir = options.homeDir || os.homedir();
+  const local = joinPath(homeDir, '.local', 'bin', name);
+  try {
+    return fs.existsSync(local) ? local : '';
+  } catch {
+    return '';
+  }
+}
+
 function defaultExecVersion(bin, versionArgs = ['--version'], homeDir = os.homedir()) {
   try {
-    let resolvedBin = bin;
-    const kimiLocal = bin === 'kimi' ? path.join(homeDir, '.kimi-code', 'bin', 'kimi') : '';
-    const localBinPath = path.join(homeDir, '.local', 'bin', bin);
-    if (kimiLocal && fs.existsSync(kimiLocal)) {
-      resolvedBin = kimiLocal;
-    } else if (fs.existsSync(localBinPath)) {
-      resolvedBin = localBinPath;
-    }
+    const resolvedBin = resolveBinaryByBin(bin, { homeDir, env: process.env }) || bin;
     const res = spawnSync(resolvedBin, versionArgs, {
       encoding: 'utf8',
       timeout: 3000,

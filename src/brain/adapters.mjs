@@ -2,12 +2,29 @@
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { inferFamilyFromModel, resolveModelForAdapter, resolveVibeFromCatalog } from './models.mjs';
-import { classifyAdapterError, resolveGovernorHome } from './health.mjs';
+import { classifyAdapterError, detectCreditExhaustion, resolveGovernorHome } from './health.mjs';
+import { loadRecordedQuotas, resolveHostStatePaths } from './host-state.mjs';
+import { completeQuotaCall, markQuotaExhausted, reserveQuotaCall } from './quota-governor.mjs';
+import { resolveBinaryByBin } from './drivers/index.mjs';
+
+const activeSubprocesses = new Set();
+
+// Terminate every adapter process tree currently owned by this CLI process. Used by
+// brain audit's SIGINT/SIGTERM handler so the exclusive audit lock is not released while
+// a detached child auditor is still consuming quota or reading the worktree.
+export function terminateActiveSubprocesses(signal = 'SIGKILL') {
+  for (const child of [...activeSubprocesses]) {
+    if (process.platform !== 'win32' && Number.isSafeInteger(child.pid) && child.pid > 1) {
+      try { process.kill(-child.pid, signal); continue; } catch {}
+    }
+    try { child.kill(signal); } catch {}
+  }
+}
 
 // Horizontal Adapter Contract v2: explicit capability matrix so any caller or UI can probe
 // runtime limits and tool-calling shape without hardcoding vendor assumptions.
@@ -194,13 +211,8 @@ export function buildMinimaxDiffReviewPrompt({ root, status = '', diff = '', pro
 }
 
 function localBin(name) {
-  const candidates = [
-    ...(name === 'kimi' ? [join(homedir(), '.kimi-code', 'bin', 'kimi')] : []),
-    join(homedir(), '.local', 'bin', name),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
+  const resolved = resolveBinaryByBin(name, { homeDir: homedir(), env: process.env });
+  if (resolved) return resolved;
   const res = spawnSync('which', [name], { encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : '';
 }
@@ -337,14 +349,26 @@ function readDshOverlayModel(overlayPath) {
 export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve, reject) => {
     const MAX_BUFFER = 16 * 1024 * 1024;
+    const isWindows = process.platform === 'win32';
     const rawDepth = String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
     const baseDepth = rawDepth === '' ? 0 : Number(rawDepth);
-    const nextDepth = Number.isFinite(baseDepth) && baseDepth >= 0 ? baseDepth + 1 : 1;
+    const childReadOnly = String(env?.BRAIN_AUDITOR_READONLY ?? process.env.BRAIN_AUDITOR_READONLY ?? '').trim();
+    // Auditor recursion depth belongs to read-only children only. Executors are allowed
+    // (and required by the Stop Guard) to request an independent audit; inheriting the
+    // auditor depth would make invokeAdapter reject that audit as nested recursion.
+    const nextDepth = childReadOnly === '0'
+      ? 0
+      : (Number.isFinite(baseDepth) && baseDepth >= 0 ? baseDepth + 1 : 1);
     const child = spawn(bin, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...env, BRAIN_AUDITOR_DEPTH: String(nextDepth) },
+      // A dedicated process group lets timeout/overflow kill the whole adapter tree, not
+      // only the immediate child. Descendants of a failed auditor must never keep running
+      // while a fallback adapter is granted authority.
+      detached: !isWindows,
     });
+    activeSubprocesses.add(child);
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -360,13 +384,27 @@ export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       if (exitFlushTimer) clearTimeout(exitFlushTimer);
+      activeSubprocesses.delete(child);
+    };
+
+    const signalProcessTree = (signal) => {
+      let signalled = false;
+      if (!isWindows && Number.isSafeInteger(child.pid) && child.pid > 1) {
+        try {
+          process.kill(-child.pid, signal);
+          signalled = true;
+        } catch {}
+      }
+      if (!signalled) {
+        try { child.kill(signal); } catch {}
+      }
     };
 
     const terminateChild = () => {
-      try { child.kill('SIGTERM'); } catch {}
+      signalProcessTree('SIGTERM');
       if (!killTimer) {
         killTimer = setTimeout(() => {
-          try { child.kill('SIGKILL'); } catch {}
+          signalProcessTree('SIGKILL');
         }, 2000);
         killTimer.unref?.();
       }
@@ -436,6 +474,9 @@ export function runSubprocess(bin, args, { cwd, input, env = {}, timeoutMs = 10 
     // Guard against orphaned grandchildren holding stdout/stderr pipes open after child exits.
     child.on('exit', (code, signal) => {
       if (settled) return;
+      // The immediate child is gone. Do not let a descendant from its process group
+      // survive while we close the pipes and let runWithFallback proceed.
+      signalProcessTree('SIGKILL');
       exitFlushTimer = setTimeout(() => {
         try { child.stdout?.destroy(); } catch {}
         try { child.stderr?.destroy(); } catch {}
@@ -502,12 +543,20 @@ export function buildVibeAuditPrompt({ prompt = '', vibeStatus = '', vibeDiff = 
   return vibePromptParts.join('\n');
 }
 
-export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
+async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
   if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
-  const rawDepth = String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
+  const callerReadOnly = String(process.env.BRAIN_AUDITOR_READONLY ?? '').trim();
+  const rawDepth = callerReadOnly === '0' ? '' : String(process.env.BRAIN_AUDITOR_DEPTH ?? '').trim();
   const currentDepth = rawDepth === '' ? 0 : Number(rawDepth);
   if (mode !== 'execute' && (rawDepth !== '' && (!Number.isFinite(currentDepth) || currentDepth >= 1))) {
     throw new Error(`RECURSIVE_AUDITOR_BLOCKED: nested read-only auditor invocation forbidden (depth=${rawDepth})`);
+  }
+  if (mode === 'execute' && callerReadOnly === '1') {
+    const err = new Error('AUDITOR_WRITE_FORBIDDEN: read-only auditor invocation cannot execute writes');
+    err.errorClass = 'UNSUPPORTED_REQUEST';
+    err.notProviderFailure = true;
+    err.failoverEligible = true;
+    throw err;
   }
   if (mode === 'execute' && !spec.capabilities?.write) {
     throw new Error(`Adapter ${adapterId} is read-only and cannot execute writes`);
@@ -543,6 +592,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       input: prompt,
       env: {
         DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        BRAIN_AUDITOR_READONLY: mode === 'execute' ? '0' : '1',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     };
@@ -630,6 +680,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       timeoutMs: mode !== 'execute' ? 300_000 : undefined,
       env: {
         DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        BRAIN_AUDITOR_READONLY: mode === 'execute' ? '0' : '1',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });
@@ -646,6 +697,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       env: {
         DUAL_BRAIN_ORIGIN: 'dsh',
         BRAIN_AGY_MODE: agyMode,
+        BRAIN_AUDITOR_READONLY: mode === 'execute' ? '0' : '1',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });
@@ -660,6 +712,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       cwd: root,
       env: {
         DUAL_BRAIN_ORIGIN: 'brain-coordinator',
+        BRAIN_AUDITOR_READONLY: mode === 'execute' ? '0' : '1',
         ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
       },
     });
@@ -722,6 +775,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       timeoutMs: 110_000,
       env: {
         DUAL_BRAIN_ORIGIN: 'mistral-vibe',
+        BRAIN_AUDITOR_READONLY: '1',
       },
     };
     try {
@@ -867,27 +921,51 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
       // The review builds its own prompt, and a global --append-system-prompt makes it fail with
       // "code review result in an invalid format", so the capsule prompt is never passed: the
       // verdict comes from the structured review.result that --output-format json returns.
-      const review = await runSubprocess(bin, args, {
-        cwd: root,
-        env: {
-          DUAL_BRAIN_ORIGIN: 'minimax',
-          BRAIN_AUDITOR_READONLY: '1',
-        },
-      });
-      if (strictNoPtc) {
+      // MiniMax Code hooks may not inherit BRAIN_AUDITOR_READONLY from this subprocess and can
+      // therefore take writer.lock in the reviewed repo. Point the review at a disposable copy
+      // so any hook lock/write lands there and the live worktree stays clean.
+      const reviewBase = mkdtempSync(join(tmpdir(), 'ag-minimax-review-'));
+      const reviewRoot = join(reviewBase, 'repo');
+      try {
         try {
-          const parsed = JSON.parse(String(review || ''));
-          const result = parsed && typeof parsed === 'object'
-            ? (parsed.output && typeof parsed.output === 'object' ? parsed.output : parsed)
-            : null;
-          if (result && result.type === 'review.result' && isUnperformedReviewSummary(result.summary)) {
-            return runDiffFileFallback(asked);
-          }
+          // A linked worktree/submodule has a `.git` FILE that points at the live gitDir;
+          // copying that pointer would make reviewer hooks lock the live repository again.
+          // Only a self-contained .git directory can be safely copied into a disposable silo.
+          if (!lstatSync(join(root, '.git')).isDirectory()) return runDiffFileFallback(asked);
+          const coordDir = join(root, '.git', 'brain-coordinator');
+          cpSync(root, reviewRoot, {
+            recursive: true,
+            verbatimSymlinks: true,
+            filter: (src) => src !== coordDir && !src.startsWith(coordDir + sep),
+          });
         } catch {
-          // leave to normalizeMinimaxReview
+          return runDiffFileFallback(asked);
         }
+        const reviewArgs = args.map((value) => (value === root ? reviewRoot : value));
+        const review = await runSubprocess(bin, reviewArgs, {
+          cwd: reviewRoot,
+          env: {
+            DUAL_BRAIN_ORIGIN: 'minimax',
+            BRAIN_AUDITOR_READONLY: '1',
+          },
+        });
+        if (strictNoPtc) {
+          try {
+            const parsed = JSON.parse(String(review || ''));
+            const result = parsed && typeof parsed === 'object'
+              ? (parsed.output && typeof parsed.output === 'object' ? parsed.output : parsed)
+              : null;
+            if (result && result.type === 'review.result' && isUnperformedReviewSummary(result.summary)) {
+              return runDiffFileFallback(asked);
+            }
+          } catch {
+            // leave to normalizeMinimaxReview
+          }
+        }
+        return deriveMinimaxVerdict(normalizeMinimaxReview(review));
+      } finally {
+        try { rmSync(reviewBase, { recursive: true, force: true }); } catch {}
       }
-      return deriveMinimaxVerdict(normalizeMinimaxReview(review));
     }
     args.push('--input', '-');
     return runSubprocess(bin, args, {
@@ -980,6 +1058,7 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
         timeoutMs: 240_000,
         env: {
           DUAL_BRAIN_ORIGIN: 'kimi',
+          BRAIN_AUDITOR_READONLY: '0',
           ...(writerToken ? { BRAIN_WRITER_TOKEN: writerToken } : {}),
         },
       });
@@ -1080,4 +1159,69 @@ export async function invokeAdapter(adapterId, spec, { mode, root, prompt, tier 
   }
 
   throw new Error(`Unsupported adapter app: ${spec.app}`);
+}
+
+export async function invokeAdapter(adapterId, spec, options = {}) {
+  if (!adapterId || !spec) return invokeAdapterCore(adapterId, spec, options);
+  const { quotasPath } = resolveHostStatePaths();
+  const recorded = loadRecordedQuotas({ quotasPath });
+  if (recorded?.readError) {
+    const err = new Error(`QUOTA_GOVERNOR_DENIED:QUOTA_RECORD_UNREADABLE`);
+    err.errorClass = 'QUOTA_RECORD_UNREADABLE';
+    err.quotaGovernorDenied = true;
+    err.notProviderFailure = true;
+    err.failoverEligible = true;
+    err.quotaGovernor = { allowed: false, reason: 'QUOTA_RECORD_UNREADABLE', error: recorded.readError };
+    throw err;
+  }
+  const quotaRecord = recorded?.adapters?.[adapterId] || null;
+  let callsRemaining = quotaRecord?.callsRemaining ?? null;
+  if (callsRemaining === 0) {
+    const resetMs = quotaRecord?.resetAt ? Date.parse(quotaRecord.resetAt) : NaN;
+    // A past resetAt replenishes an exhausted call budget; without a fresh provider
+    // snapshot it becomes unverified (null) instead of locking the adapter forever.
+    if (Number.isFinite(resetMs) && resetMs <= Date.now()) callsRemaining = null;
+  }
+  const reservation = reserveQuotaCall(adapterId, {
+    callsRemaining,
+    maxConcurrent: quotaRecord?.maxConcurrent ?? null,
+    quotaUpdatedAt: quotaRecord?.updatedAt || null,
+    owner: `invokeAdapter:${options?.mode || 'unknown'}`,
+  });
+  if (!reservation.allowed) {
+    const err = new Error(`QUOTA_GOVERNOR_DENIED:${reservation.reason}`);
+    err.errorClass = reservation.reason || 'QUOTA_GOVERNOR_DENIED';
+    err.quotaGovernorDenied = true;
+    err.notProviderFailure = true;
+    err.failoverEligible = true;
+    err.quotaGovernor = reservation;
+    throw err;
+  }
+  try {
+    const output = await invokeAdapterCore(adapterId, spec, options);
+    if (reservation.token) {
+      completeQuotaCall(adapterId, reservation.token, { outcome: 'success' });
+    }
+    return output;
+  } catch (err) {
+    if (reservation.token) {
+      completeQuotaCall(adapterId, reservation.token, { outcome: 'failed' });
+    }
+    if (err?.quotaExhausted || String(err?.errorClass || '') === 'QUOTA_EXHAUSTED') {
+      let until = '';
+      try {
+        const credit = detectCreditExhaustion(String(err?.message || ''), { provider: adapterId });
+        const rt = credit?.refreshAt;
+        until = rt instanceof Date ? rt.toISOString() : (typeof rt === 'string' ? rt : '');
+      } catch {}
+      try {
+        markQuotaExhausted(adapterId, {
+          until,
+          errorClass: 'QUOTA_EXHAUSTED',
+          reason: String(err?.message || '').slice(0, 300),
+        });
+      } catch {}
+    }
+    throw err;
+  }
 }

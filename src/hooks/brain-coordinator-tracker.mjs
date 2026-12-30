@@ -20,10 +20,16 @@ import {
   recordUncreditableAudit,
   memberExplicitlyApproves,
   isStratum0OnlyOutput,
+  shouldYieldForAuditor,
+  recordPendingCouncilCoverage,
+  clearPendingCouncilCoverage,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 import { classifyShellMutationEvidence } from './mutation-evidence.mjs';
 import { deriveAuditObligation } from '../brain/task-router.mjs';
+import { evaluateFanOutBudget, DEFAULT_FANOUT_LIMITS, resolveFanOutLimit, resolveFanOutTurnKey } from '../brain/shadow-graduation.mjs';
+import { evaluateSynthesisCoverage } from '../brain/council-coverage.mjs';
+import { verifySymmetricEnvelope } from '../brain/symmetric.mjs';
 
 // An environment assignment in front of the binary (PATH=/tmp/evil codex ...) decides which program
 // really runs, while the token these regexes capture would still be the bare trusted name. A recognised
@@ -305,6 +311,7 @@ const DELEGATION_TOOLS = new Set([
 ]);
 
 const SWARM_READONLY_ACTIONS = new Set(['models', 'status']);
+const SWARM_MANAGEMENT_ACTIONS = new Set(['kill', 'title', 'model']);
 const SUBAGENT_READONLY_TYPES = new Set(['browser', 'research']);
 
 // Single-token pure variable expansion like "$X" or "${X}" could expand to "--help"
@@ -1049,6 +1056,46 @@ function parseMinimaxAudit(cmd) {
   };
 }
 
+const FANOUT_WINDOW_MS = 60 * 60 * 1000;
+
+function ensureFanOutState(state, nowMs) {
+  const turnKey = resolveFanOutTurnKey(state, nowMs);
+  const raw = state.fanOut && typeof state.fanOut === 'object' ? state.fanOut : {};
+  const calls = Array.isArray(raw.auditorCalls)
+    ? raw.auditorCalls.filter((ts) => {
+        const ms = Date.parse(ts);
+        return Number.isFinite(ms) && nowMs - ms <= FANOUT_WINDOW_MS && ms <= nowMs + 60_000;
+      })
+    : [];
+  const sameTurn = String(raw.turnKey || '') === turnKey;
+  const fo = {
+    turnKey,
+    subagentsThisTurn: sameTurn ? Math.max(0, Number(raw.subagentsThisTurn) || 0) : 0,
+    // Keep the full window here. recordFanOutAttempt applies the policy-sized historyCap;
+    // slicing to 200 first made a configured hourly limit above 200 unreachable.
+    auditorCalls: calls,
+  };
+  const priorBlockedTargetKind = state.fanOutBlocked?.targetKind
+    || (state.fanOutBlocked?.target === 'auditor'
+      || String(state.fanOutBlocked?.reason || '').startsWith('FANOUT_AUDITOR_')
+      ? 'auditor'
+      : 'delegation');
+  if (!sameTurn && priorBlockedTargetKind !== 'auditor') {
+    state.fanOutBlocked = null;
+  }
+  state.fanOut = fo;
+  return fo;
+}
+
+function resolveFanOutLimits(policy) {
+  const cfg = policy?.fanOut || policy?.fanout || {};
+  return {
+    maxSubagentsPerTurn: resolveFanOutLimit(cfg.maxSubagentsPerTurn, DEFAULT_FANOUT_LIMITS.maxSubagentsPerTurn),
+    maxDepth: resolveFanOutLimit(cfg.maxDepth, DEFAULT_FANOUT_LIMITS.maxDepth),
+    maxAuditorCallsPerHour: resolveFanOutLimit(cfg.maxAuditorCallsPerHour, DEFAULT_FANOUT_LIMITS.maxAuditorCallsPerHour),
+  };
+}
+
 let quorumNotice = '';
 try {
   const raw = fs.readFileSync(0, 'utf8');
@@ -1094,8 +1141,51 @@ try {
 
     const auditOrigin = String(payload?.origin || '').toLowerCase() === 'run_code' ? 'run_code' : 'direct';
     const outputAttribution = String(payload?.outputAttribution || '').toLowerCase();
+    const callerDepth = Math.max(0, Number(process.env.BRAIN_AUDITOR_DEPTH || payload.auditorDepth || 0) || 0);
+    const callerIsAuditor = shouldYieldForAuditor(process.env) || Boolean(payload.callerIsAuditor);
+    const fanOutNotices = [];
+    const recordFanOutAttempt = ({ targetIsAuditor = false, count = 1, label = 'delegation' } = {}) => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const fo = ensureFanOutState(state, nowMs);
+      const inc = Math.max(1, Number(count) || 1);
+      const limits = resolveFanOutLimits(policy);
+      const historyCap = Math.max(200, Number(limits.maxAuditorCallsPerHour || 12) + 1);
+      // Reserve the full batch atomically against the limit before mutating counters.
+      const check = evaluateFanOutBudget({
+        subagentsThisTurn: targetIsAuditor ? fo.subagentsThisTurn : fo.subagentsThisTurn + (inc - 1),
+        depth: callerDepth,
+        callerIsAuditor,
+        targetIsAuditor,
+        auditorCallsLastHour: targetIsAuditor ? fo.auditorCalls.length + (inc - 1) : fo.auditorCalls.length,
+        limits,
+      });
+      if (check.allowed) {
+        if (targetIsAuditor) {
+          for (let i = 0; i < inc; i += 1) fo.auditorCalls.push(nowIso);
+          fo.auditorCalls = fo.auditorCalls.slice(-historyCap);
+        } else {
+          fo.subagentsThisTurn += inc;
+        }
+      } else {
+        state.metrics.fanOutBlocks = (Number(state.metrics.fanOutBlocks) || 0) + 1;
+        state.fanOutBlocked = {
+          blocked: true,
+          reason: check.reason,
+          target: label,
+          targetKind: targetIsAuditor ? 'auditor' : 'delegation',
+          at: nowIso,
+        };
+        fanOutNotices.push(
+          `[FAN-OUT CAP EXCEEDED] ${check.reason} (${label}) — stop spawning further audits/subagents and escalate to human operator.`,
+        );
+      }
+      state.fanOut = fo;
+      changed = true;
+      return check;
+    };
 
-    const recordAudit = (audit, outputInfo = { provided: false, text: '' }) => {
+    const recordAudit = (audit, outputInfo = { provided: false, text: '' }, extraCtx = {}) => {
       auditEvaluated = true;
       applyAuditOutcome(state, policy, audit, outputInfo, {
         hasError,
@@ -1104,6 +1194,7 @@ try {
         prevProMut,
         prevProAudit,
         origin: auditOrigin,
+        ...extraCtx,
       });
     };
 
@@ -1186,6 +1277,8 @@ function parseCouncil(args, output, isBackgrounded = false) {
   let verdictText = output.trim();
   let blocked = false;
   let failed = false;
+  let synthesisCoverage = null;
+  let envelopeSha256 = '';
   const councilMeta = { requestedMembers: requested, tierOverride };
   // A council with no output, an unparseable envelope or a failed one can never be a vote, and it
   // must not vanish from telemetry either: it is reported as unusable.
@@ -1200,6 +1293,13 @@ function parseCouncil(args, output, isBackgrounded = false) {
       (typeof envelope.status === 'string' && envelope.status !== 'ok');
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
+      const seal = verifySymmetricEnvelope(envelope);
+      envelopeSha256 = seal.ok ? String(envelope.envelopeSha256 || '') : '';
+      // An unsealed/tampered envelope must not credit member votes. It is still evaluated
+      // for M-SYNTH-01 coverage below so unaccounted P0/P1 claims block the Stop Guard.
+      if (!seal.ok) failed = true;
+      // Evaluate M-SYNTH-01 even when another member failed (mixed partial council).
+      synthesisCoverage = evaluateSynthesisCoverage(envelope, envelope.dispositions || {});
       // A member that cannot answer the request is not a failure of the council: the votes the
       // other members produced must survive.
       failed ||= results.some(r => !r || (r.error && r.status !== 'unsupported') || r.status === 'failed');
@@ -1209,10 +1309,10 @@ function parseCouncil(args, output, isBackgrounded = false) {
   }
   // A failed/Stratum-0 council envelope is never a veto or a vote.
   if (failed) {
-    return { ok: false, council: true, unusable: true, reason: 'council-failed', councilMeta };
+    return { ok: false, council: true, unusable: true, reason: 'council-failed', councilMeta, synthesisCoverage, envelopeSha256 };
   }
   blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
-  if (blocked) return { ok: true, council: true, blocked };
+  if (blocked) return { ok: true, council: true, blocked, councilMeta, synthesisCoverage, envelopeSha256 };
   const audits = [];
   for (const provider of pair.verifiers) {
     if (!requested.includes(provider)) continue;
@@ -1230,12 +1330,12 @@ function parseCouncil(args, output, isBackgrounded = false) {
     // A member only votes when its own output carries an explicit approval the council recognises:
     // prose that merely ends in PASS is never a vote, and the member stays visible as uncreditable.
     if (!memberExplicitlyApproves(memberOut)) {
-      audits.push({ provider, tier, rawTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      audits.push({ provider, tier, rawTier, detail: 'council --symmetric', family: result.family, uncreditableReason: 'no-explicit-verdict' });
       continue;
     }
-    audits.push({ provider, tier, rawTier, detail: 'council --symmetric' });
+    audits.push({ provider, tier, rawTier, detail: 'council --symmetric', family: result.family });
   }
-  return { ok: true, council: true, blocked, audits };
+  return { ok: true, council: true, blocked, audits, councilMeta, synthesisCoverage, envelopeSha256 };
 }
 
 // The effective auditor of a bare audit is the one its own output names: the repository policy
@@ -1265,6 +1365,29 @@ function parseBrainCoordinatorAudit(cmd, outputText = '', isBackgrounded = false
   if (/(?:^|\s)(?:--help|-h|--version|-V)\b/.test(args)) return { ok: false };
   const action = base === 'agent-governor' ? args.replace(/^brain\s+/, '') : args;
   if (base === 'agent-governor' && action === args) return { ok: false };
+  if (/^verify-coverage(?:\s|$)/.test(action)) {
+    // F03/F04: require standalone verify-coverage invocation (no &, &&, ||, ;, |, or newline chaining).
+    if (/[&;|\n]/.test(masked)) {
+      return { ok: false, verifyCoverage: true, pass: false, envelopeSha256: '' };
+    }
+    const text = String(outputText || '').trim();
+    if (!isBackgrounded && text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && parsed.gate === 'M-SYNTH-01' && parsed.pass === true && /^[a-f0-9]{64}$/i.test(String(parsed.envelopeSha256 || '').trim())) {
+          return {
+            ok: false,
+            verifyCoverage: true,
+            pass: true,
+            envelopeSha256: String(parsed.envelopeSha256).trim().toLowerCase(),
+          };
+        }
+      } catch {
+        // invalid JSON output cannot clear pendingCouncilCoverage
+      }
+    }
+    return { ok: false, verifyCoverage: true, pass: false, envelopeSha256: '' };
+  }
   if (/^council(?:\s|$)/.test(action)) return parseCouncil(action, outputText, isBackgrounded);
   if (!/^audit(?:\s|$)/.test(action)) return { ok: false };
   const tokens = parseArgTokens(action).tokens.map(t => t.value);
@@ -1353,12 +1476,22 @@ function auditTarget(cmd, base) {
                 ? brainAudit
                 : null;
       const envPrefixedAudit = !matchedAudit && ENV_PREFIXED_AUDIT_RE.test(maskQuotedShellMetachars(cmd).masked);
+      const fanOutCheck = matchedAudit
+        ? recordFanOutAttempt({
+            targetIsAuditor: true,
+            count: matchedAudit.council
+              ? Math.max(1, Number(matchedAudit.councilMeta?.requestedMembers?.length) || (Array.isArray(matchedAudit.audits) ? matchedAudit.audits.length : 1))
+              : 1,
+            label: matchedAudit.council ? 'council' : (matchedAudit.provider || 'auditor'),
+          })
+        : null;
 
-      if (matchedAudit && isBgBanner) {
+      const fanOutDenied = Boolean(fanOutCheck && !fanOutCheck.allowed);
+      const fanOutDenyReason = String(fanOutCheck?.reason || 'fanout-cap-exceeded').toLowerCase();
+
+      if (matchedAudit && isBgBanner && !hasError) {
         // A background banner carries no verdict yet: it must be queued so the reconciliation can read
-        // the result, even when the auditor could not be identified from this output. The attribution
-        // travels with the entry and is honoured at reconciliation time. Fail-closed: an invalid or
-        // foreign task id is never queued and never credited.
+        // the result (including vetoes, failures, and M-SYNTH-01 coverage even when over fan-out budget).
         if (bgRef) {
           const pendingAudit = matchedAudit.council
             ? {
@@ -1382,13 +1515,15 @@ function auditTarget(cmd, base) {
             auditOrigin,
             outputAttribution,
             outputAttributionReason: String(payload?.outputAttributionReason || ''),
+            denyPositiveCredit: fanOutDenied,
+            denyPositiveCreditReason: fanOutDenied ? fanOutDenyReason : '',
             audit: pendingAudit,
             target,
             createdAt: new Date().toISOString(),
           });
-          // F02 (I10) & F09: Only persist async request when enqueue succeeded (no collision),
-          // and correlate with explicit --audit-id from the CLI command when supplied.
-          if (enqueued && target?.root && target?.rev && !pendingAudit.council && pendingAudit.provider) {
+          // F02 (I10), F03 & F09: Only persist async request when enqueue succeeded (no collision)
+          // AND the call was within fan-out budget (so reconcileAuditReceipts can never credit an over-budget audit).
+          if (enqueued && !fanOutDenied && target?.root && target?.rev && !pendingAudit.council && pendingAudit.provider) {
             try {
               const cliAuditIdMatch = /(?:^|\s)--audit-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(cmd);
               const explicitCliId = (cliAuditIdMatch && (cliAuditIdMatch[1] || cliAuditIdMatch[2] || cliAuditIdMatch[3])) || '';
@@ -1408,15 +1543,37 @@ function auditTarget(cmd, base) {
           changed = true;
         }
       } else if (matchedAudit && outputAttribution === 'unattributable' && !hasError) {
-        // P2: the adapter could not attribute the tool output to the audited command (aggregated
-        // run_code result, self-audit, or no identifiable output). Never credit it and never
-        // count it as an auditor failure: record it as uncreditable instead.
+        // P2 & F02: unattributable outputs are always recorded as uncreditable, never provider failures.
+        if (brainAudit.synthesisCoverage && !brainAudit.synthesisCoverage.pass) {
+          recordPendingCouncilCoverage(state, brainAudit.synthesisCoverage, brainAudit.envelopeSha256, `step:${stepIdx}`);
+        }
         recordUncreditableAudit(state, matchedAudit, {
           origin: auditOrigin,
           reason: String(payload?.outputAttributionReason || ''),
           stepIdx,
         });
         auditEvaluated = true;
+        changed = true;
+      } else if (fanOutDenied) {
+        // F01: preserve vetoes, transport failures, and M-SYNTH-01 coverage; deny only positive quorum credit.
+        if (brainAudit.synthesisCoverage && !brainAudit.synthesisCoverage.pass) {
+          recordPendingCouncilCoverage(state, brainAudit.synthesisCoverage, brainAudit.envelopeSha256, `step:${stepIdx}`);
+        }
+        if (matchedAudit.council) {
+          if (brainAudit.blocked) {
+            recordAudit({ provider: 'council', tier: 'pro', blocked: true }, outInfo, { denyPositiveCredit: true, denyPositiveCreditReason: fanOutDenyReason });
+          } else if (hasError) {
+            recordAudit({ provider: 'council', tier: 'pro', detail: 'council --symmetric' }, outInfo, { denyPositiveCredit: true, denyPositiveCreditReason: fanOutDenyReason });
+          } else {
+            recordUncreditableAudit(
+              state,
+              { provider: 'council', tier: 'pro', detail: 'council --symmetric' },
+              { origin: auditOrigin, reason: fanOutDenyReason, stepIdx },
+            );
+          }
+        } else {
+          recordAudit(matchedAudit, outInfo, { denyPositiveCredit: true, denyPositiveCreditReason: fanOutDenyReason });
+        }
         changed = true;
       } else if (dshAudit.ok) {
         recordAudit(dshAudit, outInfo);
@@ -1431,20 +1588,31 @@ function auditTarget(cmd, base) {
         recordAudit(minimaxAudit, outInfo);
         changed = true;
       } else if (brainAudit.unusable) {
-        // A recognised symmetric council whose output cannot be attributed must never disappear
-        // from telemetry: it is neither a vote nor an auditor failure.
-        const unusableReason = outputAttribution === 'unattributable' && payload?.outputAttributionReason
-          ? String(payload.outputAttributionReason)
-          : String(brainAudit.reason || 'unusable-council-output');
-        recordUncreditableAudit(state, { provider: 'council', tier: 'pro', detail: 'council --symmetric' }, {
-          origin: auditOrigin, reason: unusableReason, stepIdx,
-        });
+        if (hasError) {
+          // F04: a council command that exited with transport error + truncated/unparseable output is a failure, not uncreditable.
+          recordAudit({ provider: 'council', tier: 'pro', detail: 'council --symmetric' }, outInfo);
+        } else {
+          // A recognised symmetric council whose output cannot be attributed must never disappear
+          // from telemetry: it is neither a vote nor an auditor failure.
+          const unusableReason = outputAttribution === 'unattributable' && payload?.outputAttributionReason
+            ? String(payload.outputAttributionReason)
+            : String(brainAudit.reason || 'unusable-council-output');
+          recordUncreditableAudit(state, { provider: 'council', tier: 'pro', detail: 'council --symmetric' }, {
+            origin: auditOrigin, reason: unusableReason, stepIdx,
+          });
+        }
+        if (brainAudit.synthesisCoverage && !brainAudit.synthesisCoverage.pass) {
+          recordPendingCouncilCoverage(state, brainAudit.synthesisCoverage, brainAudit.envelopeSha256, `step:${stepIdx}`);
+        }
         changed = true;
       } else if (brainAudit.council) {
         if (brainAudit.blocked) {
           // A veto invalidates all prior clearances and arms the Casebook once.
           recordAudit({ provider: 'council', tier: 'pro', blocked: true }, outInfo);
-        } else if (!hasError && (!outInfo.provided || outInfo.text.trim())) {
+        } else if (hasError) {
+          // F02: record transport failures on synchronous council calls while preserving M-SYNTH-01 below.
+          recordAudit({ provider: 'council', tier: 'pro', detail: 'council --symmetric' }, outInfo);
+        } else if (!outInfo.provided || outInfo.text.trim()) {
           if (brainAudit.audits.length === 0) {
             recordUncreditableAudit(state, { provider: 'council', tier: 'pro', detail: 'council --symmetric' }, {
               origin: auditOrigin, reason: 'no-identifiable-output', stepIdx,
@@ -1460,7 +1628,16 @@ function auditTarget(cmd, base) {
             }
           }
         }
+        if (brainAudit.synthesisCoverage && !brainAudit.synthesisCoverage.pass) {
+          recordPendingCouncilCoverage(state, brainAudit.synthesisCoverage, brainAudit.envelopeSha256, `step:${stepIdx}`);
+        }
         changed = true;
+      } else if (brainAudit.verifyCoverage) {
+        if (!hasError && outputAttribution !== 'unattributable' && brainAudit.pass === true) {
+          if (clearPendingCouncilCoverage(state, brainAudit.envelopeSha256)) {
+            changed = true;
+          }
+        }
       } else if (brainAudit.ok) {
         recordAudit(brainAudit, outInfo);
         changed = true;
@@ -1697,22 +1874,35 @@ function auditTarget(cmd, base) {
       }
     } else if (DELEGATION_TOOLS.has(toolName)) {
       const swarmAction = String(args.action || '').toLowerCase();
-      if (toolName === 'swarm' && SWARM_READONLY_ACTIONS.has(swarmAction)) {
+      // Swarm lifecycle/configuration actions do not create workers or change code, so they
+      // must not arm a fake mutation/rework that invalidates an already verified quorum.
+      if (
+        toolName === 'swarm' &&
+        (SWARM_MANAGEMENT_ACTIONS.has(swarmAction) || SWARM_READONLY_ACTIONS.has(swarmAction))
+      ) {
         return false;
       }
       const subagentType = String(args.TypeName || args.typeName || '').toLowerCase();
       if (toolName === 'invoke_subagent' && SUBAGENT_READONLY_TYPES.has(subagentType)) {
-        return false;
-      }
-      state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
-      if (toolName === 'swarm' || toolName === 'run_workflow') {
-        noteProMutation();
-        state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+        recordFanOutAttempt({ targetIsAuditor: false, count: 1, label: `invoke_subagent:${subagentType}` });
+        changed = true;
       } else {
-        state.metrics.docMutations += 1;
+        if (toolName !== 'send_message') {
+          const spawnCount = toolName === 'swarm'
+            ? Math.max(1, Number(args.n) || 0, Array.isArray(args.tasks) ? args.tasks.length : 0)
+            : 1;
+          recordFanOutAttempt({ targetIsAuditor: false, count: spawnCount, label: toolName });
+        }
+        state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+        if (toolName === 'swarm' || toolName === 'run_workflow') {
+          noteProMutation();
+          state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+        } else {
+          state.metrics.docMutations += 1;
+        }
+        state.lastMutationSummary = `${toolName}: ${String(args.Role || args.Description || args.Recipient || args.action || 'delegated')}`;
+        changed = true;
       }
-      state.lastMutationSummary = `${toolName}: ${String(args.Role || args.Description || args.Recipient || args.action || 'delegated')}`;
-      changed = true;
     }
 
     if (auditEvaluated && Number(state.lastProMutationStep || 0) > 0) {
@@ -1726,6 +1916,9 @@ function auditTarget(cmd, base) {
       quorumNotice = view.satisfied
         ? `[QUORUM OK] ${view.count}/${policy.minIndependentVerifiers} independent families verified for ${repoLabel} — safe to deliver final reply.`
         : `[QUORUM PENDING] ${view.count}/${policy.minIndependentVerifiers} verified for ${repoLabel} — run ${Math.max(1, policy.minIndependentVerifiers - view.count)} more independent family audit(s) BEFORE writing your final reply.`;
+    }
+    if (fanOutNotices.length > 0) {
+      quorumNotice = [quorumNotice, ...fanOutNotices].filter(Boolean).join('\n');
     }
 
     if (changed) {

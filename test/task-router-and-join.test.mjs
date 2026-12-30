@@ -156,7 +156,13 @@ test('TR3: agent-governor brain join registers a new harness (kimi) in policy.js
     roles: { executor: 'antigravity', auditor: 'codex', arbiter: 'codex' },
   }));
 
-  const env = { ...process.env, HOME: home, AGENT_GOVERNOR_HOME: govHome };
+  const systemPath = [path.dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter);
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENT_GOVERNOR_HOME: govHome,
+    PATH: [binDir, systemPath].join(path.delimiter),
+  };
   try {
     // Missing binary MUST fail closed
     const missing = spawnSync(process.execPath, [CLI, 'brain', 'join', 'kimi'], { encoding: 'utf8', env });

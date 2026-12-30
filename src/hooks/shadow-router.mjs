@@ -13,6 +13,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildScorecard, formatScorecardMarkdown, normalizeTier } from './shadow-scorecard.mjs';
+import { resolveShadowDisagreement, evaluateRuleGraduation } from '../brain/shadow-graduation.mjs';
 
 export const TIER_ORDER = ['reflex', 'standard', 'frontier'];
 export const TIER_RANK = Object.fromEntries(TIER_ORDER.map((tier, rank) => [tier, rank]));
@@ -102,6 +103,27 @@ const ALLOWED_TERMINATION_REASONS = new Set([
 const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9._() -]{1,64}$/;
 const MAX_STATE_BYTES = 65536;
 const MAX_SCORECARD_LOG_BYTES = 5 * 1024 * 1024;
+
+export function isShadowDecisionHistoryWithinBudget(decisionsLogPath, maxBytes = MAX_SCORECARD_LOG_BYTES) {
+  if (!decisionsLogPath) return false;
+  const logDir = path.dirname(decisionsLogPath);
+  const logBase = path.basename(decisionsLogPath);
+  let totalBytes = 0;
+  try {
+    const files = fs
+      .readdirSync(logDir)
+      .filter((name) => name === `${logBase}.1` || name.startsWith(`${logBase}.rot.`))
+      .map((name) => path.join(logDir, name));
+    files.push(decisionsLogPath);
+    for (const file of files) {
+      try { totalBytes += fs.statSync(file).size; } catch {}
+    }
+  } catch (err) {
+    // A not-yet-created telemetry directory is an empty history, not an oversized one.
+    return err?.code === 'ENOENT';
+  }
+  return totalBytes <= maxBytes;
+}
 
 function writePrivateText(filePath, text) {
   ensurePrivateDir(path.dirname(filePath));
@@ -374,6 +396,133 @@ export function evaluateObservedOutcome(predRecord, observed) {
   };
 }
 
+function primaryRuleIdForFeatures(features) {
+  const tags = Array.isArray(features?.signalTags) ? features.signalTags : [];
+  if (tags.length > 0) return String(tags[0]);
+  if (features?.hasCodeBlock || features?.hasFilePathOrExt) return 'structural_code_context';
+  return 'default_reflex';
+}
+
+export function evaluateShadowRuleGraduation(decisionsLogPath, opts = {}) {
+  const byRule = Object.create(null);
+  const seenTurns = new Map();
+  const candidates = [];
+  if (decisionsLogPath) {
+    const logDir = path.dirname(decisionsLogPath);
+    const logBase = path.basename(decisionsLogPath);
+    if (fs.existsSync(logDir)) {
+      try {
+        const rotated = fs
+          .readdirSync(logDir)
+          .filter((name) => name === `${logBase}.1` || name.startsWith(`${logBase}.rot.`))
+          .sort()
+          .map((name) => path.join(logDir, name));
+        candidates.push(...rotated);
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+    candidates.push(decisionsLogPath);
+  }
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch { continue; }
+      const turnId = String(rec?.turn_id || '').trim();
+      if (!turnId) continue;
+      const prev = seenTurns.get(turnId);
+      if (!prev) {
+        seenTurns.set(turnId, rec);
+      } else {
+        // Select the latest record by recorded_at (tie-breaking toward later line) while preserving critical_error.
+        const prevMs = Date.parse(prev.recorded_at || '');
+        const recMs = Date.parse(rec.recorded_at || '');
+        const useNew = (Number.isFinite(recMs) && Number.isFinite(prevMs)) ? recMs >= prevMs : true;
+        const base = useNew ? { ...prev, ...rec } : { ...rec, ...prev };
+        seenTurns.set(turnId, { ...base, critical_error: Boolean(prev.critical_error || rec.critical_error) });
+      }
+    }
+  }
+  let totalInterrupts = 0;
+  for (const rec of seenTurns.values()) {
+    const ruleId = String(rec?.rule_id || 'default_reflex').trim() || 'default_reflex';
+    if (!byRule[ruleId]) {
+      byRule[ruleId] = {
+        total: 0,
+        heldOutSessions: new Set(),
+        adjudicatedCount: 0,
+        adjudicatedCorrect: 0,
+        criticalErrors: 0,
+        founderInterrupts: 0,
+        baselineInterruptsPer100: Number.isFinite(Number(opts.baselineInterruptsPer100))
+          ? Number(opts.baselineInterruptsPer100)
+          : Number.POSITIVE_INFINITY,
+        redFirstPassed: Boolean(opts.redFirstByRule?.[ruleId]),
+      };
+    }
+    const bucket = byRule[ruleId];
+    bucket.total += 1;
+    const fi = Number.isFinite(Number(rec.founder_interrupts)) && Number(rec.founder_interrupts) >= 0
+      ? Number(rec.founder_interrupts)
+      : 0;
+    bucket.founderInterrupts += fi;
+    totalInterrupts += fi;
+    const sessionKey = String(rec.conv_hash || rec.session_id || '').trim();
+    if (rec.held_out === true && sessionKey) bucket.heldOutSessions.add(sessionKey);
+    if (rec.adjudicated === true && typeof rec.adjudicated_correct === 'boolean') {
+      bucket.adjudicatedCount += 1;
+      if (rec.adjudicated_correct) bucket.adjudicatedCorrect += 1;
+    }
+    if (rec.critical_error === true) bucket.criticalErrors += 1;
+    if (rec.baseline_interrupts_per_100 !== null && rec.baseline_interrupts_per_100 !== undefined && Number.isFinite(Number(rec.baseline_interrupts_per_100))) {
+      bucket.baselineInterruptsPer100 = Number(rec.baseline_interrupts_per_100);
+    }
+    if (rec.red_first_passed === true) bucket.redFirstPassed = true;
+  }
+  const rules = {};
+  for (const [ruleId, b] of Object.entries(byRule)) {
+    const accuracy = b.adjudicatedCount > 0 ? b.adjudicatedCorrect / b.adjudicatedCount : 0;
+    const heldOutCount = b.heldOutSessions.size;
+    const candidateInterruptsPer100 = b.total > 0 ? (b.founderInterrupts / b.total) * 100 : Number.POSITIVE_INFINITY;
+    // L-MISTRAL-01: NEVER graduate on Flash-vs-Stratum-0 agreement; strictly use adjudicated outcomes.
+    rules[ruleId] = {
+      ...evaluateRuleGraduation({
+        ruleId,
+        heldOutCount,
+        adjudicatedCount: b.adjudicatedCount,
+        accuracy,
+        criticalErrors: b.criticalErrors,
+        baselineInterruptsPer100: b.baselineInterruptsPer100,
+        candidateInterruptsPer100,
+        usedAgreementMetric: false,
+        redFirstFixturePassed: b.redFirstPassed,
+      }),
+      totalTurns: b.total,
+      heldOutCount,
+      adjudicatedCount: b.adjudicatedCount,
+      accuracy: Math.round(accuracy * 10000) / 10000,
+      criticalErrors: b.criticalErrors,
+      candidateInterruptsPer100: Number.isFinite(candidateInterruptsPer100)
+        ? Math.round(candidateInterruptsPer100 * 100) / 100
+        : null,
+    };
+  }
+  const totalUniqueTurns = seenTurns.size;
+  return {
+    schemaVersion: 'shadow-graduation.v2',
+    totalUniqueTurns,
+    founderInterruptsTotal: totalInterrupts,
+    founderInterruptsPer100: totalUniqueTurns > 0
+      ? Math.round((totalInterrupts / totalUniqueTurns) * 10000) / 100
+      : 0,
+    rules,
+  };
+}
+
 export function handleHookPayload(payload) {
   if (!payload || typeof payload !== 'object') return {};
   if (payload.isSubagent === true || Boolean(payload.parentConversationId)) return {};
@@ -389,8 +538,18 @@ export function handleHookPayload(payload) {
 
   const root = getTelemetryRoot();
   const logPath = path.join(root, 'shadow-router.jsonl');
+  const decisionsLogPath = path.join(root, 'shadow-decisions.jsonl');
 
   if (eventName === 'SessionStart') {
+    if (fs.existsSync(decisionsLogPath)) {
+      // Graduation is a convenience report, not a correctness gate. Keep SessionStart O(1)
+      // in the size of the ever-growing rotated telemetry: skip the full-history scan once
+      // the current log plus rotations exceeds the same 5 MB budget the scorecard enforces.
+      if (isShadowDecisionHistoryWithinBudget(decisionsLogPath)) {
+        const grad = evaluateShadowRuleGraduation(decisionsLogPath);
+        writePrivateJson(path.join(root, 'SHADOW_GRADUATION_LATEST.json'), grad);
+      }
+    }
     if (!fs.existsSync(logPath)) return {};
     const st = fs.statSync(logPath);
     if (st.size === 0 || st.size > MAX_SCORECARD_LOG_BYTES) return {};
@@ -431,6 +590,7 @@ export function handleHookPayload(payload) {
     const features = extractStructuralFeatures(prompt, initialNumSteps);
     const priorFriction = Boolean(prevState.lastTurnFriction);
     const prediction = predictPrimaryModel(features, priorFriction);
+    const ruleId = primaryRuleIdForFeatures(features);
     const actual = classifyActualModel(payload.modelName);
     const prevActualRank =
       prevState.lastActualRank === null || prevState.lastActualRank === undefined
@@ -453,6 +613,7 @@ export function handleHookPayload(payload) {
       turnSeq,
       workspaceHash,
       promptDigest,
+      ruleId,
       ...actual,
       ...prediction,
       humanEscalatedFromPrevTurn,
@@ -471,6 +632,7 @@ export function handleHookPayload(payload) {
       activeTurn: {
         turnId,
         promptDigest,
+        ruleId,
         startedAt: nowIso,
         predictedTier: prediction.predictedTier,
         predictedRank: prediction.predictedRank,
@@ -525,11 +687,53 @@ export function handleHookPayload(payload) {
       ? (currentMetrics.lastMutationEvidence === 'unknown' ? 'unknown' : 'confirmed')
       : 'none';
     const requiredTier = effectEvidence === 'none' ? 'none' : active.predictedTier;
+    const ruleId = active.ruleId || primaryRuleIdForFeatures({ signalTags: active.signalTags });
+    // F06: compare decision values only; mismatched actor names would trigger 100% false P1 divergences.
+    const flashDecision = payload.flashDecision ?? { tier: stopActual.actualTier };
+    const shadowDecision = payload.shadowDecision ?? { tier: active.predictedTier };
+    const tieBreak = resolveShadowDisagreement({
+      turnId: active.turnId,
+      ruleId,
+      flashDecision,
+      shadowDecision,
+      nowIso,
+    });
+    const rawFi = payload.founderInterrupts ?? payload.founder_interrupts;
+    const founderInterrupts = rawFi !== undefined && rawFi !== null && Number.isFinite(Number(rawFi)) && Number(rawFi) >= 0
+      ? Math.trunc(Number(rawFi))
+      : (observed.terminationReason === 'USER_CANCELED' || Boolean(payload.founderInterrupted) ? 1 : 0);
+    const decisionRecord = {
+      schemaVersion: 'shadow-decisions.v2',
+      turn_id: tieBreak.turnId,
+      conv_hash: convHash,
+      rule_id: tieBreak.ruleId,
+      input_digest: active.promptDigest || shortHash(active.turnId),
+      outcome: evalResult.outcomeLabel,
+      founder_interrupts: founderInterrupts,
+      executed_actor: tieBreak.executedActor,
+      blocked: tieBreak.blocked,
+      agrees: tieBreak.agrees,
+      divergence_ticket: tieBreak.divergenceTicket,
+      held_out: Boolean(payload.heldOut),
+      adjudicated: typeof payload.adjudicated === 'boolean' ? payload.adjudicated : null,
+      adjudicated_correct: typeof payload.adjudicatedCorrect === 'boolean' ? payload.adjudicatedCorrect : null,
+      critical_error: Boolean(payload.criticalError || payload.councilGateOutcome === 'missed'),
+      red_first_passed: Boolean(payload.redFirstPassed),
+      baseline_interrupts_per_100: payload.baselineInterruptsPer100 !== undefined && Number.isFinite(Number(payload.baselineInterruptsPer100))
+        ? Number(payload.baselineInterruptsPer100)
+        : null,
+      recorded_at: tieBreak.recordedAt,
+    };
+    appendPrivateJsonl(decisionsLogPath, decisionRecord);
+
     const outcomeRecord = {
       schemaVersion: 'shadow-router.v2',
       type: 'shadow_outcome',
       timestamp: nowIso,
       turnId: active.turnId,
+      ruleId: tieBreak.ruleId,
+      founderInterrupts,
+      shadowTieBreak: tieBreak,
       convHash,
       workspaceHash,
       actualModelRaw: stopActual.actualModelRaw,

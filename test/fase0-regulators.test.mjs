@@ -208,7 +208,7 @@ test('Fase 0.3 — Two independent family audits complete quorum with zero overp
       { AGENT_GOVERNOR_STATE_DIR: stateDir },
     );
 
-    // Step 12: DSH pro audit (family 2/2) on SAME revision — MUST NOT count as overprovisioned
+    // Step 12: Mistral Vibe pro audit (family 2/2) on SAME revision — MUST NOT count as overprovisioned
     runHook(
       TRACKER_HOOK,
       {
@@ -217,7 +217,7 @@ test('Fase 0.3 — Two independent family audits complete quorum with zero overp
         stepIdx: 12,
         toolCall: {
           name: 'run_command',
-          args: { CommandLine: `${join(LOCAL_BIN, 'dsh')} --profile headless --patch ~/.agent-governor/overlays/pro.yml --permission-mode read-only "audit"` },
+          args: { CommandLine: `${join(LOCAL_BIN, 'vibe')} --output text --approval-policy smart-approve --enabled-tools read_file --workdir "${repo}" -p "audit"` },
         },
         toolResponse: { output: 'VERDICT: PASS' },
       },
@@ -287,10 +287,28 @@ test('Fase 0.4 — Read-only independent auditor never triggers recursive stop-g
       const res = runHook(
         STOP_GUARD_HOOK,
         { conversationId: convId, cwd: repo, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
-        { AGENT_GOVERNOR_STATE_DIR: stateDir, DUAL_BRAIN_ORIGIN: origin },
+        {
+          AGENT_GOVERNOR_STATE_DIR: stateDir,
+          DUAL_BRAIN_ORIGIN: origin,
+          BRAIN_AUDITOR_DEPTH: '1',
+          BRAIN_AUDITOR_READONLY: '1',
+        },
       );
       assert.deepEqual(res, {}, `Origin ${origin} must never trigger recursive audit`);
     }
+    // Executors launched by invokeAdapter carry origin/depth too, but READONLY=0 must win:
+    // the Stop Guard must enforce the unaudited edit instead of self-exempting.
+    const execRes = runHook(
+      STOP_GUARD_HOOK,
+      { conversationId: convId, cwd: repo, terminationReason: 'NO_TOOL_CALL', fullyIdle: true },
+      {
+        AGENT_GOVERNOR_STATE_DIR: stateDir,
+        DUAL_BRAIN_ORIGIN: 'dsh',
+        BRAIN_AUDITOR_DEPTH: '1',
+        BRAIN_AUDITOR_READONLY: '0',
+      },
+    );
+    assert.equal(execRes.decision, 'continue', 'an executor must not yield to the auditor stop-gate');
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });

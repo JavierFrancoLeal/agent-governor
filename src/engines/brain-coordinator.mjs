@@ -71,6 +71,15 @@ export {
   computeDeepSeekOffPeakState,
 } from "../brain/host-state.mjs";
 export {
+  QUOTA_GOVERNOR_SCHEMA_VERSION,
+  loadQuotaGovernorState,
+  reserveQuotaCall,
+  completeQuotaCall,
+  markQuotaExhausted,
+  recordQuotaInvalidation,
+  clearQuotaGovernorAdapter,
+} from "../brain/quota-governor.mjs";
+export {
   CONVERSATION_INDEX_SCHEMA_VERSION,
   buildConversationIndex,
   indexConversations,

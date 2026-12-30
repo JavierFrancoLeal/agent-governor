@@ -9,6 +9,13 @@ export const kimiDriver = {
   bin: 'kimi',
   versionArgs: ['--version'],
   auditMode: 'silo-prompt-stdin',
+  candidatePaths({ homeDir = '' } = {}) {
+    if (!homeDir) return [];
+    return [
+      path.join(homeDir, '.kimi-code', 'bin', 'kimi'),
+      path.join(homeDir, '.local', 'bin', 'kimi'),
+    ];
+  },
   knownQuirks: [
     'Installed at $HOME/.kimi-code/bin/kimi; uses `-p --stdin --output-format text -m <model>` (cannot combine --prompt with --plan).',
     'Skips retiring (`kimi-for-coding`) and 2x highspeed models in config.toml by default.',

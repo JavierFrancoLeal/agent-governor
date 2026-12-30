@@ -6,7 +6,7 @@
  * @blast-radius local-fs, zero-network, no-shell
  * @golden-test typeof buildHostState === "function" -> true
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import {
@@ -23,6 +23,8 @@ import {
 } from './policy.mjs';
 import { getCommitmentsSummary } from './commitments.mjs';
 import { listResolvedModels } from './models.mjs';
+import { withGovernorFileLock } from './governor-file-lock.mjs';
+import { buildQuotaGovernorSnapshotKey, countLiveQuotaReservations, loadQuotaGovernorState } from './quota-governor.mjs';
 
 export const HOST_STATE_SCHEMA_VERSION = 'host-state-v1';
 export const QUOTAS_SCHEMA_VERSION = 'host-quotas-v1';
@@ -64,12 +66,21 @@ function parseIsoMs(raw) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function fileMtimeMs(filePath) {
+  try {
+    return existsSync(filePath) ? statSync(filePath).mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveHostStatePaths(governorHome = '') {
   const home = governorHome || resolveGovernorHome();
   return {
     governorHome: home,
     hostStatePath: join(home, 'host-state.json'),
     quotasPath: join(home, 'quotas.json'),
+    quotaGovernorPath: join(home, 'quota-governor.json'),
     policyPath: join(home, 'policy.json'),
     healthPath: join(home, 'health.json'),
     failuresLogPath: join(home, 'failures.jsonl'),
@@ -104,80 +115,8 @@ export function computeDeepSeekOffPeakState(nowMs = Date.now()) {
   };
 }
 
-function sleepSync(ms) {
-  const arr = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(arr, 0, 0, ms);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
 function withQuotasLock(targetPath, fn) {
-  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
-  const lockDir = `${targetPath}.lock`;
-  const token = randomUUID();
-  const ownerName = `owner.${token}`;
-  const ownerFile = join(lockDir, ownerName);
-  const tmpOwner = `${targetPath}.owner.${token}`;
-  const deadline = Date.now() + 2000;
-  let locked = false;
-  while (Date.now() < deadline) {
-    try {
-      mkdirSync(lockDir, { mode: 0o700 });
-      const dirIno = statSync(lockDir).ino;
-      writeFileSync(tmpOwner, JSON.stringify({ pid: process.pid, token }), { mode: 0o600, flag: 'wx' });
-      renameSync(tmpOwner, ownerFile);
-      const curEntries = readdirSync(lockDir);
-      if (statSync(lockDir).ino !== dirIno || curEntries.length !== 1 || curEntries[0] !== ownerName) {
-        try { unlinkSync(ownerFile); } catch {}
-        sleepSync(8);
-        continue;
-      }
-      locked = true;
-      break;
-    } catch (err) {
-      try { unlinkSync(tmpOwner); } catch {}
-      if (err.code === 'ENOENT') {
-        sleepSync(8);
-        continue;
-      }
-      if (err.code !== 'EEXIST') throw err;
-      try {
-        if (Date.now() - statSync(lockDir).mtimeMs > 5000) {
-          const entries = readdirSync(lockDir);
-          const allDead = entries.every((name) => {
-            try {
-              const meta = JSON.parse(readFileSync(join(lockDir, name), 'utf8'));
-              return !isPidAlive(meta?.pid);
-            } catch {
-              return true;
-            }
-          });
-          if (allDead) {
-            for (const name of entries) {
-              try { unlinkSync(join(lockDir, name)); } catch {}
-            }
-            try { rmdirSync(lockDir); continue; } catch {}
-          }
-        }
-      } catch {}
-      sleepSync(8);
-    }
-  }
-  if (!locked) throw new Error('Timed out waiting for quotas lock');
-  try {
-    return fn();
-  } finally {
-    try { unlinkSync(ownerFile); } catch {}
-    try { rmdirSync(lockDir); } catch {}
-  }
+  return withGovernorFileLock(targetPath, fn);
 }
 
 export function loadRecordedQuotas({ governorHome = '', quotasPath = '', strict = false } = {}) {
@@ -247,6 +186,36 @@ function normalizeQuotaInput(adapterId, input = {}, nowMs = Date.now()) {
     creditsRemaining = Number(num.toFixed(4));
   }
 
+  let callsRemaining = null;
+  if (input.callsRemaining !== undefined && input.callsRemaining !== null && input.callsRemaining !== '') {
+    if (typeof input.callsRemaining === 'boolean') {
+      throw new Error(`Invalid callsRemaining for ${cleanId}: missing numeric value`);
+    }
+    if (typeof input.callsRemaining === 'string' && !input.callsRemaining.trim()) {
+      throw new Error(`Invalid callsRemaining for ${cleanId}: expected a non-negative integer`);
+    }
+    const num = Number(input.callsRemaining);
+    if (!Number.isInteger(num) || num < 0) {
+      throw new Error(`Invalid callsRemaining for ${cleanId}: expected a non-negative integer`);
+    }
+    callsRemaining = num;
+  }
+
+  let maxConcurrent = null;
+  if (input.maxConcurrent !== undefined && input.maxConcurrent !== null && input.maxConcurrent !== '') {
+    if (typeof input.maxConcurrent === 'boolean') {
+      throw new Error(`Invalid maxConcurrent for ${cleanId}: missing numeric value`);
+    }
+    if (typeof input.maxConcurrent === 'string' && !input.maxConcurrent.trim()) {
+      throw new Error(`Invalid maxConcurrent for ${cleanId}: expected a positive integer`);
+    }
+    const num = Number(input.maxConcurrent);
+    if (!Number.isInteger(num) || num < 1) {
+      throw new Error(`Invalid maxConcurrent for ${cleanId}: expected a positive integer`);
+    }
+    maxConcurrent = num;
+  }
+
   let creditsUnit = null;
   if (input.creditsUnit !== undefined && input.creditsUnit !== null && input.creditsUnit !== '') {
     const u = String(input.creditsUnit).trim().toLowerCase();
@@ -285,12 +254,14 @@ function normalizeQuotaInput(adapterId, input = {}, nowMs = Date.now()) {
   return {
     remainingPct,
     creditsRemaining,
+    callsRemaining,
+    maxConcurrent,
     creditsUnit,
     windowKind,
     resetAt,
     expiresAt,
     source,
-    verified: remainingPct !== null || creditsRemaining !== null,
+    verified: remainingPct !== null || creditsRemaining !== null || callsRemaining !== null,
     updatedAt: new Date(nowMs).toISOString(),
   };
 }
@@ -336,6 +307,7 @@ function isQuotaExhausted(quota) {
   if (!quota) return false;
   if (quota.remainingPct === 0) return true;
   if (quota.creditsRemaining === 0 && (quota.remainingPct === null || quota.remainingPct === undefined)) return true;
+  if (quota.callsRemaining === 0) return true;
   return false;
 }
 
@@ -353,6 +325,8 @@ function buildEffectiveQuota(recorded, healthEntry, circuitOpen, nowMs) {
       return {
         remainingPct: null,
         creditsRemaining: null,
+        callsRemaining: null,
+        maxConcurrent: recorded.maxConcurrent ?? null,
         creditsUnit: recorded.creditsUnit ?? null,
         windowKind: recorded.windowKind ?? null,
         resetAt: recorded.resetAt ?? null,
@@ -366,6 +340,8 @@ function buildEffectiveQuota(recorded, healthEntry, circuitOpen, nowMs) {
     return {
       remainingPct: inferredExhausted ? 0 : (recorded.remainingPct ?? null),
       creditsRemaining: recorded.creditsRemaining ?? null,
+      callsRemaining: inferredExhausted ? 0 : (recorded.callsRemaining ?? null),
+      maxConcurrent: recorded.maxConcurrent ?? null,
       creditsUnit: recorded.creditsUnit ?? null,
       windowKind: (inferredExhausted ? healthEntry?.quotaWindowHint : null) || recorded.windowKind || null,
       resetAt: (inferredExhausted ? (healthEntry?.quotaRefreshAt || healthEntry?.circuitOpenUntil) : null) || recorded.resetAt || null,
@@ -381,6 +357,8 @@ function buildEffectiveQuota(recorded, healthEntry, circuitOpen, nowMs) {
     return {
       remainingPct: 0,
       creditsRemaining: null,
+      callsRemaining: 0,
+      maxConcurrent: null,
       creditsUnit: null,
       windowKind: healthEntry?.quotaWindowHint || null,
       resetAt: healthEntry?.quotaRefreshAt || healthEntry?.circuitOpenUntil || null,
@@ -395,6 +373,8 @@ function buildEffectiveQuota(recorded, healthEntry, circuitOpen, nowMs) {
   return {
     remainingPct: null,
     creditsRemaining: null,
+    callsRemaining: null,
+    maxConcurrent: null,
     creditsUnit: null,
     windowKind: null,
     resetAt: null,
@@ -420,24 +400,38 @@ function buildQuotaAwareRouting(policy, health, adaptersMap, nowMs) {
       const pct = adp?.quota?.remainingPct ?? null;
       const exhausted = isQuotaExhausted(adp?.quota);
       const expired = isQuotaExpired(adp?.quota, nowMs);
+      const governorExhaustedUntil = adp?.quotaGovernor?.exhaustedUntil || '';
+      const governorExhaustedMs = parseIsoMs(governorExhaustedUntil);
+      const governorExhausted = Number.isFinite(governorExhaustedMs) && governorExhaustedMs > nowMs;
+      const governorBudgetExhausted = Boolean(adp?.quotaGovernor?.budgetExhausted);
       const low = pct !== null && pct > 0 && pct <= 15;
       // Preserve circuit-open / exhausted / expired at rank 99 ahead of any quota-tier adjustment.
-      const priority = item.circuitOpen || exhausted || expired ? 99 : low ? Math.min(98, item.priority + 10) : item.priority;
+      const priority = item.circuitOpen || exhausted || expired || governorExhausted || governorBudgetExhausted
+        ? 99
+        : low
+          ? Math.min(98, item.priority + 10)
+          : item.priority;
       const note = item.circuitOpen
         ? item.note
         : exhausted
           ? 'quota-exhausted'
           : expired
             ? 'quota-expired'
-            : low
-              ? `low-quota-reserve (${pct}%)`
-              : item.note;
+            : governorExhausted
+              ? 'quota-governor-exhausted'
+              : governorBudgetExhausted
+                ? 'quota-governor-budget-exhausted'
+                : low
+                  ? `low-quota-reserve (${pct}%)`
+                  : item.note;
       return {
         ...item,
         priority,
         note,
         quotaPct: pct,
         quotaVerified: Boolean(adp?.quota?.verified),
+        quotaGovernorExhausted: governorExhausted,
+        quotaGovernorBudgetExhausted: governorBudgetExhausted,
       };
     })
     .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
@@ -448,7 +442,7 @@ function buildQuotaAwareRouting(policy, health, adaptersMap, nowMs) {
   };
 }
 
-function collectAlerts({ adapters, failurePatterns, radar, offPeak, nowMs }) {
+function collectAlerts({ adapters, failurePatterns, radar, offPeak, nowMs, quotaGovernor = null }) {
   const alerts = [];
   const DAY_MS = 24 * 3600 * 1000;
 
@@ -527,6 +521,44 @@ function collectAlerts({ adapters, failurePatterns, radar, offPeak, nowMs }) {
         action: `agent-governor brain host-state set-quota ${id} --pct <N>`,
       });
     }
+    const gov = info.quotaGovernor;
+    if (gov) {
+      const govUntilMs = parseIsoMs(gov.exhaustedUntil || '');
+      if (Number.isFinite(govUntilMs) && govUntilMs > nowMs) {
+        alerts.push({
+          severity: 'CRITICAL',
+          code: 'QUOTA_GOVERNOR_EXHAUSTED',
+          adapterId: id,
+          message: `Quota governor blocks ${id} until ${gov.exhaustedUntil} (${gov.lastErrorClass || 'QUOTA_EXHAUSTED'})`,
+          expiresAt: gov.exhaustedUntil,
+          action: 'route-to-healthy-independent-family-or-wait-for-reset',
+        });
+      } else if (
+        Number.isFinite(gov.callsRemaining)
+        && gov.callsRemaining > 0
+        && (gov.windowConsumed + gov.activeReservations) >= gov.callsRemaining
+      ) {
+        alerts.push({
+          severity: 'WARN',
+          code: 'QUOTA_GOVERNOR_BUDGET_EXHAUSTED',
+          adapterId: id,
+          message: `Quota governor call budget for ${id} is exhausted (${gov.windowConsumed}/${gov.callsRemaining} used, ${gov.activeReservations} in flight)`,
+          expiresAt: null,
+          action: 'increase-policy-budget-or-wait-for-a-new-provider-snapshot',
+        });
+      }
+    }
+  }
+
+  if (quotaGovernor?.readError) {
+    alerts.push({
+      severity: 'WARN',
+      code: 'QUOTA_GOVERNOR_READ_ERROR',
+      adapterId: null,
+      message: `Could not read quota governor ledger: ${quotaGovernor.readError}`,
+      expiresAt: null,
+      action: 'inspect-or-repair-quota-governor-json',
+    });
   }
 
   for (const [patternKey, count] of Object.entries(failurePatterns)) {
@@ -596,6 +628,7 @@ export function buildHostState({
   const policy = loadPolicy(repoRoot, paths.policyPath);
   const health = loadHealth(paths.healthPath);
   const recordedQuotas = loadRecordedQuotas({ quotasPath: paths.quotasPath });
+  const quotaGovernor = loadQuotaGovernorState({ ledgerPath: paths.quotaGovernorPath });
   const failurePatterns = countFailurePatterns(paths.failuresLogPath);
   const radarRaw = readJsonSafe(paths.radarStatePath);
   const openLoopsFull = getCommitmentsSummary(paths.commitmentsPath);
@@ -607,9 +640,61 @@ export function buildHostState({
 
   for (const id of activeIds) {
     const spec = policy.adapters[id];
+    const quotaRecord = recordedQuotas.adapters[id] || null;
     const hRaw = health.adapters?.[id] || {};
     const circuitOpen = isCircuitOpen(health, id, nowMs);
-    const quota = buildEffectiveQuota(recordedQuotas.adapters[id] || null, hRaw, circuitOpen, nowMs);
+    const quota = buildEffectiveQuota(quotaRecord, hRaw, circuitOpen, nowMs);
+    const rawGovernor = quotaGovernor.adapters?.[id] || null;
+    const recordCalls = quotaRecord?.callsRemaining ?? null;
+    const recordResetMs = quotaRecord?.resetAt ? parseIsoMs(quotaRecord.resetAt) : NaN;
+    const effectiveRecordCalls = recordCalls === 0 && Number.isFinite(recordResetMs) && recordResetMs <= nowMs
+      ? null
+      : recordCalls;
+    const recordMaxConcurrent = quotaRecord?.maxConcurrent ?? null;
+    const recordedSnapshotKey = buildQuotaGovernorSnapshotKey({
+      callsRemaining: effectiveRecordCalls,
+      maxConcurrent: recordMaxConcurrent,
+      quotaUpdatedAt: quotaRecord?.updatedAt || null,
+    });
+    const governorSnapshotFresh = Boolean(rawGovernor) && rawGovernor.snapshotKey === recordedSnapshotKey;
+    const governorActiveReservations = rawGovernor
+      ? countLiveQuotaReservations(rawGovernor.reservations, nowMs)
+      : 0;
+    const governorWindowConsumed = rawGovernor
+      ? (governorSnapshotFresh ? rawGovernor.windowConsumed : 0)
+      : 0;
+    const governorCallsRemaining = rawGovernor
+      ? (governorSnapshotFresh ? rawGovernor.callsRemaining : effectiveRecordCalls)
+      : null;
+    const governorMaxConcurrent = rawGovernor
+      ? (governorSnapshotFresh ? rawGovernor.maxConcurrent : recordMaxConcurrent)
+      : null;
+    const governorBudgetExhausted = Boolean(rawGovernor)
+      && Number.isFinite(governorCallsRemaining)
+      && (governorWindowConsumed + governorActiveReservations) >= governorCallsRemaining;
+    const quotaGovernorView = rawGovernor
+      ? {
+          callsRemaining: governorCallsRemaining,
+          maxConcurrent: governorMaxConcurrent,
+          activeReservations: governorActiveReservations,
+          windowConsumed: governorWindowConsumed,
+          budgetExhausted: governorBudgetExhausted,
+          snapshotFresh: governorSnapshotFresh,
+          callsSucceeded: rawGovernor.callsSucceeded,
+          callsFailed: rawGovernor.callsFailed,
+          callsInvalidated: rawGovernor.callsInvalidated,
+          reservationsExpired: rawGovernor.reservationsExpired,
+          exhaustedUntil: rawGovernor.exhaustedUntil,
+          lastErrorClass: rawGovernor.lastErrorClass,
+          lastErrorAt: rawGovernor.lastErrorAt,
+          lastInvalidationReason: rawGovernor.lastInvalidationReason,
+          lastInvalidationRevision: rawGovernor.lastInvalidationRevision,
+          lastInvalidationAt: rawGovernor.lastInvalidationAt,
+          updatedAt: rawGovernor.updatedAt,
+        }
+      : null;
+    const governorExhaustedMs = parseIsoMs(quotaGovernorView?.exhaustedUntil || '');
+    const governorExhausted = Number.isFinite(governorExhaustedMs) && governorExhaustedMs > nowMs;
     const adapterFailures = Object.entries(failurePatterns)
       .filter(([k]) => k.startsWith(`${id}:`))
       .map(([patternKey, count]) => ({ patternKey, count, promoteTo3R: count >= 2 }));
@@ -633,8 +718,13 @@ export function buildHostState({
         lastSuccessAt: hRaw.lastSuccessAt || null,
       },
       quota,
+      quotaGovernor: quotaGovernorView,
       failureRecurrence: adapterFailures,
-      effectiveAvailable: !circuitOpen && !isQuotaExhausted(quota) && !isQuotaExpired(quota, nowMs),
+      effectiveAvailable: !circuitOpen
+        && !isQuotaExhausted(quota)
+        && !isQuotaExpired(quota, nowMs)
+        && !governorExhausted
+        && !governorBudgetExhausted,
     };
   }
 
@@ -657,7 +747,7 @@ export function buildHostState({
   };
 
   const routing = buildQuotaAwareRouting(policy, health, adapters, nowMs);
-  const alerts = collectAlerts({ adapters, failurePatterns, radar, offPeak, nowMs });
+  const alerts = collectAlerts({ adapters, failurePatterns, radar, offPeak, nowMs, quotaGovernor });
   if (recordedQuotas.readError) {
     alerts.unshift({
       severity: 'WARN',
@@ -675,6 +765,15 @@ export function buildHostState({
   const criticalAlertCount = alerts.filter((a) => a.severity === 'CRITICAL').length;
   const warnAlertCount = alerts.filter((a) => a.severity === 'WARN').length;
   const infoAlertCount = alerts.filter((a) => a.severity === 'INFO').length;
+  const cacheInputs = {
+    policyPath: fileMtimeMs(paths.policyPath),
+    healthPath: fileMtimeMs(paths.healthPath),
+    quotasPath: fileMtimeMs(paths.quotasPath),
+    quotaGovernorPath: fileMtimeMs(paths.quotaGovernorPath),
+    failuresLogPath: fileMtimeMs(paths.failuresLogPath),
+    radarStatePath: fileMtimeMs(paths.radarStatePath),
+    commitmentsPath: fileMtimeMs(paths.commitmentsPath),
+  };
 
   return {
     schemaVersion: HOST_STATE_SCHEMA_VERSION,
@@ -682,7 +781,9 @@ export function buildHostState({
     paths: {
       hostStatePath: paths.hostStatePath,
       quotasPath: paths.quotasPath,
+      quotaGovernorPath: paths.quotaGovernorPath,
     },
+    cacheInputs,
     offPeak,
     summary: {
       totalActiveAdapters: activeIds.length,
@@ -701,9 +802,56 @@ export function buildHostState({
   };
 }
 
-export function loadCachedHostState({ governorHome = '', hostStatePath = '' } = {}) {
-  const targetPath = hostStatePath || resolveHostStatePaths(governorHome).hostStatePath;
-  return readJsonSafe(targetPath);
+export function loadCachedHostState({
+  governorHome = '',
+  hostStatePath = '',
+  maxAgeMs = 5 * 60 * 1000,
+  nowMs = Date.now(),
+} = {}) {
+  const paths = resolveHostStatePaths(governorHome);
+  const targetPath = hostStatePath || paths.hostStatePath;
+  const state = readJsonSafe(targetPath);
+  if (!state || state.schemaVersion !== HOST_STATE_SCHEMA_VERSION) return null;
+  let cacheMtime = 0;
+  try { cacheMtime = statSync(targetPath).mtimeMs; } catch { return null; }
+  const updatedMs = Date.parse(state.updatedAt || '');
+  if (!Number.isFinite(updatedMs)) return null;
+  if (Number.isFinite(maxAgeMs) && maxAgeMs > 0 && nowMs - updatedMs > maxAgeMs) return null;
+  // Never serve a cached view whose inputs changed after it was written: the GUI would
+  // otherwise keep showing a stale executor, health or quota after an external update.
+  const inputs = [
+    ['policyPath', paths.policyPath],
+    ['healthPath', paths.healthPath],
+    ['quotasPath', paths.quotasPath],
+    ['quotaGovernorPath', paths.quotaGovernorPath],
+    ['failuresLogPath', paths.failuresLogPath],
+    ['radarStatePath', paths.radarStatePath],
+    ['commitmentsPath', paths.commitmentsPath],
+  ];
+  const recordedInputs = state.cacheInputs && typeof state.cacheInputs === 'object' ? state.cacheInputs : null;
+  for (const [key, input] of inputs) {
+    try {
+      const currentMtime = fileMtimeMs(input);
+      if (recordedInputs && Object.prototype.hasOwnProperty.call(recordedInputs, key)) {
+        const recordedMtime = recordedInputs[key];
+        const recordedExists = recordedMtime !== null && recordedMtime !== undefined;
+        const currentExists = currentMtime !== null;
+        if (recordedExists !== currentExists) return null;
+        if (currentExists) {
+          const currentNumeric = Number(currentMtime);
+          const recordedNumeric = Number(recordedMtime);
+          if (!Number.isFinite(currentNumeric) || !Number.isFinite(recordedNumeric)) return null;
+          if (Math.abs(currentNumeric - recordedNumeric) > 0.001) return null;
+        }
+      } else if (currentMtime !== null && currentMtime > cacheMtime) {
+        // Legacy cached state without an input manifest: keep the mtime-vs-cache check.
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return state;
 }
 
 export function refreshHostState({ governorHome = '', repoRoot = '', hostStatePath = '', nowMs = Date.now() } = {}) {

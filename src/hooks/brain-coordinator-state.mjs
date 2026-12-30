@@ -6,9 +6,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { parseStructuredCouncilOutput } from '../brain/symmetric.mjs';
+import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from '../brain/symmetric.mjs';
+import { evaluateSynthesisCoverage } from '../brain/council-coverage.mjs';
 import { normalizeMinimaxReview } from '../brain/adapters.mjs';
 import { TIER_RANK } from '../brain/task-router.mjs';
+
+// The family of the workstream is the family of the resolved executor, not a stale
+// primaryBrain default. Prefer an explicit role/executor family, then the adapter's
+// declared family, then the legacy primaryBrain fallback.
+function resolveWriterFamily(policy) {
+  const families = policy?.families || {};
+  const executorId = String(policy?.roles?.executor || policy?.primaryBrain || 'antigravity').trim().toLowerCase();
+  const adapterFamily = policy?.adapters?.[executorId]?.family;
+  return String(
+    families[executorId] ||
+    adapterFamily ||
+    families[policy?.primaryBrain] ||
+    families.antigravity ||
+    'google',
+  ).trim().toLowerCase();
+}
 
 export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(os.homedir(), '.agent-governor', 'state'));
 export const RECEIPTS_DIR = path.resolve(process.env.AGENT_GOVERNOR_RECEIPTS_DIR || path.join(os.homedir(), '.agent-governor', 'receipts'));
@@ -62,6 +79,11 @@ export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax
 export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax', 'swarm-worker', 'brain-coordinator']);
 
 export function shouldYieldForAuditor(env = process.env) {
+  // Explicit role markers win: executors spawned by invokeAdapter carry READONLY=0 and
+  // may also inherit DUAL_BRAIN_ORIGIN/BRAIN_AUDITOR_DEPTH; they must never self-exempt.
+  const readOnly = String(env?.BRAIN_AUDITOR_READONLY ?? '').trim();
+  if (readOnly === '0') return false;
+  if (readOnly === '1') return true;
   const origin = String(env?.DUAL_BRAIN_ORIGIN || '').trim().toLowerCase();
   if (YIELD_ORIGINS.has(origin)) return true;
   const depth = Number(env?.BRAIN_AUDITOR_DEPTH || 0);
@@ -283,7 +305,7 @@ export function readActivePairConfig() {
   const activeBrains = [...new Set(Array.isArray(ids) ? ids : [])].filter(id =>
     typeof id === 'string' && /^[a-z][a-z0-9._-]*$/i.test(id) && !Object.hasOwn(Object.prototype, id)
     && policy?.adapters?.[id]?.enabled !== false);
-  const primaryBrain = String(policy.primaryBrain || policy.roles?.executor || 'antigravity').trim().toLowerCase();
+  const primaryBrain = String(policy.roles?.executor || policy.primaryBrain || 'antigravity').trim().toLowerCase();
   const verifiers = activeBrains.filter(id => id !== primaryBrain);
   const valid = new Set([...VALID_PROVIDERS, ...verifiers]);
   const provider = value => {
@@ -313,10 +335,13 @@ export function readActivePairConfig() {
     cfg.activePair = `${primaryBrain}+${envStrict}`;
   }
   cfg.primaryBrain = primaryBrain;
+  cfg.roles = policy.roles || {};
+  cfg.adapters = policy.adapters || {};
   cfg.activeBrains = activeBrains;
   cfg.verifiers = verifiers;
   cfg.auditor = provider(policy.roles?.auditor) || 'codex';
   cfg.council = policy.council || {};
+  cfg.fanOut = policy.fanOut || policy.fanout || null;
   const defaults = {
     antigravity: 'google',
     codex: 'openai',
@@ -336,7 +361,7 @@ export function readActivePairConfig() {
 // provenance and must be refreshed before they can authorize an operation.
 export function getEffectiveAuditView(state, cfg, target, since) {
   const strictProvider = cfg.strictProvider ? cfg.secondBrain : '';
-  const writerFamily = cfg.families[cfg.primaryBrain] || cfg.families.antigravity || 'google';
+  const writerFamily = resolveWriterFamily(cfg);
   const verified = new Set();
   let pinned = !strictProvider;
   let lastAuditStep = 0;
@@ -648,15 +673,96 @@ function extractCodexBannerModelFromText(text) {
   return m ? m[1].trim() : '';
 }
 
-function evaluateCouncilOutput(councilMeta, output, policy) {
+export function recordPendingCouncilCoverage(state, coverage, envelopeSha256 = '', fallbackKey = 'unsealed') {
+  if (!state || typeof state !== 'object' || !coverage || coverage.pass !== false) return false;
+  if (!state.pendingCouncilCoverages || typeof state.pendingCouncilCoverages !== 'object' || Array.isArray(state.pendingCouncilCoverages)) {
+    state.pendingCouncilCoverages = {};
+  }
+  // Preserve any pre-existing legacy pendingCouncilCoverage before inserting a new entry.
+  if (state.pendingCouncilCoverage && state.pendingCouncilCoverage.pass === false) {
+    const legacySha = typeof state.pendingCouncilCoverage.envelopeSha256 === 'string' &&
+      /^[a-f0-9]{64}$/i.test(state.pendingCouncilCoverage.envelopeSha256.trim())
+      ? state.pendingCouncilCoverage.envelopeSha256.trim().toLowerCase()
+      : '';
+    if (legacySha && !Object.hasOwn(state.pendingCouncilCoverages, legacySha)) {
+      state.pendingCouncilCoverages[legacySha] = { ...state.pendingCouncilCoverage, envelopeSha256: legacySha };
+    }
+  }
+  const sha = typeof envelopeSha256 === 'string' && /^[a-f0-9]{64}$/i.test(envelopeSha256.trim())
+    ? envelopeSha256.trim().toLowerCase()
+    : '';
+  const parseErrorCount = Array.isArray(coverage.parseErrors) ? coverage.parseErrors.length : Number(coverage.parseErrorCount || 0);
+  const unaccountedCount = Number(coverage.unaccountedCount || 0);
+  const entry = {
+    envelopeSha256: sha,
+    pass: false,
+    reason: coverage.reason || 'UNACCOUNTED_REQUIRED_CLAIMS',
+    requiredCount: Number(coverage.requiredCount || 0),
+    unaccountedCount,
+    parseErrorCount,
+    unaccountedIds: Array.isArray(coverage.unaccounted)
+      ? coverage.unaccounted.map((u) => u.claimId).slice(0, 20)
+      : (Array.isArray(coverage.unaccountedIds) ? coverage.unaccountedIds.slice(0, 20) : []),
+    recordedAt: new Date().toISOString(),
+  };
+  // F02: keep EVERY sealed envelope with unaccounted P0/P1 claims in blocking pendingCouncilCoverages
+  // (resolvable via verify-coverage, plus --ack-parse-errors when parse errors coexist).
+  // Route only unsealed outputs or parse-error-only (0 unaccounted P0/P1) entries to warnings.
+  // Unsealed envelopes are never credited as votes by the tracker, so warnings here cannot
+  // be used to pass quorum; blocking them forever would instead deadlock the turn with no
+  // verifiable hash to clear.
+  if (!sha || (unaccountedCount === 0 && parseErrorCount > 0)) {
+    if (!Array.isArray(state.unsealedCouncilCoverageWarnings)) state.unsealedCouncilCoverageWarnings = [];
+    state.unsealedCouncilCoverageWarnings = [
+      ...state.unsealedCouncilCoverageWarnings,
+      { ...entry, key: sha || `unsealed:${String(fallbackKey || 'unknown')}` },
+    ].slice(-20);
+    return true;
+  }
+  if (parseErrorCount > 0) {
+    if (!Array.isArray(state.unsealedCouncilCoverageWarnings)) state.unsealedCouncilCoverageWarnings = [];
+    state.unsealedCouncilCoverageWarnings = [
+      ...state.unsealedCouncilCoverageWarnings,
+      { ...entry, key: sha },
+    ].slice(-20);
+  }
+  state.pendingCouncilCoverages[sha] = entry;
+  state.pendingCouncilCoverage = Object.values(state.pendingCouncilCoverages)[0] || null;
+  return true;
+}
+
+export function clearPendingCouncilCoverage(state, envelopeSha256 = '') {
+  if (!state || typeof state !== 'object') return false;
+  const sha = typeof envelopeSha256 === 'string' && /^[a-f0-9]{64}$/i.test(envelopeSha256.trim())
+    ? envelopeSha256.trim().toLowerCase()
+    : '';
+  // Fail-closed: never clear pending coverage with an empty or non-64-hex hash.
+  if (!sha) return false;
+  let cleared = false;
+  if (state.pendingCouncilCoverages && typeof state.pendingCouncilCoverages === 'object' && !Array.isArray(state.pendingCouncilCoverages)) {
+    if (Object.hasOwn(state.pendingCouncilCoverages, sha)) {
+      delete state.pendingCouncilCoverages[sha];
+      cleared = true;
+    }
+    state.pendingCouncilCoverage = Object.values(state.pendingCouncilCoverages)[0] || null;
+  } else if (state.pendingCouncilCoverage && String(state.pendingCouncilCoverage.envelopeSha256 || '').toLowerCase() === sha) {
+    state.pendingCouncilCoverage = null;
+    cleared = true;
+  }
+  return cleared;
+}
+
+export function evaluateCouncilOutput(councilMeta, output, policy) {
   let results;
   let verdictText = String(output || '').trim();
   let blocked = false;
   let failed = false;
-  if (!verdictText) return { ok: false, blocked: false, audits: [], reason: 'no-identifiable-output' };
+  let synthesisCoverage = null;
+  let envelopeSha256 = '';
+  if (!verdictText) return { ok: false, blocked: false, audits: [], reason: 'no-identifiable-output', synthesisCoverage, envelopeSha256 };
   if (verdictText.startsWith('{')) {
     let envelope;
-    try { envelope = JSON.parse(verdictText); } catch { return { ok: false, blocked: false, audits: [], reason: 'unparseable-output' }; }
+    try { envelope = JSON.parse(verdictText); } catch { return { ok: false, blocked: false, audits: [], reason: 'unparseable-output', synthesisCoverage, envelopeSha256 }; }
     failed =
       Boolean(envelope.error) ||
       envelope.mode === 'STRATUM_0_ONLY' ||
@@ -664,6 +770,13 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
       (typeof envelope.status === 'string' && envelope.status !== 'ok');
     if (Array.isArray(envelope.results)) {
       results = envelope.results;
+      const seal = verifySymmetricEnvelope(envelope);
+      envelopeSha256 = seal.ok ? String(envelope.envelopeSha256 || '') : '';
+      // Parity with the synchronous tracker path: an unsealed/tampered envelope cannot
+      // credit votes; keep coverage telemetry so the unusable council remains visible.
+      if (!seal.ok) failed = true;
+      // Evaluate M-SYNTH-01 even when another member failed (mixed partial council).
+      synthesisCoverage = evaluateSynthesisCoverage(envelope, envelope.dispositions || {});
       // A member that cannot answer the request is not a failure of the council: the votes the
       // other members produced must survive.
       failed ||= results.some(r => !r || (r.error && r.status !== 'unsupported') || r.status === 'failed');
@@ -673,10 +786,10 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
   }
   // Only the structured envelope decides: a failed/Stratum-0 council envelope is never a veto or a vote.
   if (failed) {
-    return { ok: false, blocked: false, audits: [], reason: 'council-failed' };
+    return { ok: false, blocked: false, audits: [], reason: 'council-failed', synthesisCoverage, envelopeSha256 };
   }
   blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
-  if (blocked) return { ok: true, blocked: true, audits: [] };
+  if (blocked) return { ok: true, blocked: true, audits: [], synthesisCoverage, envelopeSha256 };
   const requested = Array.isArray(councilMeta?.requestedMembers)
     ? councilMeta.requestedMembers
     : (policy.council?.defaultMembers || policy.verifiers);
@@ -699,12 +812,12 @@ function evaluateCouncilOutput(councilMeta, output, policy) {
     if (!memberExplicitlyApproves(memberOut)) {
       // The member produced no approval the council itself recognises: it is neither a vote nor a
       // failure, and it stays visible in telemetry.
-      audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', uncreditableReason: 'no-explicit-verdict' });
+      audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', family: result.family, uncreditableReason: 'no-explicit-verdict' });
       continue;
     }
-    audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric' });
+    audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', family: result.family });
   }
-  return { ok: true, blocked: false, audits };
+  return { ok: true, blocked: false, audits, synthesisCoverage, envelopeSha256 };
 }
 
 export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
@@ -875,7 +988,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   // family the envelope declares decide for the auditor it names as well: a declared reflex tier
   // can never inherit the pro tier of the command that was queued, and two envelopes that declare
   // the same family can never satisfy a two-family quorum.
-  let effectiveFamily = String(policy?.families?.[audit.provider] || '').trim().toLowerCase();
+  let effectiveFamily = String(audit?.family || policy?.families?.[audit.provider] || '').trim().toLowerCase();
   if (envelope) {
     const reported = typeof envelope.auditor === 'string' ? envelope.auditor.trim() : '';
     const namesOther = Boolean(
@@ -1068,6 +1181,16 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     noteDecision('ignored', 'no-snapshot-or-not-a-verifier');
     return;
   }
+  if (ctx?.denyPositiveCredit) {
+    // F01: veto/transport-failure paths above ran normally; block only positive quorum credit.
+    recordUncreditableAudit(state, audit, {
+      origin: ctx?.origin,
+      reason: String(ctx.denyPositiveCreditReason || 'fanout-cap-exceeded'),
+      stepIdx,
+      originCounted: true,
+    });
+    return;
+  }
   recordAuditRound(state, { verdict: 'vote', revision: snap?.rev || '' });
   noteDecision('vote', '');
   // Pillar A+D bridge: record a digest-bound receipt when a verified cross-family vote is credited
@@ -1145,7 +1268,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
 
   if (audit.tier === 'pro') {
     const auditFamily = effectiveFamily;
-    const writerFamily = String(policy.families[policy.primaryBrain] || policy.families.antigravity || 'google').trim().toLowerCase();
+    const writerFamily = resolveWriterFamily(policy);
     const verifiedBefore = new Set();
     for (const id of policy.verifiers) {
       const vote = state.byProvider?.[id];
@@ -1360,11 +1483,21 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
 
     if (entry.audit?.council) {
       if (!res.ok) {
+        // Still extract M-SYNTH-01 coverage when a background council exits nonzero (e.g. --enforce-coverage).
+        if (res.outputText && String(res.outputText).trim()) {
+          const failedEval = evaluateCouncilOutput(entry.audit.councilMeta, res.outputText, policy);
+          if (failedEval.synthesisCoverage && !failedEval.synthesisCoverage.pass) {
+            recordPendingCouncilCoverage(state, failedEval.synthesisCoverage, failedEval.envelopeSha256, `bg:${entry.taskId}`);
+          }
+        }
         applyAuditOutcome(state, policy, { provider: 'council', tier: 'pro' }, outInfo, {
           hasError: true, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
         });
       } else {
         const evaluated = evaluateCouncilOutput(entry.audit.councilMeta, res.outputText, policy);
+        if (evaluated.synthesisCoverage && !evaluated.synthesisCoverage.pass) {
+          recordPendingCouncilCoverage(state, evaluated.synthesisCoverage, evaluated.envelopeSha256, `bg:${entry.taskId}`);
+        }
         const councilAudit = { provider: 'council', tier: 'pro', detail: 'council --symmetric' };
         if (evaluated.blocked) {
           applyAuditOutcome(state, policy, { ...councilAudit, blocked: true }, outInfo, {
@@ -1389,7 +1522,14 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
               continue;
             }
             applyAuditOutcome(state, policy, a, outInfo, {
-              hasError: false, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
+              hasError: false,
+              stepIdx,
+              snap,
+              prevProMut,
+              prevProAudit,
+              origin: entry.auditOrigin,
+              denyPositiveCredit: Boolean(entry.denyPositiveCredit),
+              denyPositiveCreditReason: String(entry.denyPositiveCreditReason || ''),
             });
           }
         }
@@ -1412,6 +1552,8 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
       prevProMut,
       prevProAudit,
       origin: entry.auditOrigin,
+      denyPositiveCredit: Boolean(entry.denyPositiveCredit),
+      denyPositiveCreditReason: String(entry.denyPositiveCreditReason || ''),
     });
   }
 
@@ -1532,7 +1674,7 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
     return { credited, rejected, pending: stillPending };
   }
   if (!Array.isArray(state.auditReceipts)) state.auditReceipts = [];
-  const writerFamily = String(policy?.families?.[policy?.primaryBrain] || policy?.families?.antigravity || 'google').trim().toLowerCase();
+  const writerFamily = resolveWriterFamily(policy);
 
   for (const req of state.pendingAuditRequests) {
     if (!req || typeof req.audit_id !== 'string') continue;
@@ -1660,7 +1802,7 @@ export function evaluateAuditObligationSatisfaction(state, policy, currentSnap) 
   const reqTier = String(ob.tier).trim().toLowerCase();
   const reqRank = TIER_RANK[reqTier] ?? 2;
   const minFamilies = Math.max(1, Number(ob.min_families || policy?.minIndependentVerifiers || 2));
-  const writerFamily = String(policy?.families?.[policy?.primaryBrain] || policy?.families?.antigravity || 'google').trim().toLowerCase();
+  const writerFamily = resolveWriterFamily(policy);
   const hasMutations = Number(state.lastMutationStep || 0) > 0 || Number(state.lastProMutationStep || 0) > 0 || ob.source === 'mutation';
   // F04 (I6): Unresolvable currentSnap on a mutating obligation MUST fail closed (never reuse stale digest).
   if (hasMutations && (!currentSnap || !currentSnap.root || !currentSnap.rev)) {

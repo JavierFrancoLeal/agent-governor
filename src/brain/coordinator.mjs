@@ -175,7 +175,15 @@ export function project(cwd, { allowNonGit = false } = {}) {
     const gitDir = lines[1];
     const dir = join(gitDir, 'brain-coordinator');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return { root, dir, gitDir, isGit: true };
+    let unbornHead = false;
+    if (allowNonGit) {
+      try {
+        git(root, 'rev-parse', '--verify', 'HEAD');
+      } catch {
+        unbornHead = true;
+      }
+    }
+    return { root, dir, gitDir, isGit: !unbornHead, ...(unbornHead ? { unbornHead: true } : {}) };
   } catch (err) {
     if (!allowNonGit) throw err;
     const root = realpathSync(cwd);
@@ -1260,7 +1268,19 @@ export function revision(cwd, { allowNonGit = false } = {}) {
     add(query('rev-parse', 'HEAD'));
   } catch (err) {
     if (!allowNonGit) throw err;
-    return nonGitRevision(cwd);
+    const baseRev = nonGitRevision(cwd);
+    try {
+      // F01: unborn HEAD git repo — fold staged index (`ls-files --stage`) into revision so `git add` invalidates prior votes.
+      const gitDir = query('rev-parse', '--absolute-git-dir').toString('utf8').trim();
+      if (gitDir) {
+        const idxPath = join(gitDir, 'index');
+        const idxBytes = existsSync(idxPath) ? readFileSync(idxPath) : Buffer.alloc(0);
+        return createHash('sha256').update(baseRev).update('\0').update(idxBytes).digest('hex');
+      }
+    } catch {
+      // Genuine non-git directory
+    }
+    return baseRev;
   }
   for (const args of [['diff', '--cached'], ['diff']]) {
     add(query(...args, '--binary', '--no-ext-diff', '--no-textconv'));

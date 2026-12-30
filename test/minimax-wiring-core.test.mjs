@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import * as coreState from '../src/hooks/brain-coordinator-state.mjs';
 import { runBrainCli } from '../src/brain/cli.mjs';
+import { buildSymmetricEnvelope } from '../src/brain/symmetric.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TRACKER = path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-tracker.mjs');
@@ -825,14 +826,14 @@ test('P1: a council member whose output carries no explicit verdict is never cre
   const repo = tempRepo();
   const convId = 'mvs_wire_council_member';
   const cmd = 'agent-governor brain council --symmetric --members codex,minimax';
-  const envelope = JSON.stringify({
-    verdict: 'PASS',
+  const envelope = JSON.stringify(buildSymmetricEnvelope({
+    question: 'Council member explicit verdict',
+    requestedMembers: ['codex', 'minimax'],
     results: [
-      { adapter: 'codex', status: 'ok', tier: 'standard', model: 'gpt-5-sol', output: '{"verdict":"APPROVE"}' },
-      { adapter: 'minimax', status: 'ok', tier: 'standard', model: 'MiniMax-M4', output: 'Everything looks fine.\nPASS' },
+      { adapter: 'codex', family: 'openai', status: 'ok', tier: 'standard', model: 'gpt-5-sol', output: '{"verdict":"APPROVE"}' },
+      { adapter: 'minimax', family: 'minimax', status: 'ok', tier: 'standard', model: 'MiniMax-M4', output: 'Everything looks fine.\nPASS' },
     ],
-    deviationMatrix: { verdictCounts: { BLOCK: 0 } },
-  });
+  }));
   const res = runTracker({
     conversationId: convId,
     cwd: repo,
@@ -1047,14 +1048,14 @@ test('P2: an unsupported council member does not discard the votes of the others
   const repo = tempRepo();
   const convId = 'mvs_wire_council_unsupported';
   const cmd = 'agent-governor brain council --symmetric --members codex,minimax';
-  const envelope = JSON.stringify({
-    verdict: 'PASS',
+  const envelope = JSON.stringify(buildSymmetricEnvelope({
+    question: 'Council member unsupported request',
+    requestedMembers: ['codex', 'minimax'],
     results: [
-      { adapter: 'codex', status: 'ok', tier: 'standard', model: 'gpt-5-sol', output: '{"verdict":"APPROVE"}' },
-      { adapter: 'minimax', status: 'unsupported', tier: 'standard', model: 'MiniMax-M4', error: 'MINIMAX_PROMPT_UNSUPPORTED: mcode exec review only reviews the diff' },
+      { adapter: 'codex', family: 'openai', status: 'ok', tier: 'standard', model: 'gpt-5-sol', output: '{"verdict":"APPROVE"}' },
+      { adapter: 'minimax', family: 'minimax', status: 'unsupported', tier: 'standard', model: 'MiniMax-M4', error: 'MINIMAX_PROMPT_UNSUPPORTED: mcode exec review only reviews the diff' },
     ],
-    deviationMatrix: { verdictCounts: { BLOCK: 0 } },
-  });
+  }));
   const res = runTracker({
     conversationId: convId,
     cwd: repo,
@@ -1534,4 +1535,3 @@ test('R8: mistral-vibe adapter uses bounded read-only smart-approve headless fla
   assert.match(src, /'--max-turns',\s*'10'/);
   assert.match(src, /'--time-limit',\s*'90'/);
 });
-

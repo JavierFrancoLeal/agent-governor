@@ -5,11 +5,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { updateStateLocked, readActivePairConfig, shouldYieldForAuditor } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 const { checkBackpackBudget } = await import("../brain/budget.mjs");
 const { formatOpenLoopsHint } = await import("../brain/commitments.mjs");
 const { deriveAuditObligation } = await import("../brain/task-router.mjs");
+const { probeLocalCapabilityInventory, formatCapabilityInventoryForPrompt } = await import("../brain/capability-inventory.mjs");
 
 const PLUGINS_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 
@@ -29,6 +31,9 @@ const DORMANT_PACKS = [
 ];
 
 const BYPASS_RE = /\b(skip\s+(?:audit|dual[- ]brain|dsh)|sin\s+(?:dual[- ]brain|brain[- ]coordinator|segundo\s+cerebro)|solo\s+antigravity|modo\s+solo(?!\s+lectura))\b/i;
+// Explicit 0-write standby / no-audit opt-out: requires explicit no-audit or pure-acknowledge
+// intent (never bare read-only phrasing like "do not modify files" during a real security audit).
+const STANDBY_NO_AUDIT_RE = /\b(?:ni\s+lances\s+auditor[ií]as|no\s+(?:lances|ejecutes)\s+auditor[ií]as|sin\s+auditor[ií]as(?:\s+pesadas)?|solo\s+confirma\s+que\s+entendiste|do\s+not\s+run\s+audits?|no\s+heavy\s+audits?)\b/i;
 
 function listSkillsForPlugin(pluginName) {
   const skillsRoot = path.join(PLUGINS_DIR, pluginName, 'skills');
@@ -89,14 +94,17 @@ function syncTurnState(conversationId, bypassRequested, promptKey, initialNumSte
         state.turnUpdatedAt = new Date().toISOString();
       }
       if (isNewTurn && !bypassRequested) {
-        const promptObligation = deriveAuditObligation({
-          prompt: fullPrompt || promptKey,
-          hasMutations: false,
-          repoRoot: snap?.root || '',
-          evidenceDigest: snap?.rev || '',
-          policyVersion: '2',
-          source: 'prompt',
-        });
+        const standbyNoAudit = STANDBY_NO_AUDIT_RE.test(fullPrompt || promptKey);
+        const promptObligation = standbyNoAudit
+          ? { tier: 'none', status: 'satisfied', source: 'prompt' }
+          : deriveAuditObligation({
+              prompt: fullPrompt || promptKey,
+              hasMutations: false,
+              repoRoot: snap?.root || '',
+              evidenceDigest: snap?.rev || '',
+              policyVersion: '2',
+              source: 'prompt',
+            });
         const existingOb = state.auditObligation;
         const existingUnsatisfied = Boolean(
           existingOb &&
@@ -227,6 +235,22 @@ try {
       'Resolve reflex, standard and frontier models via `brain-coordinator models`. ' +
       `End substantive replies with \`Brain Coordinator:\`. Active ledger: ${ledger}.`,
     );
+    try {
+      const home = os.homedir();
+      const basePath = String(process.env.PATH || '/usr/bin:/bin');
+      const extraDirs = [path.join(home, 'bin'), path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+      const parts = basePath.split(path.delimiter).filter(Boolean);
+      for (const dir of extraDirs) {
+        if (!parts.includes(dir)) parts.push(dir);
+      }
+      const probeEnv = { ...process.env, PATH: parts.join(path.delimiter), GH_NO_PROMPT: '1', GH_FORCE_TTY: '0' };
+      const capInventory = probeLocalCapabilityInventory({
+        timeoutMs: 1500,
+        runner: (bin, args, opts) => spawnSync(bin, args, { ...opts, env: probeEnv }),
+      });
+      const capHint = formatCapabilityInventoryForPrompt(capInventory);
+      if (capHint) hints.push(capHint);
+    } catch {}
     if (homeostasisDiag) hints.push(homeostasisDiag);
     if (casebookDiag) hints.push(casebookDiag);
     try {

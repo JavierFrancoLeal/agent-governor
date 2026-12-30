@@ -54,6 +54,38 @@ test('L-MINIMAX-02/04 & L-CODEX-04: shadow tie-break never blocks, fan-out caps 
   assert.equal(mod.evaluateFanOutBudget({ subagentsThisTurn: 4 }).allowed, false);
   assert.equal(mod.evaluateFanOutBudget({ targetIsAuditor: true, auditorCallsLastHour: 12 }).allowed, false);
   assert.equal(mod.evaluateFanOutBudget({ subagentsThisTurn: 1, depth: 1, targetIsAuditor: true, auditorCallsLastHour: 3 }).allowed, true);
+  assert.equal(
+    mod.evaluateFanOutBudget({ subagentsThisTurn: 4, targetIsAuditor: true, auditorCallsLastHour: 0 }).allowed,
+    true,
+    'a mandatory auditor call must not deadlock on the subagent fan-out cap',
+  );
+  assert.equal(
+    mod.evaluateFanOutBudget({ subagentsThisTurn: 4, targetIsAuditor: true, auditorCallsLastHour: 12 }).allowed,
+    false,
+    'the independent hourly auditor cap still applies',
+  );
+  assert.equal(mod.resolveFanOutTurnKey({ turnUpdatedAt: 'turn-1' }, 0), 'turn-1');
+  assert.equal(mod.resolveFanOutTurnKey({ lastUserInput: 'hello' }, 0), 'hello');
+  const fallbackStart = mod.resolveFanOutTurnKey({}, 0);
+  const fallbackNext = mod.resolveFanOutTurnKey({}, mod.FANOUT_FALLBACK_TURN_MS);
+  assert.equal(fallbackStart, 'window:0');
+  assert.notEqual(fallbackStart, fallbackNext, 'hosts without PreInvocation must recover after the fallback window');
+  assert.equal(mod.resolveFanOutLimit(null, 12), 12, 'null must fall back instead of coercing to 0');
+  assert.equal(mod.resolveFanOutLimit(undefined, 12), 12, 'undefined must fall back');
+  assert.equal(mod.resolveFanOutLimit('', 12), 12, 'empty string must fall back');
+  assert.equal(mod.resolveFanOutLimit('   ', 12), 12, 'whitespace-only string must fall back');
+  assert.equal(mod.resolveFanOutLimit(false, 12), 12, 'boolean must fall back');
+  assert.equal(mod.resolveFanOutLimit([], 12), 12, 'arrays must not coerce to a zero limit');
+  assert.equal(mod.resolveFanOutLimit([5], 12), 12, 'non-empty arrays must fall back');
+  assert.equal(mod.resolveFanOutLimit({}, 12), 12, 'objects must fall back');
+  assert.equal(mod.resolveFanOutLimit('7', 12), 7, 'numeric strings remain valid configured limits');
+  assert.equal(mod.resolveFanOutLimit(0, 12), 0, 'an explicit zero limit is preserved');
+  assert.equal(mod.resolveFanOutLimit('not-a-number', 12), 12, 'non-numeric strings fall back');
+  assert.equal(
+    mod.evaluateFanOutBudget({ subagentsThisTurn: 4, limits: { maxSubagentsPerTurn: 'not-a-number' } }).allowed,
+    false,
+    'invalid limits must fall back to the safe default instead of producing NaN and failing open',
+  );
 
   // 3. Graduation rejects agreement metric (Mistral), low held-out (DSH), low adjudicated (Codex), or higher founder interrupts (MiniMax)
   const badGrad = mod.evaluateRuleGraduation({

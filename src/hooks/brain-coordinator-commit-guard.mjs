@@ -13,10 +13,18 @@ import {
   isRoundCapFrozen,
   buildRoundCapEscalationCard,
   STATE_DIR,
+  POLICY_PATH,
 } from './brain-coordinator-state.mjs';
 import { auditSnapshot } from './audit-snapshot.mjs';
 import { isReadOnlyShellCommand } from '../brain/coordinator.mjs';
+import { evaluateFanOutBudget, DEFAULT_FANOUT_LIMITS, resolveFanOutLimit, resolveFanOutTurnKey } from '../brain/shadow-graduation.mjs';
 const { runGovernorCheck } = await import("../governor.mjs");
+
+const DELEGATION_FANOUT_TOOLS = new Set(['invoke_subagent', 'run_workflow', 'swarm']);
+const SWARM_READONLY_ACTIONS = new Set(['models', 'status']);
+// Swarm lifecycle operations do not spawn workers. They must stay usable at the fan-out
+// cap so an executor can stop or re-label workers instead of deadlocking with live workers.
+const SWARM_MANAGEMENT_ACTIONS = new Set(['kill', 'title', 'model']);
 
 const FILE_WRITE_TOOLS = new Set([
   'write_file',
@@ -333,10 +341,12 @@ function inspectGitCommands(cmd) {
 }
 
 try {
-  if (shouldYieldForAuditor(process.env)) {
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
-    process.exit(0);
-  }
+  // Never blanket-allow a session just because it claims an auditor origin/depth.
+  // DUAL_BRAIN_ORIGIN=dsh|codex|minimax and BRAIN_AUDITOR_DEPTH are set for delegated
+  // executors too; an early yield here would bypass fan-out, commit, and tamper guards.
+  // Read-only auditors are restricted by their host hook; the commit guard must still
+  // evaluate every tool call. `shouldYieldForAuditor` remains used as the explicit
+  // callerIsAuditor signal for anti-recursion below.
   const raw = fs.readFileSync(0, 'utf8');
   const payload = raw.trim() ? JSON.parse(raw) : {};
   const tc = payload.toolCall || {};
@@ -376,6 +386,66 @@ try {
     process.exit(0);
   }
 
+  // F05 (L-MINIMAX-04): PreToolUse hard fan-out gate — block excess subagent/swarm/workflow spawns BEFORE execution.
+  if (DELEGATION_FANOUT_TOOLS.has(toolName)) {
+    const swarmAction = String(args.action || '').toLowerCase();
+    if (
+      toolName === 'swarm' &&
+      (SWARM_READONLY_ACTIONS.has(swarmAction) || SWARM_MANAGEMENT_ACTIONS.has(swarmAction))
+    ) {
+      process.stdout.write(JSON.stringify({ decision: 'allow' }));
+      process.exit(0);
+    }
+    // F05 (I6): fail closed if an existing policy.json is unreadable or corrupt.
+    if (fs.existsSync(POLICY_PATH)) {
+      try {
+        const rawPolicy = JSON.parse(fs.readFileSync(POLICY_PATH, 'utf8'));
+        if (!rawPolicy || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
+          throw new Error('non-object policy');
+        }
+      } catch {
+        process.stdout.write(JSON.stringify({
+          decision: 'deny',
+          reason: '[FAN-OUT CAP GATE] Policy file is unreadable or corrupt (fail-closed).',
+        }));
+        process.exit(0);
+      }
+    }
+    const delConvId = String(payload.conversationId || '');
+    const delCwd = String(payload.cwd || (Array.isArray(payload.workspacePaths) ? payload.workspacePaths[0] : '') || '');
+    const delCfg = readActivePairConfig(delCwd);
+    const { exists: delExists, state: delState } = delConvId ? reconcileAndReadState(delConvId, delCfg) : { exists: false, state: null };
+    const turnKey = delExists ? resolveFanOutTurnKey(delState, Date.now()) : '';
+    const fo = delExists && delState?.fanOut && typeof delState.fanOut === 'object' ? delState.fanOut : {};
+    const subThisTurn = String(fo.turnKey || '') === turnKey ? Math.max(0, Number(fo.subagentsThisTurn) || 0) : 0;
+    const spawnCount = toolName === 'swarm'
+      ? Math.max(1, Number(args.n) || 0, Array.isArray(args.tasks) ? args.tasks.length : 0)
+      : 1;
+    const depth = Math.max(0, Number(process.env.BRAIN_AUDITOR_DEPTH || payload.auditorDepth || 0) || 0);
+    const delFanOut = delCfg?.fanOut || delCfg?.fanout || {};
+    const limits = {
+      maxSubagentsPerTurn: resolveFanOutLimit(delFanOut.maxSubagentsPerTurn, DEFAULT_FANOUT_LIMITS.maxSubagentsPerTurn),
+      maxDepth: resolveFanOutLimit(delFanOut.maxDepth, DEFAULT_FANOUT_LIMITS.maxDepth),
+      maxAuditorCallsPerHour: resolveFanOutLimit(delFanOut.maxAuditorCallsPerHour, DEFAULT_FANOUT_LIMITS.maxAuditorCallsPerHour),
+    };
+    const fanCheck = evaluateFanOutBudget({
+      subagentsThisTurn: subThisTurn + (spawnCount - 1),
+      depth,
+      callerIsAuditor: shouldYieldForAuditor(process.env) || Boolean(payload.callerIsAuditor),
+      targetIsAuditor: false,
+      limits,
+    });
+    if (!fanCheck.allowed) {
+      process.stdout.write(JSON.stringify({
+        decision: 'deny',
+        reason: `[FAN-OUT CAP EXCEEDED] ${fanCheck.reason} — delegation blocked before execution.`,
+      }));
+      process.exit(0);
+    }
+    process.stdout.write(JSON.stringify({ decision: 'allow' }));
+    process.exit(0);
+  }
+
   if (toolName !== 'run_command') {
     process.stdout.write(JSON.stringify({ decision: 'allow' }));
     process.exit(0);
@@ -387,7 +457,10 @@ try {
     process.exit(0);
   }
 
-  if (runsGovernanceModule(cmd)) {
+  // Auditors must be able to inspect governance code (e.g. `git diff -- src/hooks/...`).
+  // Exempt only commands that the strict read-only classifier proves harmless; direct
+  // execution/import remains denied below.
+  if (runsGovernanceModule(cmd) && !isReadOnlyShellCommand(cmd)) {
     process.stdout.write(JSON.stringify({
       decision: 'deny',
       reason: '[DUAL-BRAIN TAMPER GUARD] Direct execution or import of governance hooks is blocked.',

@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DRIVER_REGISTRY, getDriver, listDrivers, probeAllDrivers } from '../src/brain/drivers/index.mjs';
+import {
+  DRIVER_REGISTRY,
+  getDriver,
+  listDrivers,
+  probeAllDrivers,
+  resolveBinaryByBin,
+  resolveDriverBinary,
+} from '../src/brain/drivers/index.mjs';
 
 test('DR1: all 6 isolated 3RI harness drivers are registered with distinct families and checkInvariants()', () => {
   const drivers = listDrivers();
@@ -80,4 +87,29 @@ test('DR3: adapters.mjs wires audit-pure-diff.yml for untruncated DSH audits and
   assert.match(src, /resolveDshOverlay\('audit-readonly\.yml'\)/);
   assert.match(src, /'--disabled-tools',\s*'file_system\.bash'/);
   assert.match(src, /'--disabled-tools',\s*'agents\.spawn'/);
+});
+
+test('DR4: drivers resolve their home-local binary layout before PATH and never leak another HOME', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-drivers-resolve-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const kimiPath = path.join(home, '.kimi-code', 'bin', 'kimi');
+    const pathDir = path.join(tmp, 'external-bin');
+    const codexPath = path.join(pathDir, 'codex');
+    fs.mkdirSync(path.dirname(kimiPath), { recursive: true });
+    fs.mkdirSync(pathDir, { recursive: true });
+    fs.writeFileSync(kimiPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(codexPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    assert.equal(resolveDriverBinary('kimi', { homeDir: home, env: { PATH: pathDir } }), kimiPath);
+    assert.equal(resolveDriverBinary('codex', { homeDir: home, env: { PATH: pathDir } }), codexPath);
+    assert.equal(resolveBinaryByBin('kimi', { homeDir: home, env: { PATH: pathDir } }), kimiPath);
+    assert.equal(
+      resolveDriverBinary('kimi', { homeDir: home, env: { PATH: '' } }),
+      kimiPath,
+      'the driver home layout must resolve without any external PATH entry',
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

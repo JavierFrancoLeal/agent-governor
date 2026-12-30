@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from './symmetric.mjs';
+import { evaluateSynthesisCoverage } from './council-coverage.mjs';
 import { isAdapterEnabled, isDeepSeekOffPeakUtc } from './policy.mjs';
 import { isCircuitOpen } from './health.mjs';
 
@@ -740,6 +741,7 @@ export function evaluateGovernanceCouncilGate({
   targetPaths = [],
   repoRoot = '',
   councilEnvelope = null,
+  dispositions = null,
   minIndependentFamilies = 2,
 } = {}) {
   const list = Array.isArray(targetPaths) ? targetPaths : [targetPaths];
@@ -846,12 +848,27 @@ export function evaluateGovernanceCouncilGate({
     };
   }
 
+  // M-SYNTH-01: fail closed if ok council members emitted unaccounted P0/P1 claims or parse errors.
+  const coverage = evaluateSynthesisCoverage(councilEnvelope, dispositions || councilEnvelope.dispositions || {});
+  if (!coverage.pass) {
+    return {
+      allowed: false,
+      required: true,
+      status: 'COUNCIL_GATE_BLOCKED',
+      reason: `M-SYNTH-01 synthesis coverage failed: ${coverage.reason}`,
+      synthesisCoverage: coverage,
+      distinctFamilies: families,
+      protectedPaths,
+    };
+  }
+
   return {
     allowed: true,
     required: true,
     status: 'COUNCIL_GATE_APPROVED',
     envelopeSha256: sha,
     distinctFamilies: families,
+    synthesisCoverage: coverage,
     protectedPaths,
   };
 }

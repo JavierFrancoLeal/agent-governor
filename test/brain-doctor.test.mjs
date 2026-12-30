@@ -33,7 +33,13 @@ function initRepo(dir) {
 }
 
 function baseEnv(home, govHome) {
-  const env = { ...process.env, HOME: home, AGENT_GOVERNOR_HOME: govHome };
+  const systemPath = [path.dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter);
+  const env = {
+    ...process.env,
+    HOME: home,
+    AGENT_GOVERNOR_HOME: govHome,
+    PATH: [path.join(home, '.local', 'bin'), systemPath].join(path.delimiter),
+  };
   delete env.MINIMAX_STRICT_NO_PTC;
   delete env.MINIMAX_CONFIG_PATH;
   delete env.OPENROUTER_API_KEY;

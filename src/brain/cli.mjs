@@ -22,17 +22,19 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GLOBAL_POLICY_PATH, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitments.mjs';
-import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable } from './adapters.mjs';
+import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable, terminateActiveSubprocesses } from './adapters.mjs';
 import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
-import { classifyTaskTier, deriveAuditObligation, isCouncilEligibleAdapter } from './task-router.mjs';
+import { classifyTaskTier, deriveAuditObligation, isCouncilEligibleAdapter, evaluateGovernanceCouncilGate } from './task-router.mjs';
 import { writeAtomicAuditReceipt } from '../hooks/brain-coordinator-state.mjs';
-import { extractCouncilClaims } from './council-coverage.mjs';
+import { extractCouncilClaims, evaluateSynthesisCoverage } from './council-coverage.mjs';
+import { evaluateShadowRuleGraduation, isShadowDecisionHistoryWithinBudget } from '../hooks/shadow-router.mjs';
 import { buildScorecard, formatScorecardText } from '../hooks/shadow-scorecard.mjs';
 import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
 import { runCapabilityRadar } from './radar.mjs';
+import { clearQuotaGovernorAdapter, recordQuotaInvalidation } from './quota-governor.mjs';
 import {
   buildHostState,
   clearAdapterQuota,
@@ -53,6 +55,7 @@ import {
   DEFAULT_MEMBER_TIERS,
   appendDeviationsLedger,
   buildSymmetricEnvelope,
+  verifySymmetricEnvelope,
   readDeviationsLedger,
 } from './symmetric.mjs';
 import { executeRelay } from './relay.mjs';
@@ -70,6 +73,59 @@ function callerFamily(env = process.env) {
   if (String(env.MCODE_APP_SCHEME || '').trim().toLowerCase() === 'minimax') return 'minimax';
   if (String(env.__CFBundleIdentifier || '').trim().toLowerCase() === 'com.minimax.agent') return 'minimax';
   return '';
+}
+
+// True only when the caller proves it owns the active audit lock: exact writer token,
+// or an explicit caller family/origin whose ledger owner matches the ticket. Unknown
+// callers fail closed; never infer ownership from policy.roles.executor alone.
+export function isOwnAuditWriterLock(activeWriter, env = process.env) {
+  if (!activeWriter) return false;
+  const envToken = String(env.BRAIN_WRITER_TOKEN || env.TRASUNTO_WRITER_TOKEN || '').trim();
+  if (envToken && activeWriter.token === envToken) return true;
+  // The lock may be held by this very process tree (for example `brain resume` holds the
+  // executor's lock and launches the executor that then requests an audit). A lock owner
+  // that is self or an ancestor is owned execution context, not a foreign writer.
+  if (isSelfProcessOrAncestor(activeWriter.pid) || isSelfProcessOrAncestor(activeWriter.hostPid)) return true;
+  const ownerByFamily = {
+    minimax: 'MINIMAX',
+    mcode: 'MINIMAX',
+    dsh: 'DEEPSEEK',
+    deepseek: 'DEEPSEEK',
+    codex: 'CODEX',
+    openai: 'CODEX',
+    antigravity: 'GEMINI',
+    gemini: 'GEMINI',
+    'mistral-vibe': 'MISTRAL',
+    mistral: 'MISTRAL',
+    kimi: 'KIMI',
+    moonshot: 'KIMI',
+  };
+  const rawCaller = callerFamily(env) || String(env.DUAL_BRAIN_ORIGIN || '').trim().toLowerCase();
+  const callerFam = rawCaller === 'mcode' ? 'minimax' : rawCaller;
+  const expectedOwner = ownerByFamily[callerFam] || '';
+  return Boolean(expectedOwner && String(activeWriter.owner || '').toUpperCase() === expectedOwner);
+}
+
+function isSelfProcessOrAncestor(pid) {
+  const target = Number(pid);
+  if (!Number.isSafeInteger(target) || target <= 1) return false;
+  if (target === process.pid) return true;
+  if (process.platform === 'win32') return false;
+  let cur = process.ppid;
+  for (let hop = 0; hop < 12; hop += 1) {
+    if (cur === target) return true;
+    if (!Number.isSafeInteger(cur) || cur <= 1) return false;
+    const res = spawnSync('ps', ['-o', 'ppid=', '-p', String(cur)], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (res.status !== 0 || !res.stdout) return false;
+    const parent = Number(String(res.stdout).trim().split(/\s+/)[0]);
+    if (!Number.isSafeInteger(parent) || parent <= 1) return false;
+    cur = parent;
+  }
+  return false;
 }
 
 function extractAuditVerdict(output, family = '') {
@@ -118,7 +174,8 @@ function safeAppendTaskEvent(ledgerPath, event) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json', 'all-repos', 'allow-non-git', 'init-baseline']);
+const BOOLEAN_FLAGS = new Set(['blind', 'symmetric', 'verify', 'dry-run', 'writers-stopped', 'control-lock', 'save', 'prune', 'cached', 'no-preflight', 'read-only', 'json', 'all-repos', 'allow-non-git', 'init-baseline', 'enforce-coverage', 'ack-parse-errors']);
+const MULTI_FLAGS = new Set(['target']);
 
 // P4: no textual verdict contract is injected any more: `mcode exec review` ignores an appended
 // instruction and a global --append-system-prompt breaks it, so the verdict is read from the
@@ -144,14 +201,25 @@ function parseFlags(argv) {
       if (eqIdx !== -1) {
         const key = raw.slice(0, eqIdx);
         const val = raw.slice(eqIdx + 1);
-        flags[key] = BOOLEAN_FLAGS.has(key) ? val !== 'false' && val !== '0' : val;
+        const parsedVal = BOOLEAN_FLAGS.has(key) ? val !== 'false' && val !== '0' : val;
+        if (MULTI_FLAGS.has(key)) {
+          if (!String(parsedVal).trim()) throw new Error(`MISSING_FLAG_VALUE:--${key}`);
+          flags[key] = [...(Array.isArray(flags[key]) ? flags[key] : []), parsedVal];
+        } else {
+          flags[key] = parsedVal;
+        }
         continue;
       }
       const key = raw;
       const next = argv[i + 1];
       if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
-        flags[key] = next;
+        flags[key] = MULTI_FLAGS.has(key)
+          ? [...(Array.isArray(flags[key]) ? flags[key] : []), next]
+          : next;
         i += 1;
+      } else if (MULTI_FLAGS.has(key)) {
+        // F01: reject valueless multi-flags (e.g. `--target --target README.md`) instead of wiping accumulated paths.
+        throw new Error(`MISSING_FLAG_VALUE:--${key}`);
       } else {
         flags[key] = true;
       }
@@ -627,11 +695,11 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       const adapterId = positional[1] || '';
       if (!adapterId) {
         throw new Error(
-          'Usage: agent-governor brain host-state set-quota <adapterId> [--pct N] [--credits N] [--unit usd|credits|windows] [--window 5h|daily|weekly|monthly|prepaid] [--reset-at ISO] [--expires-at ISO] [--source operator-recorded|cli-probe]',
+          'Usage: agent-governor brain host-state set-quota <adapterId> [--pct N] [--credits N] [--calls N] [--max-concurrent N] [--unit usd|credits|windows] [--window 5h|daily|weekly|monthly|prepaid] [--reset-at ISO] [--expires-at ISO] [--source operator-recorded|cli-probe]',
         );
       }
-      if (flags.pct === undefined && flags.credits === undefined) {
-        throw new Error('MISSING_QUOTA_VALUE: specify --pct <0-100> and/or --credits <N>');
+      if (flags.pct === undefined && flags.credits === undefined && flags.calls === undefined && flags['max-concurrent'] === undefined) {
+        throw new Error('MISSING_QUOTA_VALUE: specify --pct <0-100>, --credits <N>, --calls <N> and/or --max-concurrent <N>');
       }
       if (flags.pct === '' || (typeof flags.pct === 'string' && !flags.pct.trim())) {
         throw new Error('MISSING_FLAG_VALUE:--pct');
@@ -639,9 +707,17 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       if (flags.credits === '' || (typeof flags.credits === 'string' && !flags.credits.trim())) {
         throw new Error('MISSING_FLAG_VALUE:--credits');
       }
+      if (flags.calls === '' || (typeof flags.calls === 'string' && !flags.calls.trim())) {
+        throw new Error('MISSING_FLAG_VALUE:--calls');
+      }
+      if (flags['max-concurrent'] === '' || (typeof flags['max-concurrent'] === 'string' && !flags['max-concurrent'].trim())) {
+        throw new Error('MISSING_FLAG_VALUE:--max-concurrent');
+      }
       const res = setAdapterQuota(adapterId, {
         remainingPct: flags.pct,
         creditsRemaining: flags.credits,
+        callsRemaining: flags.calls,
+        maxConcurrent: flags['max-concurrent'],
         creditsUnit: typeof flags.unit === 'string' ? flags.unit : undefined,
         windowKind: typeof flags.window === 'string' ? flags.window : undefined,
         resetAt: typeof flags['reset-at'] === 'string' ? flags['reset-at'] : undefined,
@@ -656,8 +732,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       const adapterId = positional[1] || '';
       if (!adapterId) throw new Error('Usage: agent-governor brain host-state clear-quota <adapterId>');
       const res = clearAdapterQuota(adapterId);
+      const governorCleared = clearQuotaGovernorAdapter(adapterId);
       const refreshed = refreshHostState();
-      console.log(JSON.stringify({ cleared: res, summary: refreshed.summary }, null, 2));
+      console.log(JSON.stringify({ cleared: res, governorCleared, summary: refreshed.summary }, null, 2));
       return;
     }
     if (sub === 'alerts') {
@@ -817,6 +894,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       if (!policy.adapters[adapterId]) throw new Error(`Unknown adapter: ${adapterId}`);
       policy.roles[role] = adapterId;
       savePolicy(policy, GLOBAL_POLICY_PATH);
+      try { refreshHostState(); } catch {}
       console.log(
         JSON.stringify(
           { updated: role, adapterId, roles: resolveRoles(policy, { health: loadHealth(), isAvailable: isAdapterAvailable }) },
@@ -901,13 +979,34 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     // Validate resolved roles BEFORE persisting policy.json (P1-4 fail-closed quorum check).
     const resolvedRoles = resolveRoles(policy, { health: loadHealth(), isAvailable: isAdapterAvailable });
     if (!flags['no-preflight']) {
+      const resolvedExecutorId = resolvedRoles.executor?.id || '';
+      if (resolvedExecutorId !== targetId) {
+        throw new Error(
+          `EXECUTOR_NOT_RESOLVED: ${targetId} was not resolved as the effective executor (got ${resolvedExecutorId || 'none'}). ` +
+            'Refusing to persist a policy whose configured executor and effective fallback would diverge.',
+        );
+      }
       const audSpec = resolvedRoles.auditor?.spec;
       const audFam = String(audSpec?.effectiveFamily || audSpec?.family || '').trim().toLowerCase();
       if (!resolvedRoles.auditor?.id || !audFam || audFam === targetFamily) {
         throw new Error(`NO_INDEPENDENT_AUDITOR: resolved quorum lacks an independent verifier for executor ${targetId} (${targetFamily})`);
       }
+      const arbId = resolvedRoles.arbiter?.id || '';
+      const arbSpec = resolvedRoles.arbiter?.spec;
+      const arbFam = String(arbSpec?.effectiveFamily || arbSpec?.family || '').trim().toLowerCase();
+      if (!arbId || !arbFam || arbFam === targetFamily || arbFam === audFam) {
+        throw new Error(
+          `NO_INDEPENDENT_ARBITER: no arbiter from a third family available for executor ${targetId} (${targetFamily}) ` +
+            `and auditor ${resolvedRoles.auditor.id} (${audFam}).`,
+        );
+      }
+      // Persist the effectively resolved third family instead of leaving a same-family
+      // configured arbiter that only works through fallback. This keeps policy.json,
+      // host-state.json, and the GUI's view of the active roles aligned.
+      policy.roles.arbiter = resolvedRoles.arbiter.id;
     }
     const saved = savePolicy(policy, GLOBAL_POLICY_PATH);
+    try { refreshHostState(); } catch {}
     let openLoops = { openCount: 0, ids: [] };
     try {
       const summary = getCommitmentsSummary();
@@ -969,9 +1068,20 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const days = flags.days !== undefined && Number(flags.days) > 0 ? Number(flags.days) : 7;
     const minLabeledTurns = flags['min-turns'] !== undefined && Number(flags['min-turns']) > 0 ? Number(flags['min-turns']) : 30;
     const logPath = join(dir, 'shadow-router.jsonl');
+    const decisionsLogPath = join(dir, 'shadow-decisions.jsonl');
     const card = buildScorecard(logPath, { days, minLabeledTurns });
+    const ruleGraduation = isShadowDecisionHistoryWithinBudget(decisionsLogPath)
+      ? evaluateShadowRuleGraduation(decisionsLogPath)
+      : {
+          schemaVersion: 'shadow-graduation.v2',
+          totalUniqueTurns: 0,
+          founderInterruptsTotal: 0,
+          founderInterruptsPer100: 0,
+          rules: {},
+          skippedReason: 'SHADOW_DECISION_HISTORY_EXCEEDS_BUDGET',
+        };
     if (flags.json) {
-      console.log(JSON.stringify(card, null, 2));
+      console.log(JSON.stringify({ ...card, ruleGraduation }, null, 2));
     } else {
       console.log(formatScorecardText(card));
       console.log('');
@@ -982,7 +1092,72 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       console.log(`  - quotaStalls:           ${card.calibration.quotaStalls}`);
       console.log(`  - unknownEffectTurns:    ${card.calibration.unknownEffectTurns}`);
       console.log(`  - promotionReady:        ${card.calibration.promotionReady} (${card.calibration.promotionRule})`);
+      console.log('');
+      console.log('[F] RULE GRADUATION ELIGIBILITY (Shadow Mode v2 — Per Rule)');
+      if (ruleGraduation.skippedReason) console.log(`  - skipped: ${ruleGraduation.skippedReason}`);
+      console.log(`  - founderInterruptsPer100: ${ruleGraduation.founderInterruptsPer100} (${ruleGraduation.totalUniqueTurns} unique turns)`);
+      for (const [ruleId, r] of Object.entries(ruleGraduation.rules)) {
+        console.log(`  - ${ruleId}: eligible=${r.eligibleForCanary} canary=${r.canaryTrafficPct}% failures=${r.failures.join(',') || 'none'}`);
+      }
     }
+    return;
+  }
+
+  if (action === 'verify-coverage') {
+    const envPath = typeof flags.envelope === 'string' && flags.envelope.trim() ? flags.envelope.trim() : '';
+    if (!envPath) {
+      throw new Error('Usage: agent-governor brain verify-coverage --envelope <envelope.json> [--dispositions <dispositions.json>]');
+    }
+    const envelope = JSON.parse(readFileSync(envPath, 'utf8'));
+    const seal = verifySymmetricEnvelope(envelope);
+    if (!seal.ok) {
+      console.log(JSON.stringify({
+        gate: 'M-SYNTH-01',
+        pass: false,
+        reason: `INVALID_SYMMETRIC_ENVELOPE: ${seal.reason}`,
+        envelopeSha256: '',
+      }, null, 2));
+      process.exitCode = 2;
+      return;
+    }
+    const dispPath = typeof flags.dispositions === 'string' && flags.dispositions.trim() ? flags.dispositions.trim() : '';
+    const dispositions = dispPath ? JSON.parse(readFileSync(dispPath, 'utf8')) : (envelope.dispositions || {});
+    const coverage = evaluateSynthesisCoverage(envelope, dispositions);
+    // F02: explicit --ack-parse-errors allows resolving a mixed envelope ONLY after 100% of extracted P0/P1 claims are accounted.
+    const ackedParseErrors = Boolean(flags['ack-parse-errors']) && coverage.unaccountedCount === 0 && coverage.parseErrors.length > 0;
+    const effectivePass = coverage.pass || ackedParseErrors;
+    console.log(JSON.stringify({
+      gate: 'M-SYNTH-01',
+      envelopeSha256: envelope.envelopeSha256,
+      ...coverage,
+      pass: effectivePass,
+      ...(ackedParseErrors ? { acknowledgedParseErrors: coverage.parseErrors.length, reason: 'ALL_REQUIRED_CLAIMS_ACCOUNTED_PARSE_ERRORS_ACKED' } : {}),
+    }, null, 2));
+    if (!effectivePass) process.exitCode = 2;
+    return;
+  }
+
+  if (action === 'check-council-gate') {
+    const rawTargets = Array.isArray(flags.target)
+      ? flags.target
+      : (typeof flags.target === 'string' ? [flags.target] : []);
+    if (rawTargets.length === 0) {
+      throw new Error('Usage: agent-governor brain check-council-gate --target <path1,path2> [--envelope <envelope.json>] [--dispositions <dispositions.json>]');
+    }
+    // F03: preserve empty targets so evaluateGovernanceCouncilGate fails closed on invalid paths.
+    const targetPaths = rawTargets.flatMap((entry) => String(entry ?? '').split(',')).map((s) => s.trim());
+    const envPath = typeof flags.envelope === 'string' && flags.envelope.trim() ? flags.envelope.trim() : '';
+    const dispPath = typeof flags.dispositions === 'string' && flags.dispositions.trim() ? flags.dispositions.trim() : '';
+    const councilEnvelope = envPath ? JSON.parse(readFileSync(envPath, 'utf8')) : null;
+    const dispositions = dispPath ? JSON.parse(readFileSync(dispPath, 'utf8')) : null;
+    const gateRes = evaluateGovernanceCouncilGate({
+      targetPaths,
+      repoRoot: typeof flags.repo === 'string' ? flags.repo : process.cwd(),
+      councilEnvelope,
+      dispositions,
+    });
+    console.log(JSON.stringify(gateRes, null, 2));
+    if (!gateRes.allowed) process.exitCode = 2;
     return;
   }
 
@@ -1083,13 +1258,14 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
               // An operation this adapter cannot answer is not a provider failure: recording one
               // would open its circuit and exclude it from the next compatible audit.
               const unsupported = error?.notProviderFailure === true;
-              if (!unsupported) recordFailure(id, error.message, { errorClass: error.errorClass });
+              const quotaDenied = error?.quotaGovernorDenied === true;
+              if (!unsupported && !quotaDenied) recordFailure(id, error.message, { errorClass: error.errorClass });
               ordered[idx] = {
                 adapter: id,
                 family: effectiveFamily,
                 tier: memberTier,
                 model: resolved.model,
-                status: unsupported ? 'unsupported' : 'failed',
+                status: quotaDenied ? 'quota-denied' : unsupported ? 'unsupported' : 'failed',
                 error: error.message,
               };
             }),
@@ -1104,6 +1280,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           isAvailable: isAdapterAvailable,
         });
         const extracted = extractCouncilClaims({ results: ordered });
+        const dispPath = typeof flags.dispositions === 'string' && flags.dispositions.trim() ? flags.dispositions.trim() : '';
+        const dispositions = dispPath ? JSON.parse(readFileSync(dispPath, 'utf8')) : {};
+        const coverage = evaluateSynthesisCoverage({ results: ordered }, dispositions);
         const envelope = buildSymmetricEnvelope({
           question,
           requestedMembers: requested,
@@ -1114,11 +1293,11 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
                 family: arbiterCheck.arbiter.spec?.effectiveFamily || arbiterCheck.arbiter.spec?.family || null,
               }
             : null,
+          dispositions: dispPath ? dispositions : null,
           synthesisCoverage: {
             gate: 'M-SYNTH-01',
-            totalClaims: extracted.claims.length,
+            ...coverage,
             requiredP0P1Claims: extracted.claims.filter((c) => c.severity === 'P0' || c.severity === 'P1'),
-            parseErrors: extracted.parseErrors,
           },
         });
         if (typeof flags.ledger === 'string' || flags.save) {
@@ -1126,6 +1305,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           appendDeviationsLedger(envelope, ledgerPath);
         }
         console.log(JSON.stringify(envelope, null, 2));
+        if ((dispPath || flags['enforce-coverage']) && !coverage.pass) {
+          process.exitCode = 2;
+        }
       } else {
         console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom: cleanRoomRoot, results: ordered, health: summarizeHealth() }, null, 2));
       }
@@ -1260,6 +1442,85 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
   if (action === 'audit') {
     if (typeof flags.auditor === 'string' && flags.auditor.trim().startsWith('-')) {
       throw new Error(`Invalid --auditor value: ${flags.auditor}`);
+    }
+    let auditRunRelease = null;
+    let auditSignalHandlers = null;
+    // Fail closed at 0 tokens when another writer owns this worktree. The LLM call is the
+    // expensive part of an audit; discovering a conflicting writer after the audit returns
+    // wastes frontier quota and produces an invalid verdict. Audit-capable hosts already
+    // exempt the read-only `agent-governor brain` command from acquiring writer.lock.
+    if (isGit) {
+      let activeWriter = null;
+      try {
+        activeWriter = lockStatus(root);
+      } catch (err) {
+        console.log(JSON.stringify({
+          status: 'blocked',
+          reason: 'WRITER_LOCK_UNREADABLE',
+          root,
+          error: err?.message || String(err),
+          hint: 'Inspect with: agent-governor brain lock-status',
+        }));
+        process.exitCode = 2;
+        return;
+      }
+      // A live executor may legitimately hold its own session writer.lock while it asks for
+      // an audit. Blocking on that lock would deadlock the Stop/Commit Guard. Ownership must
+      // be proven by exact token or explicit caller family; unknown callers fail closed.
+      const ownWriterLock = isOwnAuditWriterLock(activeWriter, process.env);
+      if (activeWriter && !ownWriterLock) {
+        console.log(JSON.stringify({
+          status: 'blocked',
+          reason: 'WRITER_LOCK_ACTIVE',
+          root,
+          holder: {
+            owner: activeWriter.owner || null,
+            app: activeWriter.app || null,
+            pid: activeWriter.pid ?? null,
+            activeRefs: activeWriter.activeRefs ?? 0,
+            createdAt: activeWriter.createdAt || null,
+          },
+          hint: 'Wait for the writer to finish. If its PID is dead, confirm and run: agent-governor brain recover <ticket> --writers-stopped (get the ticket with agent-governor brain lock-status).',
+        }));
+        process.exitCode = 2;
+        return;
+      }
+      if (!activeWriter) {
+        try {
+          // Hold the single-writer lock for the whole audit so the executor/orchestrator cannot
+          // mutate the worktree between snapshot, model call and checkpoint. Auditors that need
+          // to inspect the repo run in their own clean-room silo/copy.
+          auditRunRelease = acquireWriter(root, 'AUDIT', undefined, { app: 'agent-governor', phase: 'audit-run' });
+        } catch (err) {
+          console.log(JSON.stringify({
+            status: 'blocked',
+            reason: 'WRITER_LOCK_ACQUIRE_FAILED',
+            root,
+            error: err?.message || String(err),
+            hint: 'Another writer took the lock after preflight. Retry when the worktree is idle.',
+          }));
+          process.exitCode = 2;
+          return;
+        }
+      }
+    }
+    try {
+    {
+      const releaseOnSignal = (exitCode) => () => {
+        try { terminateActiveSubprocesses('SIGKILL'); } catch {}
+        if (auditRunRelease) {
+          try { auditRunRelease(); } catch {}
+        }
+        auditRunRelease = null;
+        try {
+          process.removeListener('SIGINT', auditSignalHandlers?.SIGINT);
+          process.removeListener('SIGTERM', auditSignalHandlers?.SIGTERM);
+        } catch {}
+        process.exit(exitCode);
+      };
+      auditSignalHandlers = { SIGINT: releaseOnSignal(130), SIGTERM: releaseOnSignal(143) };
+      process.once('SIGINT', auditSignalHandlers.SIGINT);
+      process.once('SIGTERM', auditSignalHandlers.SIGTERM);
     }
     const workspaceType = isGit ? 'git' : 'plain';
     let plainCheck = null;
@@ -1397,6 +1658,10 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt: basePrompt, tier }),
       );
       if (revision(root, { allowNonGit: !isGit }) !== auditedRevision) {
+        recordQuotaInvalidation(res.id, {
+          reason: 'WORKTREE_CHANGED_DURING_AUDIT',
+          revision: auditedRevision,
+        });
         throw new Error('Worktree changed during audit; audit is invalid');
       }
       const recordedExecutor = effectiveExecutor || res.roles.executor.id || undefined;
@@ -1445,7 +1710,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       let cpRelease = null;
       if (isGit) {
         try {
-          cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
+          if (!auditRunRelease) cpRelease = acquireWriter(root, 'AUDIT-CP', undefined, { app: res.id, phase: 'record-audit' });
           const lockedCp = existsSync(freshCpPath) ? JSON.parse(readFileSync(freshCpPath, 'utf8')) : freshCp;
           selfAudit = selfAuditWith(lockedCp);
           if (lockedCp?.phase !== 'executor-running' && revision(root, { allowNonGit: !isGit }) === auditedRevision) {
@@ -1588,6 +1853,15 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       throw error;
     }
     return;
+    } finally {
+      if (auditSignalHandlers) {
+        try { process.removeListener('SIGINT', auditSignalHandlers.SIGINT); } catch {}
+        try { process.removeListener('SIGTERM', auditSignalHandlers.SIGTERM); } catch {}
+      }
+      if (auditRunRelease) {
+        try { auditRunRelease(); } catch {}
+      }
+    }
   }
 
   if (action === 'arbitrate') {
@@ -1798,6 +2072,10 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const finalizeRelease = acquireWriter(root, currentOwner, undefined, { app: activeExecutor, phase: 'finalize-review' });
     try {
       if (revision(root) !== auditedRevision) {
+        recordQuotaInvalidation(auditRes.id, {
+          reason: 'WORKTREE_CHANGED_DURING_REVIEW',
+          revision: auditedRevision,
+        });
         throw Error('Worktree changed during review; audit is invalid');
       }
       const latestCp = existsSync(join(dir, 'handoff.json')) ? JSON.parse(readFileSync(join(dir, 'handoff.json'), 'utf8')) : null;
@@ -1860,4 +2138,3 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     releaseWriterOnce();
   }
 }
-

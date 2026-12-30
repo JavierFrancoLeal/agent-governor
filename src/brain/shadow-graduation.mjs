@@ -21,6 +21,27 @@ export const DEFAULT_FANOUT_LIMITS = Object.freeze({
   maxAuditorCallsPerHour: 12,
 });
 
+export function resolveFanOutLimit(value, fallback) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'string') {
+    if (value.trim() === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+// Hosts without a PreInvocation hook never write turnUpdatedAt/lastUserInput. Without a
+// fallback boundary the per-turn subagent counter would stay maxed for the whole session
+// and permanently deny legitimate delegation. The fallback window is intentionally the
+// same one-hour horizon used for the auditor call cap: safety is preserved, and a host
+// missing the hook still recovers deterministically.
+export const FANOUT_FALLBACK_TURN_MS = 60 * 60 * 1000;
+export function resolveFanOutTurnKey(state = {}, nowMs = Date.now()) {
+  const explicit = String(state?.turnUpdatedAt || state?.lastUserInput || '');
+  return explicit || `window:${Math.floor(Number(nowMs) / FANOUT_FALLBACK_TURN_MS)}`;
+}
+
 /**
  * Explicit tie-break rule (L-MINIMAX-02/03): in shadow mode, Flash acts and shadow Stratum-0
  * persists a complete telemetry record (opening a P1 divergence ticket on disagreement, never blocking).
@@ -52,9 +73,9 @@ export function evaluateFanOutBudget({
   auditorCallsLastHour = 0,
   limits = DEFAULT_FANOUT_LIMITS,
 } = {}) {
-  const maxSub = Number(limits.maxSubagentsPerTurn ?? DEFAULT_FANOUT_LIMITS.maxSubagentsPerTurn);
-  const maxDepth = Number(limits.maxDepth ?? DEFAULT_FANOUT_LIMITS.maxDepth);
-  const maxHourly = Number(limits.maxAuditorCallsPerHour ?? DEFAULT_FANOUT_LIMITS.maxAuditorCallsPerHour);
+  const maxSub = resolveFanOutLimit(limits?.maxSubagentsPerTurn, DEFAULT_FANOUT_LIMITS.maxSubagentsPerTurn);
+  const maxDepth = resolveFanOutLimit(limits?.maxDepth, DEFAULT_FANOUT_LIMITS.maxDepth);
+  const maxHourly = resolveFanOutLimit(limits?.maxAuditorCallsPerHour, DEFAULT_FANOUT_LIMITS.maxAuditorCallsPerHour);
 
   if (callerIsAuditor && targetIsAuditor) {
     return { allowed: false, reason: 'FANOUT_AUDITOR_RECURSION_FORBIDDEN' };
@@ -62,7 +83,11 @@ export function evaluateFanOutBudget({
   if (Number(depth) > maxDepth) {
     return { allowed: false, reason: `FANOUT_MAX_DEPTH_EXCEEDED:${depth}>${maxDepth}` };
   }
-  if (Number(subagentsThisTurn) >= maxSub) {
+  // Audits are mandatory verification calls, not optional fan-out. A turn that already
+  // spent its subagent budget must still be able to obtain quorum credit; otherwise the
+  // Stop Guard deadlocks with no way to satisfy the audit obligation. Auditor calls
+  // remain independently capped by maxAuditorCallsPerHour below.
+  if (!targetIsAuditor && Number(subagentsThisTurn) >= maxSub) {
     return { allowed: false, reason: `FANOUT_MAX_SUBAGENTS_EXCEEDED:${subagentsThisTurn}>=${maxSub}` };
   }
   if (targetIsAuditor && Number(auditorCallsLastHour) >= maxHourly) {

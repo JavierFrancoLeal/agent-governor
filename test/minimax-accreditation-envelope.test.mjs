@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import * as coreState from '../src/hooks/brain-coordinator-state.mjs';
+import { buildSymmetricEnvelope } from '../src/brain/symmetric.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TRACKER = path.join(REPO_ROOT, 'src', 'hooks', 'brain-coordinator-tracker.mjs');
@@ -1141,8 +1142,9 @@ test('R7-F05: prose mention of STRATUM_0_ONLY in background council JSON does no
   const taskId = `${convId}/task-1`;
   const logsDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs');
   fs.mkdirSync(logsDir, { recursive: true });
-  const councilJson = JSON.stringify({
-    status: 'ok',
+  const councilJson = JSON.stringify(buildSymmetricEnvelope({
+    question: 'Background council prose STRATUM_0_ONLY',
+    requestedMembers: ['codex'],
     results: [
       {
         adapter: 'codex',
@@ -1152,7 +1154,7 @@ test('R7-F05: prose mention of STRATUM_0_ONLY in background council JSON does no
         output: JSON.stringify({ verdict: 'APPROVE', assumptions: ['STRATUM_0_ONLY'] }),
       },
     ],
-  });
+  }));
   const msg = {
     type: 'SYSTEM_MESSAGE',
     source: 'SYSTEM',
@@ -1455,4 +1457,3 @@ test('LOOP-007: rev-1 pro + rev-2 reflex preserves rev-2 vote on rev-1 veto, and
   assert.equal(saved.byProvider.codex.lastTier, 'pro', 'option() must keep --auditor/--tier before -- and ignore --tier reflex after --');
   fs.rmSync(fakeHome, { recursive: true, force: true });
 });
-

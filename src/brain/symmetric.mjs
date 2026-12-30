@@ -166,6 +166,7 @@ export function buildSymmetricEnvelope({
   results = [],
   arbiterResolution = null,
   synthesisCoverage = null,
+  dispositions = null,
   createdAt = new Date().toISOString(),
 }) {
   const inputPayload = {
@@ -213,6 +214,7 @@ export function buildSymmetricEnvelope({
     results,
     deviationMatrix,
     arbiterPolicy,
+    ...(dispositions ? { dispositions } : {}),
     ...(synthesisCoverage ? { synthesisCoverage } : {}),
   };
   const envelopeSha256 = sha256Hex(body);

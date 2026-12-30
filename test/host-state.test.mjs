@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -8,6 +8,7 @@ import {
   buildHostState,
   clearAdapterQuota,
   evaluateHostAlerts,
+  loadCachedHostState,
   refreshHostState,
   setAdapterQuota,
 } from '../src/brain/host-state.mjs';
@@ -295,6 +296,55 @@ test('evaluateHostAlerts filters stale quotas deterministically', () => {
     const alerts = evaluateHostAlerts(state, { severity: 'WARN' });
     assert.ok(alerts.every((a) => a.severity === 'WARN'));
     assert.ok(alerts.some((a) => a.code === 'QUOTA_STALE' && a.adapterId === 'codex'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadCachedHostState invalidates expired caches and caches whose inputs changed', () => {
+  const { home, gov } = makeFixtureHome();
+  try {
+    refreshHostState({ governorHome: gov });
+    const cached = loadCachedHostState({ governorHome: gov });
+    assert.ok(cached);
+    assert.equal(cached.schemaVersion, HOST_STATE_SCHEMA_VERSION);
+    assert.equal(
+      loadCachedHostState({ governorHome: gov, maxAgeMs: 1, nowMs: Date.now() + 5000 }),
+      null,
+      'a cache older than maxAgeMs must not be served',
+    );
+    const policyPath = join(gov, 'policy.json');
+    const future = new Date(Date.now() + 5000);
+    utimesSync(policyPath, future, future);
+    assert.equal(
+      loadCachedHostState({ governorHome: gov }),
+      null,
+      'a policy.json change after the cached snapshot must invalidate it',
+    );
+    refreshHostState({ governorHome: gov });
+    rmSync(join(gov, 'radar-state.json'));
+    assert.equal(
+      loadCachedHostState({ governorHome: gov }),
+      null,
+      'deleting an input after the cached snapshot must invalidate it',
+    );
+    refreshHostState({ governorHome: gov });
+    writeFileSync(join(gov, 'quotas.json'), JSON.stringify({ schemaVersion: 'host-quotas-v1', updatedAt: new Date().toISOString(), adapters: {} }), { mode: 0o600 });
+    assert.equal(
+      loadCachedHostState({ governorHome: gov }),
+      null,
+      'creating a previously absent input after the cached snapshot must invalidate it',
+    );
+    refreshHostState({ governorHome: gov });
+    const cachePath = join(gov, 'host-state.json');
+    const corruptCache = JSON.parse(readFileSync(cachePath, 'utf8'));
+    corruptCache.cacheInputs.healthPath = 'not-a-number';
+    writeFileSync(cachePath, JSON.stringify(corruptCache), { mode: 0o600 });
+    assert.equal(
+      loadCachedHostState({ governorHome: gov }),
+      null,
+      'a non-numeric recorded mtime must fail closed instead of producing NaN comparisons',
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
