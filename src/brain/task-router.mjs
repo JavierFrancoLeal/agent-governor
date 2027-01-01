@@ -9,7 +9,7 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from './symmetric.mjs';
 import { evaluateSynthesisCoverage } from './council-coverage.mjs';
-import { isAdapterEnabled, isDeepSeekOffPeakUtc } from './policy.mjs';
+import { adapterQuarantineState, isAdapterEnabled, isDeepSeekOffPeakUtc } from './policy.mjs';
 import { isCircuitOpen } from './health.mjs';
 
 export const TIER_ORDER = Object.freeze(['reflex', 'standard', 'frontier']);
@@ -434,6 +434,8 @@ export function buildRankedAdaptersSnapshot({
     const spec = policy?.adapters?.[id];
     if (!spec || (policy && !isAdapterEnabled(policy, id))) continue;
     const circuitOpen = Boolean(health && isCircuitOpen(health, id, nowMs));
+    const quarantine = health ? adapterQuarantineState(health, id, nowMs) : { quarantined: false, until: null };
+    const quarantined = Boolean(quarantine.quarantined);
     const quotaEntry = hostState?.quotas?.[id];
     const quotaPct = Number.isFinite(Number(quotaEntry?.remainingPct))
       ? Number(quotaEntry.remainingPct)
@@ -463,7 +465,7 @@ export function buildRankedAdaptersSnapshot({
     const maxTier = TIER_ORDER[maxRank] || 'reflex';
 
     const ct = String(spec.costTier || 'api-payg');
-    const priority = circuitOpen || quotaPct === 0
+    const priority = circuitOpen || quarantined || quotaPct === 0
       ? 99
       : ct === 'subscription'
         ? 1
@@ -479,6 +481,8 @@ export function buildRankedAdaptersSnapshot({
       costTier: ct,
       offPeak,
       circuitOpen,
+      quarantined,
+      quarantineUntil: quarantine.until || null,
       quotaPct,
       available,
       supportedTiers: Object.freeze(effectiveSupported),
@@ -486,6 +490,8 @@ export function buildRankedAdaptersSnapshot({
       priority,
       note: circuitOpen
         ? 'circuit-open'
+        : quarantined
+          ? 'quarantined'
         : quotaPct === 0
           ? 'quota-exhausted'
           : !available
@@ -566,6 +572,10 @@ export function selectTierMatchedQuorum({
     }
     if (adapter.circuitOpen) {
       excluded.push({ id: adapter.id, family: fam, reason: 'circuit-open' });
+      continue;
+    }
+    if (adapter.quarantined) {
+      excluded.push({ id: adapter.id, family: fam, reason: 'quarantined' });
       continue;
     }
     if (isQuotaExhaustedAdapter(adapter)) {

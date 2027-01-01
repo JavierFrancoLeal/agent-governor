@@ -10,6 +10,7 @@ import { parseStructuredCouncilOutput, verifySymmetricEnvelope } from '../brain/
 import { evaluateSynthesisCoverage } from '../brain/council-coverage.mjs';
 import { normalizeMinimaxReview } from '../brain/adapters.mjs';
 import { TIER_RANK } from '../brain/task-router.mjs';
+import { acquireDirLock, ensureReceiptKeyPair, signReceipt, verifyOverrideSignature, verifyReceiptSignature } from '../brain/receipt-integrity.mjs';
 
 // The family of the workstream is the family of the resolved executor, not a stale
 // primaryBrain default. Prefer an explicit role/executor family, then the adapter's
@@ -27,9 +28,13 @@ function resolveWriterFamily(policy) {
   ).trim().toLowerCase();
 }
 
-export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(os.homedir(), '.agent-governor', 'state'));
-export const RECEIPTS_DIR = path.resolve(process.env.AGENT_GOVERNOR_RECEIPTS_DIR || path.join(os.homedir(), '.agent-governor', 'receipts'));
-export const POLICY_PATH = path.join(os.homedir(), '.agent-governor', 'policy.json');
+const GOVERNOR_HOME = process.env.AGENT_GOVERNOR_HOME || path.join(os.homedir(), '.agent-governor');
+export const STATE_DIR = path.resolve(process.env.AGENT_GOVERNOR_STATE_DIR || path.join(GOVERNOR_HOME, 'state'));
+export const RECEIPTS_DIR = path.resolve(process.env.AGENT_GOVERNOR_RECEIPTS_DIR || path.join(GOVERNOR_HOME, 'receipts'));
+export const POLICY_PATH = path.join(GOVERNOR_HOME, 'policy.json');
+const AUDIT_VETO_TTL_MS = Math.max(60_000, Number(process.env.AGENT_GOVERNOR_VETO_TTL_MS) || 24 * 60 * 60_000);
+const RECEIPT_TTL_MS = Math.max(60_000, Number(process.env.AGENT_GOVERNOR_RECEIPT_TTL_MS) || 24 * 60 * 60_000);
+const MAX_PENDING_AUDIT_REQUESTS = 200;
 // A minimax vote only ever arrives as the explicit VERDICT line its adapter renders; review prose
 // that merely ends in PASS must never be read as a vote for that family.
 const EXPLICIT_POSITIVE_VERDICT_RE = /(?:^|\n)\s*(?:#{1,6}\s*|[-*+]\s*)?(?:\*{0,2})VERDICT:\s*(?:PASS|APPROVE|APPROVED|OK)\b/i;
@@ -73,6 +78,247 @@ function sameAuditedRoot(a, b) {
   } catch {
     return path.resolve(x) === path.resolve(y);
   }
+}
+
+function matchesVetoReceipt(r, veto, vetoDigest, state = null, { includeSuperseded = false, ignoreExpiry = false } = {}) {
+  if (!r || typeof r !== 'object' || !veto || typeof veto !== 'object') return false;
+  if (!ignoreExpiry && !isVetoActive(veto)) return false;
+  if (veto.superseded && !includeSuperseded) return false;
+  if (!sameAuditedRoot(r.workspace_id, veto.workspace_id)) return false;
+  if (String(r.evidence_digest || '') === String(vetoDigest || '')) return true;
+  // Structural prompt/council votes carry a digest derived from revision + prompt, but remain
+  // bound to the repository revision through auditObligation.workspace_revision.
+  const ob = state?.auditObligation;
+  if (ob && ob.source === 'prompt' && r.obligation_id && r.obligation_id === ob.obligation_id) {
+    const obRevision = String(ob.workspace_revision || '').trim();
+    if (!obRevision || obRevision === String(vetoDigest || '')) {
+      if (!ob.workspace_root || sameAuditedRoot(r.workspace_id, ob.workspace_root) || sameAuditedRoot(veto.workspace_id, ob.workspace_root)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isVetoActive(veto, now = Date.now()) {
+  if (!veto || typeof veto !== 'object') return false;
+  if (veto.expires_at) {
+    const exp = Date.parse(String(veto.expires_at));
+    if (Number.isFinite(exp) && exp <= now) return false;
+  }
+  return true;
+}
+
+function isStoredReceiptActive(receipt, now = Date.now()) {
+  const expires = Date.parse(String(receipt?.expires_at || ''));
+  if (Number.isFinite(expires)) return expires > now;
+  const finished = Date.parse(String(receipt?.finished_at || ''));
+  return Number.isFinite(finished) && finished + RECEIPT_TTL_MS > now;
+}
+
+function receiptStartedAfter(receipt, boundaryMs, barrierStep = null) {
+  const hasVetoStep =
+    barrierStep !== null &&
+    barrierStep !== undefined &&
+    Number.isFinite(Number(barrierStep));
+  const receiptStep = Number(receipt?.step_idx);
+  const vetoStep = hasVetoStep ? Number(barrierStep) : NaN;
+  if (
+    receipt?.step_idx !== undefined &&
+    receipt?.step_idx !== null &&
+    Number.isFinite(receiptStep)
+  ) {
+    if (hasVetoStep) return receiptStep > vetoStep;
+    const started = Date.parse(String(receipt?.requested_at || ''));
+    const stepFinished = Date.parse(String(receipt?.finished_at || ''));
+    if (!Number.isFinite(started)) return false;
+    return (
+      Number.isFinite(boundaryMs) &&
+      Number.isFinite(stepFinished) &&
+      started > boundaryMs &&
+      stepFinished > boundaryMs
+    );
+  }
+  const finished = Date.parse(String(receipt?.finished_at || ''));
+  const requestedRaw = String(receipt?.requested_at || '');
+  if (!requestedRaw) return false;
+  const requested = Date.parse(requestedRaw);
+  return (
+    Number.isFinite(boundaryMs) &&
+    Number.isFinite(requested) &&
+    Number.isFinite(finished) &&
+    requested > boundaryMs &&
+    finished > boundaryMs
+  );
+}
+
+function isAuthorizedVerifierReceipt(policy, adapter, family) {
+  const authorized = Array.isArray(policy?.verifiers) ? policy.verifiers : [];
+  if (authorized.length === 0) return false;
+  const adapterLower = String(adapter || '').trim().toLowerCase();
+  const familyLower = String(family || '').trim().toLowerCase();
+  return authorized.some((id) => {
+    const entry = String(id || '').trim().toLowerCase();
+    if (!entry) return false;
+    if (entry === adapterLower) return true;
+    const declaredFamily = String(policy?.families?.[id] || policy?.families?.[entry] || '')
+      .trim()
+      .toLowerCase();
+    return Boolean(familyLower && (entry === familyLower || declaredFamily === familyLower));
+  });
+}
+
+function revisionContinuityCovers(state, root, fromRevision, toRevision) {
+  const from = String(fromRevision || '');
+  const to = String(toRevision || '');
+  if (!from || !to) return false;
+  if (from === to) return true;
+  const list = Array.isArray(state?.revisionContinuity) ? state.revisionContinuity : [];
+  const queue = [from];
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (String(entry.from_revision || '') !== current) continue;
+      if (root && entry.workspace_id && !sameAuditedRoot(entry.workspace_id, root)) continue;
+      const next = String(entry.to_revision || '');
+      if (!next || seen.has(next)) continue;
+      if (next === to) return true;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return false;
+}
+
+export function consumeHumanOverride({ repoRoot = '', revision = '', actions = [], destination = undefined } = {}) {
+  const home = process.env.AGENT_GOVERNOR_HOME || path.join(os.homedir(), '.agent-governor');
+  const dir = path.join(home, 'overrides');
+  let expectedFingerprint = String(
+    process.env.AGENT_GOVERNOR_OVERRIDE_PUBLIC_KEY_SHA256 ||
+    process.env.AGENT_GOVERNOR_OVERRIDE_FINGERPRINT ||
+    ''
+  ).trim().toLowerCase();
+  if (!expectedFingerprint) {
+    try {
+      const gateConfig = JSON.parse(
+        fs.readFileSync(path.join(home, 'dsh-governance', 'gate-config.json'), 'utf8')
+      );
+      expectedFingerprint = String(gateConfig?.overridePublicKeySha256 || '').trim().toLowerCase();
+    } catch {}
+  }
+  if (!/^[0-9a-f]{64}$/.test(expectedFingerprint)) return null;
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')).sort();
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let record = null;
+    try {
+      record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== 'object') continue;
+    const action = String(record.action || '').toLowerCase();
+    if (!Array.isArray(actions) || !actions.includes(action)) continue;
+    if (!sameAuditedRoot(record.repo_root, repoRoot)) continue;
+    if (revision && record.revision && String(record.revision) !== String(revision)) continue;
+    if (destination !== undefined && String(record.destination || '').trim() !== String(destination || '').trim()) continue;
+    const exp = Date.parse(String(record.expires_at || ''));
+    if (!Number.isFinite(exp) || exp <= Date.now()) continue;
+    const verified = verifyOverrideSignature(record, { home, expectedFingerprint });
+    if (!verified.ok) continue;
+    try {
+      const consumedDir = path.join(dir, 'consumed');
+      fs.mkdirSync(consumedDir, { recursive: true, mode: 0o700 });
+      const archive = path.join(consumedDir, `${record.override_id || name.replace(/\.json$/, '')}.json`);
+      fs.linkSync(file, archive);
+      fs.unlinkSync(file);
+    } catch {
+      continue;
+    }
+    return record;
+  }
+  return null;
+}
+
+function pruneAuditReceipts(state, currentSnap) {
+  if (!state || !Array.isArray(state.auditReceipts)) return;
+  const ob = state.auditObligation;
+  const groups = new Map();
+  for (const r of state.auditReceipts) {
+    if (!r || typeof r !== 'object') continue;
+    let key;
+    try {
+      key = fs.realpathSync(String(r.workspace_id || '')) || path.resolve(String(r.workspace_id || ''));
+    } catch {
+      key = path.resolve(String(r.workspace_id || ''));
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const isProtected = (r) => {
+    if (ob) {
+      if (ob.obligation_id && r.obligation_id === ob.obligation_id) return true;
+      if (
+        (!ob.workspace_root || sameAuditedRoot(r.workspace_id, ob.workspace_root)) &&
+        (!ob.workspace_revision || r.evidence_digest === ob.workspace_revision || r.evidence_digest === ob.evidence_digest)
+      ) return true;
+    }
+    if (
+      currentSnap?.root &&
+      sameAuditedRoot(r.workspace_id, currentSnap.root) &&
+      (!currentSnap.rev ||
+        revisionContinuityCovers(state, currentSnap.root, r.evidence_digest, currentSnap.rev))
+    ) return true;
+    if (
+      state.lastProAuditRoot &&
+      sameAuditedRoot(r.workspace_id, state.lastProAuditRoot) &&
+      (!state.lastProAuditRevision || r.evidence_digest === state.lastProAuditRevision)
+    ) return true;
+    return false;
+  };
+  const keptGroups = [];
+  for (const [key, entries] of groups) {
+    const protectedEntries = entries.filter(isProtected);
+    const rest = entries.filter((r) => !protectedEntries.includes(r));
+    // Preserve the freshest protected vote per family/adapter/revision/tier so a burst of
+    // retries from one family never evicts another family's required quorum vote, and a fresh
+    // lower-tier receipt is never discarded just because an older higher-tier one exists.
+    const receiptFreshness = (r) => {
+      const exp = Date.parse(String(r.expires_at || ''));
+      if (Number.isFinite(exp)) return exp;
+      const fin = Date.parse(String(r.finished_at || ''));
+      return Number.isFinite(fin) ? fin + RECEIPT_TTL_MS : 0;
+    };
+    const protectedByFamily = new Map();
+    for (const r of protectedEntries) {
+      const famKey = `${String(r.evidence_digest || '')}|${String(r.adapter || '').toLowerCase()}|${String(r.family || '').toLowerCase()}|${String(r.obligation_id || '')}|${String(r.tier || '').toLowerCase()}`;
+      const existing = protectedByFamily.get(famKey);
+      if (!existing) {
+        protectedByFamily.set(famKey, r);
+        continue;
+      }
+      if (receiptFreshness(r) >= receiptFreshness(existing)) {
+        protectedByFamily.set(famKey, r);
+      }
+    }
+    const bounded = [
+      ...Array.from(protectedByFamily.values()).slice(-40),
+      ...rest.slice(-40),
+    ];
+    if (bounded.length > 0) keptGroups.push({ key, entries: bounded, protectedCount: protectedEntries.length });
+  }
+  if (keptGroups.length > 20) {
+    keptGroups.sort((a, b) => b.protectedCount - a.protectedCount);
+    keptGroups.length = 20;
+  }
+  state.auditReceipts = keptGroups.flatMap((g) => g.entries);
 }
 
 export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax']);
@@ -170,6 +416,8 @@ export function defaultState() {
     lastProMutationStep: 0,
     lastMutationSummary: '',
     lastMutationRoot: '',
+    lastMutationAt: '',
+    lastProMutationAt: '',
     roundCap: defaultRoundCap(),
     // Canonical provider-agnostic audit state (v3.1)
     lastSecondBrainStep: 0,
@@ -201,6 +449,10 @@ export function defaultState() {
     turnAmbiguousMutation: false,
     pendingAuditRequests: [],
     auditReceipts: [],
+    auditVetoes: [],
+    recentAuditIds: [],
+    revisionContinuity: [],
+    pendingCommitTrees: {},
     // Legacy DSH mirrors preserved for backward compatibility with existing tests & telemetry
     lastDshStep: 0,
     lastDshProStep: 0,
@@ -238,6 +490,12 @@ export function normalizeState(parsed) {
   const base = defaultState();
   if (!parsed || typeof parsed !== 'object') return base;
   const merged = { ...base, ...parsed };
+  if (!merged.lastMutationAt && Number(merged.lastMutationStep || 0) > 0) {
+    merged.lastMutationAt = '1970-01-01T00:00:01.000Z';
+  }
+  if (!merged.lastProMutationAt && Number(merged.lastProMutationStep || 0) > 0) {
+    merged.lastProMutationAt = merged.lastMutationAt || '1970-01-01T00:00:01.000Z';
+  }
   merged.metrics = { ...base.metrics, ...(parsed.metrics || {}) };
   merged.roundCap = { ...defaultRoundCap(), ...(parsed.roundCap && typeof parsed.roundCap === 'object' ? parsed.roundCap : {}) };
   const bp = parsed.byProvider && typeof parsed.byProvider === 'object' ? parsed.byProvider : {};
@@ -250,17 +508,49 @@ export function normalizeState(parsed) {
   merged.auditObligation = parsed.auditObligation && typeof parsed.auditObligation === 'object' && !Array.isArray(parsed.auditObligation)
     ? parsed.auditObligation
     : null;
+  merged.auditVetoes = Array.isArray(parsed.auditVetoes)
+    ? parsed.auditVetoes.filter(v => v && typeof v === 'object' && !Array.isArray(v) && isVetoActive(v))
+    : [];
   merged.turnMutatedFiles = Array.isArray(parsed.turnMutatedFiles)
     ? parsed.turnMutatedFiles.filter((f) => typeof f === 'string' && f.trim()).slice(-100)
     : [];
   merged.turnStratum0Passed = Boolean(parsed.turnStratum0Passed);
   merged.turnAmbiguousMutation = Boolean(parsed.turnAmbiguousMutation);
   merged.pendingAuditRequests = Array.isArray(parsed.pendingAuditRequests)
-    ? parsed.pendingAuditRequests.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string').slice(-40)
+    ? parsed.pendingAuditRequests.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string')
     : [];
   merged.auditReceipts = Array.isArray(parsed.auditReceipts)
-    ? parsed.auditReceipts.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string').slice(-40)
+    ? parsed.auditReceipts.filter(e => e && typeof e === 'object' && typeof e.audit_id === 'string')
     : [];
+  const expiredVetoIdsOnLoad = new Set(
+    Array.isArray(parsed.auditVetoes)
+      ? parsed.auditVetoes
+          .filter(v => v && typeof v === 'object' && !Array.isArray(v) && !isVetoActive(v))
+          .map(v => String(v.audit_id || ''))
+          .filter(Boolean)
+      : []
+  );
+  merged.recentAuditIds = Array.isArray(parsed.recentAuditIds)
+    ? parsed.recentAuditIds.filter(id => typeof id === 'string' && id.trim() && !expiredVetoIdsOnLoad.has(id)).slice(-200)
+    : [];
+  merged.revisionContinuity = Array.isArray(parsed.revisionContinuity)
+    ? parsed.revisionContinuity
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            typeof entry.from_revision === 'string' &&
+            typeof entry.to_revision === 'string' &&
+            entry.workspace_id
+        )
+        .slice(-200)
+    : [];
+  merged.pendingCommitTrees =
+    parsed.pendingCommitTrees &&
+    typeof parsed.pendingCommitTrees === 'object' &&
+    !Array.isArray(parsed.pendingCommitTrees)
+      ? parsed.pendingCommitTrees
+      : {};
   // Backfill legacy DSH-only state files into canonical provider-agnostic fields
   if (Number(merged.lastDshStep || 0) > Number(merged.byProvider.dsh.lastStep || 0)) {
     merged.byProvider.dsh.lastStep = Number(merged.lastDshStep || 0);
@@ -362,11 +652,20 @@ export function readActivePairConfig() {
 export function getEffectiveAuditView(state, cfg, target, since) {
   const strictProvider = cfg.strictProvider ? cfg.secondBrain : '';
   const writerFamily = resolveWriterFamily(cfg);
+  if (
+    target?.rev &&
+    Array.isArray(state?.auditVetoes) &&
+    state.auditVetoes.some(
+      (v) => isVetoActive(v) && !v.superseded && sameAuditedRoot(v.workspace_id, target.root) && String(v.evidence_digest || '') === String(target.rev)
+    )
+  ) {
+    return { strictProvider, lastAuditStep: 0, lastProAuditStep: 0, count: 0, satisfied: false };
+  }
   const verified = new Set();
   let pinned = !strictProvider;
   let lastAuditStep = 0;
   let lastProAuditStep = 0;
-  const writerFam = String(writerFamily || '').trim().toLowerCase();
+  const writerFamilyKey = String(writerFamily || '').trim().toLowerCase();
   for (const id of cfg.verifiers) {
     const vote = state.byProvider?.[id];
     if (!target || !vote) continue;
@@ -374,15 +673,38 @@ export function getEffectiveAuditView(state, cfg, target, since) {
     // decides its own family, so two envelopes that declare the same family can never satisfy a
     // two-family quorum. A vote that recorded no family falls back to the family of policy.
     const family = String(vote.family || cfg.families[id] || '').trim().toLowerCase();
-    if (!family || family === writerFam) continue;
+    if (!family || family === writerFamilyKey) continue;
     if (sameAuditedRoot(vote.lastRoot, target.root) && vote.lastFamily === family && (!strictProvider || id === strictProvider)) {
       lastAuditStep = Math.max(lastAuditStep, vote.lastStep || 0);
     }
-    if (!sameAuditedRoot(vote.lastProAuditRoot, target.root) || vote.lastProAuditRevision !== target.rev ||
+    if (!sameAuditedRoot(vote.lastProAuditRoot, target.root) ||
+        !revisionContinuityCovers(state, target.root, vote.lastProAuditRevision, target.rev) ||
         vote.family !== family || !(vote.lastProStep > since)) continue;
+    const voteExpiresMs = Date.parse(String(vote.lastProExpiresAt || ''));
+    if (!Number.isFinite(voteExpiresMs) || voteExpiresMs <= Date.now()) continue;
     verified.add(family);
     if (id === strictProvider) pinned = true;
     lastProAuditStep = Math.max(lastProAuditStep, vote.lastProStep);
+  }
+  if (target?.rev) {
+    for (const r of Array.isArray(state.auditReceipts) ? state.auditReceipts : []) {
+      if (!r || typeof r !== 'object') continue;
+      const verdict = String(r.verdict || '').trim().toUpperCase();
+      if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) continue;
+      if (!isStoredReceiptActive(r)) continue;
+      const fam = String(r.family || cfg.families?.[r.adapter] || '').trim().toLowerCase();
+      if (!fam || fam === writerFamilyKey) continue;
+      if (!isAuthorizedVerifierReceipt(cfg, String(r.adapter || '').trim(), fam)) continue;
+      if (
+        !sameAuditedRoot(r.workspace_id, target.root) ||
+        !revisionContinuityCovers(state, target.root, r.evidence_digest, target.rev)
+      ) continue;
+      if ((state.auditVetoes || []).some((v) => isVetoActive(v) && matchesVetoReceipt(r, v, v.evidence_digest, state))) continue;
+      const receiptTierRank = TIER_RANK[String(r.tier || '').trim().toLowerCase()];
+      if (receiptTierRank === undefined || receiptTierRank < TIER_RANK.standard) continue;
+      verified.add(fam);
+      if (strictProvider && String(r.adapter || '').toLowerCase() === strictProvider) pinned = true;
+    }
   }
   return { strictProvider, lastAuditStep, lastProAuditStep, count: verified.size,
     satisfied: pinned && verified.size >= cfg.minIndependentVerifiers };
@@ -393,34 +715,94 @@ function sleepSync(ms) {
   Atomics.wait(arr, 0, 0, ms);
 }
 
+function readLockOwner(lockDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(lockDir, 'owner.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) return false;
+  try {
+    process.kill(value, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 function acquireLock(lockDir, timeoutMs = 400) {
   const deadline = Date.now() + timeoutMs;
+  const token = randomUUID();
   while (Date.now() < deadline) {
     try {
       fs.mkdirSync(lockDir);
-      return true;
+      try {
+        fs.writeFileSync(
+          path.join(lockDir, 'owner.json'),
+          JSON.stringify({
+            pid: process.pid,
+            host: os.hostname(),
+            token,
+            startedAt: new Date().toISOString(),
+          }),
+          { mode: 0o600 }
+        );
+      } catch {}
+      return token;
     } catch (err) {
       if (err && err.code === 'EEXIST') {
-        try {
-          const st = fs.statSync(lockDir);
-          if (Date.now() - st.mtimeMs > 5000) {
-            fs.rmdirSync(lockDir);
+        const owner = readLockOwner(lockDir);
+        if (owner) {
+          const sameHost = !owner.host || owner.host === os.hostname();
+          if (sameHost && processAlive(owner.pid)) {
+            sleepSync(8);
             continue;
           }
-        } catch {
-          // Lock vanished between stat and rmdir
+          if (!sameHost) {
+            let age = 0;
+            try { age = Date.now() - fs.statSync(lockDir).mtimeMs; } catch {}
+            if (age < 30 * 60_000) {
+              sleepSync(8);
+              continue;
+            }
+          }
+          try {
+            const current = readLockOwner(lockDir);
+            if (current && current.token === owner.token) {
+              try { fs.rmSync(path.join(lockDir, 'owner.json'), { force: true }); } catch {}
+              fs.rmdirSync(lockDir);
+              continue;
+            }
+          } catch {}
+        } else {
+          let age = 0;
+          try { age = Date.now() - fs.statSync(lockDir).mtimeMs; } catch {}
+          if (age > 30_000) {
+            try {
+              fs.rmdirSync(lockDir);
+              continue;
+            } catch {}
+          }
         }
         sleepSync(8);
         continue;
       }
-      return false;
+      return null;
     }
   }
-  return false;
+  return null;
 }
 
-function releaseLock(lockDir) {
+function releaseLock(lockDir, token) {
   try {
+    const owner = readLockOwner(lockDir);
+    if (token && owner && owner.token && owner.token !== token) return;
+    try { fs.rmSync(path.join(lockDir, 'owner.json'), { force: true }); } catch {}
     fs.rmdirSync(lockDir);
   } catch {
     // ignore
@@ -445,21 +827,31 @@ export function updateStateLocked(convId, mutatorFn) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   const file = statePathFor(convId);
   const lockDir = `${file}.lock`;
-  const locked = acquireLock(lockDir, 1000);
-  if (!locked) {
+  const lockToken = acquireLock(lockDir, 1000);
+  if (!lockToken) {
     return { state: readStateStrict(convId).state, result: false, lockTimedOut: true };
   }
   try {
     let state = defaultState();
-    if (fs.existsSync(file)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (parsed && typeof parsed === 'object') {
-          state = normalizeState(parsed);
-        }
-      } catch {
-        // Reinitialize corrupt file on next locked write
+    let raw = null;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw new Error(`STATE_READ_FAILED: ${error?.message || error}`);
       }
+    }
+    if (raw !== null) {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(`STATE_CORRUPT: ${error?.message || error}`);
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('STATE_CORRUPT: state is not an object');
+      }
+      state = normalizeState(parsed);
     }
     const result = mutatorFn(state);
     if (result !== false) {
@@ -469,7 +861,7 @@ export function updateStateLocked(convId, mutatorFn) {
     }
     return { state, result };
   } finally {
-    if (locked) releaseLock(lockDir);
+    if (lockToken) releaseLock(lockDir, lockToken);
   }
 }
 
@@ -752,6 +1144,32 @@ export function clearPendingCouncilCoverage(state, envelopeSha256 = '') {
   return cleared;
 }
 
+
+function minimaxStructuredVerdict(output) {
+  const raw = String(output || '').trim();
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch { return ''; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+  if (parsed.output && typeof parsed.output === 'object' && !Array.isArray(parsed.output)) parsed = parsed.output;
+  if (parsed.type === 'review.result') {
+    const normalized = normalizeMinimaxReview(raw);
+    const matches = [...normalized.matchAll(/^VERDICT:\s*(PASS|REJECT|UNPARSED)\s*$/gm)];
+    return matches.length > 0 ? matches[matches.length - 1][1] : 'UNPARSED';
+  }
+  // Symmetric council requests the shared structured council schema. Accept only that exact
+  // structured shape (never prose): APPROVE is a vote, BLOCK a veto, CONCERN stays uncreditable.
+  const councilVerdict = typeof parsed.verdict === 'string' ? parsed.verdict.trim().toUpperCase() : '';
+  if (
+    ['APPROVE', 'CONCERN', 'BLOCK'].includes(councilVerdict) &&
+    Array.isArray(parsed.horizon_risks) &&
+    Array.isArray(parsed.claims) &&
+    Array.isArray(parsed.assumptions)
+  ) {
+    return councilVerdict === 'APPROVE' ? 'PASS' : councilVerdict === 'BLOCK' ? 'REJECT' : '';
+  }
+  return '';
+}
+
 export function evaluateCouncilOutput(councilMeta, output, policy) {
   let results;
   let verdictText = String(output || '').trim();
@@ -789,6 +1207,14 @@ export function evaluateCouncilOutput(councilMeta, output, policy) {
     return { ok: false, blocked: false, audits: [], reason: 'council-failed', synthesisCoverage, envelopeSha256 };
   }
   blocked ||= /\b(?:BLOCK|REJECT|FAIL|REQUEST_CHANGES)\b/i.test(verdictText);
+  if (!blocked && Array.isArray(results)) {
+    for (const r of results) {
+      if (r && r.adapter === 'minimax' && r.status === 'ok' && minimaxStructuredVerdict(r.output) === 'REJECT') {
+        blocked = true;
+        break;
+      }
+    }
+  }
   if (blocked) return { ok: true, blocked: true, audits: [], synthesisCoverage, envelopeSha256 };
   const requested = Array.isArray(councilMeta?.requestedMembers)
     ? councilMeta.requestedMembers
@@ -809,6 +1235,19 @@ export function evaluateCouncilOutput(councilMeta, output, policy) {
     const tier = proTierRe.test(requestedTier) && proTierRe.test(result.tier ?? requestedTier) &&
       !/reflex|flash/i.test(String(result.model || '')) ? 'pro' : 'reflex';
     const effectiveTier = councilMeta?.forceReflex ? 'reflex' : tier;
+    if (provider === 'minimax') {
+      const miniVerdict = minimaxStructuredVerdict(result.output);
+      if (!miniVerdict) {
+        audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', family: result.family, uncreditableReason: 'minimax-requires-review-result' });
+        continue;
+      }
+      if (miniVerdict === 'PASS') {
+        audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', family: result.family });
+      } else {
+        audits.push({ provider, tier: effectiveTier, rawTier, detail: 'council --symmetric', family: result.family, uncreditableReason: 'no-explicit-verdict' });
+      }
+      continue;
+    }
     if (!memberExplicitlyApproves(memberOut)) {
       // The member produced no approval the council itself recognises: it is neither a vote nor a
       // failure, and it stays visible in telemetry.
@@ -837,7 +1276,6 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     state.lastAuditDecision = decision;
     state.lastAuditDecisionReason = String(reason || '');
   };
-
   // The minimax family's verdict channel is the structured review.result its adapter renders. A direct
   // mcode exec review call reaches the ledger with its raw output, so the same normaliser decides here:
   // prose can neither become a vote nor a veto. A Core envelope keeps its own channel, because the
@@ -845,7 +1283,6 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   const rawOut = String(outputInfo?.text || '');
   const minimaxChannel =
     !audit.isBrainAudit &&
-    rawOut.trim() !== '' &&
     (/^(?:minimax|mcode)$/i.test(String(audit.provider || '')) ||
       String(policy?.families?.[audit.provider] || '').toLowerCase() === 'minimax');
   const trimmedOut = (minimaxChannel ? normalizeMinimaxReview(rawOut) : rawOut).trim();
@@ -873,6 +1310,17 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   const envelope = audit.isBrainAudit && parsedJsonAudit && typeof parsedJsonAudit === 'object' && !Array.isArray(parsedJsonAudit)
     ? parsedJsonAudit
     : null;
+  const auditFinishedRaw = ctx?.finishedAt || audit?.finished_at || envelope?.finished_at || '';
+  const auditFinishedMs = Date.parse(String(auditFinishedRaw || ''));
+  const auditFinishedAt = new Date(Number.isFinite(auditFinishedMs) ? auditFinishedMs : Date.now()).toISOString();
+  const auditRequestedRaw = ctx?.requestedAt || audit?.requested_at || envelope?.started_at || '';
+  const auditRequestedMs = Date.parse(String(auditRequestedRaw || ''));
+  const auditRequestedAt = Number.isFinite(auditRequestedMs)
+    ? new Date(auditRequestedMs).toISOString()
+    : '';
+  const auditExpiresAt = new Date(
+    (Number.isFinite(auditFinishedMs) ? auditFinishedMs : Date.now()) + RECEIPT_TTL_MS
+  ).toISOString();
   let malformed = false;
   if (envelope) {
     const ENVELOPE_FIELD_TYPES = {
@@ -884,11 +1332,17 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
       selfAudit: 'boolean',
       failover: 'boolean',
       failoverFrom: 'string',
+      failoverReason: 'array',
       family: 'string',
       tier: 'string',
       model: 'string',
       status: 'string',
       verdict: 'string',
+      finished_at: 'string',
+      receiptWritten: 'boolean',
+      receiptNonce: 'string',
+      receiptSignature: 'string',
+      promptOmitted: 'boolean',
       isolation: 'string',
       root: 'string',
       revision: 'string',
@@ -897,7 +1351,11 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     for (const [field, type] of Object.entries(ENVELOPE_FIELD_TYPES)) {
       if (!Object.hasOwn(envelope, field)) continue;
       const val = envelope[field];
-      const matchesType = type === 'object' ? (val !== null && typeof val === 'object' && !Array.isArray(val)) : (typeof val === type);
+      const matchesType = type === 'object'
+        ? (val !== null && typeof val === 'object' && !Array.isArray(val))
+        : type === 'array'
+          ? Array.isArray(val)
+          : (typeof val === type);
       if (matchesType) continue;
       state.metrics.unknownEnvelopeShapes = (state.metrics.unknownEnvelopeShapes || 0) + 1;
       state.lastUnknownEnvelopeShape = {
@@ -1079,7 +1537,8 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
   // A field verdict is the only verdict channel of a Core envelope: an empty audit text can never
   // turn a verdict the envelope declares into a transport failure.
   const verdictFieldDecides = verdictFieldAuthoritative && jsonVerdictKnown;
-  const hasExplicitEmptyOutput = !verdictFieldDecides && (
+  const unknownAuthoritativeVerdict = verdictFieldAuthoritative && !jsonVerdictKnown;
+  const hasExplicitEmptyOutput = !verdictFieldDecides && !unknownAuthoritativeVerdict && (
     (Boolean(outputInfo?.provided) && trimmedOut.length === 0) ||
     (parsedJsonAudit !== null && typeof parsedJsonAudit.audit === 'string' && parsedJsonAudit.audit.trim().length === 0));
 
@@ -1157,6 +1616,43 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
               return !sameCandidate && !samePromptOb;
             });
           }
+          // Persist the veto so delayed PASS results for the same revision can never restore quorum.
+          if (!Array.isArray(state.auditVetoes)) state.auditVetoes = [];
+          const stepVeto = {
+            workspace_id: String(snap.root || ''),
+            evidence_digest: String(snap.rev || ''),
+            audit_id: `blocking-${audit.provider || 'audit'}-${stepIdx}`,
+            adapter: String(audit.provider || ''),
+            family: String(effectiveFamily || '').toLowerCase(),
+            verdict: 'REJECT',
+            step_idx: stepIdx,
+            created_at: new Date().toISOString(),
+            finished_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + AUDIT_VETO_TTL_MS).toISOString(),
+          };
+          const existingStepVeto = state.auditVetoes.find(
+            (v) => sameAuditedRoot(v.workspace_id, stepVeto.workspace_id) && String(v.evidence_digest || '') === stepVeto.evidence_digest
+          );
+          const existingStep = existingStepVeto && Number.isFinite(Number(existingStepVeto.step_idx))
+            ? Number(existingStepVeto.step_idx)
+            : -1;
+          if (existingStep <= Number(stepIdx || 0)) {
+            state.auditVetoes = [
+              ...state.auditVetoes.filter(
+                (v) => !(sameAuditedRoot(v.workspace_id, stepVeto.workspace_id) && String(v.evidence_digest || '') === stepVeto.evidence_digest)
+              ),
+              stepVeto,
+            ];
+          }
+          if (Array.isArray(state.revisionContinuity)) {
+            state.revisionContinuity = state.revisionContinuity.filter((entry) => {
+              if (!entry || typeof entry !== 'object') return false;
+              if (!sameAuditedRoot(entry.workspace_id, snap.root)) return true;
+              const from = String(entry.from_revision || '');
+              const to = String(entry.to_revision || '');
+              return from !== String(snap.rev || '') && to !== String(snap.rev || '');
+            });
+          }
         } else {
           state.lastProAuditRevision = '';
           state.lastSecondBrainProStep = 0;
@@ -1191,6 +1687,83 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     });
     return;
   }
+  if (snap.rev && Array.isArray(state.auditVetoes)) {
+    const matchingVetoes = state.auditVetoes.filter(
+      (v) => isVetoActive(v) && sameAuditedRoot(v.workspace_id, snap.root) && String(v.evidence_digest || '') === String(snap.rev)
+    );
+    if (matchingVetoes.length > 0) {
+      // Delayed PASS results older than the veto step stay blocked; a fresh audit after the
+      // veto (higher step index) supersedes it and may restore quorum on the same revision.
+      const transcriptFinished = Date.parse(String(ctx?.finishedAt || audit?.finished_at || envelope?.finished_at || ''));
+      const transcriptStarted = Date.parse(
+        String(ctx?.requestedAt || audit?.requested_at || envelope?.started_at || '')
+      );
+      const superseded = matchingVetoes.filter((v) => {
+        const vetoFinished = Date.parse(String(v.finished_at || ''));
+        const barrierTs = Date.parse(String(v.barrier_finished_at || v.finished_at || ''));
+        const hasVetoTime = Number.isFinite(transcriptFinished) && Number.isFinite(vetoFinished);
+        const hasBarrierTime = Number.isFinite(transcriptFinished) && Number.isFinite(barrierTs);
+        if (v.superseded) {
+          if (Number.isFinite(Number(v.barrier_step))) {
+            if (Number.isFinite(transcriptStarted)) {
+              if (!Number.isFinite(barrierTs) || transcriptStarted <= barrierTs) return false;
+            }
+            if (hasBarrierTime) return transcriptFinished > barrierTs && stepIdx > Number(v.barrier_step);
+            return stepIdx > Number(v.barrier_step);
+          }
+          if (hasBarrierTime) {
+            return Number.isFinite(transcriptStarted)
+              ? transcriptStarted > barrierTs && transcriptFinished > barrierTs
+              : transcriptFinished > barrierTs;
+          }
+          const maxRecorded = Math.max(
+            Number(state.lastSecondBrainProStep || 0),
+            Number(state.lastProAuditStep || 0),
+            ...Object.values(state.byProvider || {}).map((p) => Number(p?.lastProStep || 0))
+          );
+          return stepIdx > maxRecorded && stepIdx > 0;
+        }
+        if (v.step_idx !== undefined && v.step_idx !== null && Number.isFinite(Number(v.step_idx))) {
+          const stepNewer = stepIdx > Number(v.step_idx);
+          if (Number.isFinite(transcriptStarted)) {
+            if (!Number.isFinite(vetoFinished) || transcriptStarted <= vetoFinished) return false;
+          }
+          if (hasVetoTime) return transcriptFinished > vetoFinished && stepNewer;
+          return stepNewer;
+        }
+        if (hasVetoTime) {
+          return Number.isFinite(transcriptStarted)
+            ? transcriptStarted > vetoFinished && transcriptFinished > vetoFinished
+            : transcriptFinished > vetoFinished;
+        }
+        const maxRecorded = Math.max(
+          Number(state.lastSecondBrainProStep || 0),
+          Number(state.lastProAuditStep || 0),
+          ...Object.values(state.byProvider || {}).map((p) => Number(p?.lastProStep || 0))
+        );
+        return stepIdx > maxRecorded && stepIdx > 0;
+      });
+      if (superseded.length > 0) {
+        for (const v of superseded) {
+          v.superseded = true;
+          if (v.step_idx !== undefined && v.step_idx !== null && Number.isFinite(Number(v.step_idx))) {
+            if (!Number.isFinite(Number(v.barrier_step))) v.barrier_step = Number(v.step_idx);
+          }
+          if (!v.barrier_finished_at) {
+            v.barrier_finished_at = String(v.finished_at || '');
+          }
+        }
+        if (Array.isArray(state.recentAuditIds)) {
+          const supersededIds = new Set(superseded.map((v) => String(v.audit_id || '')).filter(Boolean));
+          state.recentAuditIds = state.recentAuditIds.filter((id) => !supersededIds.has(id));
+        }
+      }
+      if (matchingVetoes.some((v) => !superseded.includes(v))) {
+        noteDecision('ignored', 'vetoed-revision');
+        return;
+      }
+    }
+  }
   recordAuditRound(state, { verdict: 'vote', revision: snap?.rev || '' });
   noteDecision('vote', '');
   // Pillar A+D bridge: record a digest-bound receipt when a verified cross-family vote is credited
@@ -1199,6 +1772,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     if (!Array.isArray(state.auditReceipts)) state.auditReceipts = [];
     const envTierRaw = typeof envelope?.tier === 'string' ? envelope.tier.trim().toLowerCase().replace(/^auto:/, '') : '';
     const rawAuditTier = typeof audit.rawTier === 'string' ? audit.rawTier.trim().toLowerCase().replace(/^auto:/, '') : '';
+    const rawAuditStratum = typeof audit.stratum === 'string' ? audit.stratum.trim().toLowerCase().replace(/^auto:/, '') : '';
     // F05 (I16): If effective classification downgraded this audit to reflex (e.g. flash model), never elevate receipt to frontier.
     const receiptTier =
       audit.tier === 'reflex'
@@ -1207,7 +1781,9 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
           ? envTierRaw
           : rawAuditTier === 'frontier' || rawAuditTier === 'standard' || rawAuditTier === 'reflex'
             ? rawAuditTier
-            : (audit.tier === 'pro' ? 'frontier' : 'reflex');
+            : rawAuditStratum === 'frontier' || rawAuditStratum === 'standard' || rawAuditStratum === 'reflex'
+              ? rawAuditStratum
+              : (audit.tier === 'pro' ? 'frontier' : 'reflex');
     const activeOb = state.auditObligation;
     // F01/F05 (I5/I11/I17): Only bind to a prompt obligation when BOTH workspace_root AND workspace_revision match.
     const matchesPromptRoot = Boolean(
@@ -1228,11 +1804,14 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
       adapter: audit.provider,
       family: effectiveFamily,
       verdict: 'PASS',
-      finished_at: new Date().toISOString(),
+      step_idx: stepIdx,
+      requested_at: auditRequestedAt,
+      finished_at: auditFinishedAt,
+      expires_at: auditExpiresAt,
     };
     const prevIdx = state.auditReceipts.findIndex((r) => r && r.audit_id === syntheticId);
     if (prevIdx >= 0) state.auditReceipts[prevIdx] = voteReceipt;
-    else state.auditReceipts = [...state.auditReceipts, voteReceipt].slice(-40);
+    else state.auditReceipts = [...state.auditReceipts, voteReceipt];
   }
   pState.failedCount = 0;
   state.secondBrainFailedCount = 0;
@@ -1303,6 +1882,7 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
       pState.lastProAuditRoot = snap.root;
       pState.lastProAuditRevision = snap.rev;
       pState.lastProStep = stepIdx;
+      pState.lastProExpiresAt = auditExpiresAt;
     }
     if (stepIdx >= Number(state.lastSecondBrainProStep || 0)) {
       state.lastSecondBrainProStep = stepIdx;
@@ -1492,6 +2072,7 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
         }
         applyAuditOutcome(state, policy, { provider: 'council', tier: 'pro' }, outInfo, {
           hasError: true, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
+          requestedAt: String(entry.createdAt || ''),
         });
       } else {
         const evaluated = evaluateCouncilOutput(entry.audit.councilMeta, res.outputText, policy);
@@ -1502,6 +2083,7 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
         if (evaluated.blocked) {
           applyAuditOutcome(state, policy, { ...councilAudit, blocked: true }, outInfo, {
             hasError: false, stepIdx, snap, prevProMut, prevProAudit, origin: entry.auditOrigin,
+            requestedAt: String(entry.createdAt || ''),
           });
         } else if (!evaluated.ok) {
           // An unusable council envelope must stay visible: it is neither a vote nor a failure.
@@ -1528,6 +2110,7 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
               prevProMut,
               prevProAudit,
               origin: entry.auditOrigin,
+              requestedAt: String(entry.createdAt || ''),
               denyPositiveCredit: Boolean(entry.denyPositiveCredit),
               denyPositiveCreditReason: String(entry.denyPositiveCreditReason || ''),
             });
@@ -1552,6 +2135,7 @@ export function reconcilePendingBackgroundAudits(convId, state, policy) {
       prevProMut,
       prevProAudit,
       origin: entry.auditOrigin,
+      requestedAt: String(entry.createdAt || ''),
       denyPositiveCredit: Boolean(entry.denyPositiveCredit),
       denyPositiveCreditReason: String(entry.denyPositiveCreditReason || ''),
     });
@@ -1624,12 +2208,72 @@ export function persistAuditRequest(state, {
       }
       return existing;
     }
-    state.pendingAuditRequests = [...state.pendingAuditRequests, req].slice(-40);
   }
   if (receiptDir) {
-    // F03 (I5/I10): Remove any stale receipt file for this audit_id before launching a new request.
-    try { fs.unlinkSync(path.join(receiptDir, `${safeId}.receipt.json`)); } catch {}
-    writeJsonAtomic(path.join(receiptDir, `${safeId}.request.json`), req);
+    fs.mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+    const release = acquireDirLock(path.join(receiptDir, '.receipt-write.lock'), { label: 'RECEIPT_WRITE_LOCK' });
+    try {
+      // Never remove or shadow a receipt/request that belongs to a different
+      // revision/workspace/auditor: audit_id reuse must not erase another pending vote.
+      const existingReceiptPath = path.join(receiptDir, `${safeId}.receipt.json`);
+      if (fs.existsSync(existingReceiptPath)) {
+        try {
+          const prev = JSON.parse(fs.readFileSync(existingReceiptPath, 'utf8'));
+          const sameReceipt =
+            prev &&
+            typeof prev === 'object' &&
+            sameAuditedRoot(prev.workspace_id, req.workspace_id) &&
+            String(prev.evidence_digest || '') === req.evidence_digest &&
+            String(prev.adapter || '').trim() === req.adapter &&
+            String(prev.family || '').trim().toLowerCase() === req.family;
+          if (!sameReceipt) {
+            return { ...req, refused: true, reason: 'audit-id-collision' };
+          }
+        } catch {
+          return { ...req, refused: true, reason: 'audit-id-collision' };
+        }
+      }
+      const existingRequestPath = path.join(receiptDir, `${safeId}.request.json`);
+      if (fs.existsSync(existingRequestPath)) {
+        try {
+          const prevReq = JSON.parse(fs.readFileSync(existingRequestPath, 'utf8'));
+          const sameRequest =
+            prevReq &&
+            typeof prevReq === 'object' &&
+            sameAuditedRoot(prevReq.workspace_id, req.workspace_id) &&
+            String(prevReq.evidence_digest || '') === req.evidence_digest &&
+            String(prevReq.adapter || '').trim() === req.adapter &&
+            String(prevReq.family || '').trim().toLowerCase() === req.family &&
+            String(prevReq.tier || '').trim().toLowerCase() === req.tier;
+          if (!sameRequest) {
+            return { ...req, refused: true, reason: 'audit-id-collision' };
+          }
+        } catch {
+          return { ...req, refused: true, reason: 'audit-id-collision' };
+        }
+      }
+      if (
+        state &&
+        typeof state === 'object' &&
+        Array.isArray(state.pendingAuditRequests) &&
+        state.pendingAuditRequests.length >= MAX_PENDING_AUDIT_REQUESTS
+      ) {
+        return { ...req, refused: true, reason: 'pending-audit-limit' };
+      }
+      if (state && typeof state === 'object') {
+        state.pendingAuditRequests = [...state.pendingAuditRequests, req];
+      }
+      writeJsonAtomic(existingRequestPath, req);
+      return req;
+    } finally {
+      release();
+    }
+  }
+  if (state && typeof state === 'object') {
+    if (Array.isArray(state.pendingAuditRequests) && state.pendingAuditRequests.length >= MAX_PENDING_AUDIT_REQUESTS) {
+      return { ...req, refused: true, reason: 'pending-audit-limit' };
+    }
+    state.pendingAuditRequests = [...state.pendingAuditRequests, req];
   }
   return req;
 }
@@ -1637,11 +2281,14 @@ export function persistAuditRequest(state, {
 /**
  * Pillar D: Write an atomic digest-bound receipt upon audit completion.
  */
-export function writeAtomicAuditReceipt(receipt, { receiptDir = RECEIPTS_DIR } = {}) {
+export function writeAtomicAuditReceipt(receipt, { receiptDir = RECEIPTS_DIR, home = '' } = {}) {
   if (!receipt || typeof receipt !== 'object') {
     throw new Error('Receipt must be an object');
   }
   const safeId = sanitizeAuditId(receipt.audit_id);
+  const rawFinishedAt = String(receipt.finished_at || new Date().toISOString());
+  const parsedFinishedAt = Date.parse(rawFinishedAt);
+  const finishedMs = Number.isFinite(parsedFinishedAt) ? parsedFinishedAt : Date.now();
   const normalized = {
     audit_id: safeId,
     workspace_id: String(receipt.workspace_id || '').trim(),
@@ -1650,14 +2297,206 @@ export function writeAtomicAuditReceipt(receipt, { receiptDir = RECEIPTS_DIR } =
     adapter: String(receipt.adapter || '').trim(),
     family: String(receipt.family || '').trim().toLowerCase(),
     verdict: String(receipt.verdict || '').trim().toUpperCase(),
-    finished_at: String(receipt.finished_at || new Date().toISOString()),
+    finished_at: Number.isFinite(parsedFinishedAt) ? rawFinishedAt : new Date(finishedMs).toISOString(),
+    nonce: randomUUID(),
+    expires_at: new Date(
+      finishedMs + Math.max(60_000, Number(process.env.AGENT_GOVERNOR_RECEIPT_TTL_MS) || 24 * 60 * 60_000)
+    ).toISOString(),
   };
   if (!normalized.workspace_id || !normalized.evidence_digest || !normalized.adapter || !normalized.family || !normalized.verdict) {
     throw new Error('Receipt missing required fields (workspace_id, evidence_digest, adapter, family, verdict)');
   }
+  // Sign the exact normalized body. The DSH governance plugin verifies this
+  // against its pinned public-key fingerprint before crediting a vote.
+  // An isolated receiptDir must not silently create or use a signing key outside an explicit
+  // trust root: custom receipt directories require an explicit home. Default writes keep
+  // resolving the configured governor home.
+  if (receiptDir !== RECEIPTS_DIR && !home) {
+    throw new Error('RECEIPT_TRUST_HOME_REQUIRED: a custom receiptDir requires an explicit home');
+  }
+  const keyHome = home || GOVERNOR_HOME;
+  ensureReceiptKeyPair(keyHome);
+  const signed = signReceipt(normalized, { home: keyHome });
   const receiptPath = path.join(receiptDir, `${safeId}.receipt.json`);
-  writeJsonAtomic(receiptPath, normalized);
-  return { receiptPath, receipt: normalized };
+  const ledgerPath = path.join(receiptDir, 'ledger.jsonl');
+  fs.mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+  const lockDir = path.join(receiptDir, '.receipt-write.lock');
+  const releaseReceiptLock = acquireDirLock(lockDir, { label: 'RECEIPT_WRITE_LOCK', timeoutMs: 5000 });
+  try {
+    const requestPath = path.join(receiptDir, `${safeId}.request.json`);
+    let requestRecordForStale = null;
+    if (fs.existsSync(requestPath)) {
+      try { requestRecordForStale = JSON.parse(fs.readFileSync(requestPath, 'utf8')); } catch {}
+    }
+    const hadPrevious = fs.existsSync(receiptPath);
+    if (hadPrevious) {
+      let previousReceipt = null;
+      try {
+        previousReceipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+      } catch (error) {
+        throw new Error(`RECEIPT_PREVIOUS_UNREADABLE: ${error?.message || error}`);
+      }
+      const blockingPattern = /^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES)$/;
+      const previousFamily = String(previousReceipt?.family || '').toLowerCase();
+      const sameRevision =
+        previousReceipt &&
+        typeof previousReceipt === 'object' &&
+        sameAuditedRoot(previousReceipt.workspace_id, normalized.workspace_id) &&
+        String(previousReceipt.evidence_digest || '') === normalized.evidence_digest;
+      const sameActor =
+        String(previousReceipt?.adapter || '') === normalized.adapter &&
+        previousFamily === normalized.family;
+      const reqMs = Date.parse(String(requestRecordForStale?.requested_at || ''));
+      const prevMs = Date.parse(String(previousReceipt?.finished_at ?? ''));
+      const stalePreviousReceipt = Number.isFinite(reqMs) && Number.isFinite(prevMs) && prevMs < reqMs;
+      if (!stalePreviousReceipt && (!sameRevision || (!sameActor && !blockingPattern.test(normalized.verdict)))) {
+        // Never let a receipt for another revision/workspace/auditor overwrite a pending vote.
+        // A blocking veto for the same revision always wins fail-closed, even across failover.
+        throw new Error('RECEIPT_ID_CONFLICT: audit_id already belongs to a different audit revision or auditor');
+      }
+      const positiveVerdicts = new Set(['PASS', 'APPROVE', 'APPROVED', 'OK']);
+      const blockingVerdicts = new Set(['REJECT', 'REJECTED', 'BLOCK', 'BLOCKED', 'FAIL', 'FAILED', 'REQUEST_CHANGES']);
+      const previousVerdict = String(previousReceipt.verdict || '').trim().toUpperCase();
+      // A signed blocking veto must never be overwritten by a non-blocking verdict, even when the
+      // previous receipt predates a retry request and has not been reconciled yet.
+      if (blockingVerdicts.has(previousVerdict) && !blockingVerdicts.has(normalized.verdict)) {
+        throw new Error('RECEIPT_VERDICT_DOWNGRADE: refusing to replace a blocking veto receipt with a non-blocking verdict');
+      }
+      if (blockingPattern.test(previousVerdict) && blockingPattern.test(normalized.verdict)) {
+        const previousBlockMs = Date.parse(String(previousReceipt.finished_at || ''));
+        if (Number.isFinite(previousBlockMs) && finishedMs < previousBlockMs) {
+          throw new Error('RECEIPT_STALE_BLOCK: refusing to replace a newer blocking receipt with an older one');
+        }
+      }
+      if (!stalePreviousReceipt) {
+        if (
+          positiveVerdicts.has(previousVerdict) &&
+          !positiveVerdicts.has(normalized.verdict) &&
+          !blockingVerdicts.has(normalized.verdict)
+        ) {
+          // A later inconclusive/unparsed retry must never overwrite a positive receipt.
+          throw new Error('RECEIPT_VERDICT_DOWNGRADE: refusing to replace a positive receipt with an inconclusive verdict');
+        }
+        if (positiveVerdicts.has(previousVerdict) && positiveVerdicts.has(normalized.verdict)) {
+          const previousRank = TIER_RANK[String(previousReceipt.tier || '').trim().toLowerCase()];
+          const nextRank = TIER_RANK[String(normalized.tier || '').trim().toLowerCase()];
+          if (Number.isFinite(previousRank) && (!Number.isFinite(nextRank) || nextRank < previousRank)) {
+            throw new Error('RECEIPT_TIER_DOWNGRADE: refusing to replace a positive receipt with a lower tier');
+          }
+        }
+      }
+    }
+    // A persisted request binds this audit_id to its workspace/revision even before any
+    // receipt exists; a receipt for another revision may not claim it first.
+    if (fs.existsSync(requestPath)) {
+      let requestRecord = requestRecordForStale;
+      if (!requestRecord) {
+        try {
+          requestRecord = JSON.parse(fs.readFileSync(requestPath, 'utf8'));
+        } catch {
+          throw new Error('RECEIPT_REQUEST_UNREADABLE: persisted audit request is unreadable');
+        }
+      }
+      if (
+        !requestRecord ||
+        typeof requestRecord !== 'object' ||
+        !sameAuditedRoot(requestRecord.workspace_id, normalized.workspace_id) ||
+        String(requestRecord.evidence_digest || '') !== normalized.evidence_digest
+      ) {
+        throw new Error('RECEIPT_REQUEST_CONFLICT: audit_id is bound to a different pending request');
+      }
+    }
+    // Keep the previous receipt recoverable without allocating new file data: a hardlink (or copy
+    // fallback) survives ENOSPC on the subsequent write, so restoring it is a rename, never a write.
+    let backupPath = null;
+    if (hadPrevious) {
+      backupPath = path.join(receiptDir, `.${safeId}.receipt.backup.${process.pid}.${randomUUID()}`);
+      try {
+        try {
+          fs.linkSync(receiptPath, backupPath);
+        } catch {
+          fs.copyFileSync(receiptPath, backupPath);
+          fs.chmodSync(backupPath, 0o600);
+        }
+      } catch (error) {
+        throw new Error(`RECEIPT_BACKUP_FAILED: ${error?.message || error}`);
+      }
+    }
+    const cleanupBackup = () => {
+      if (backupPath) {
+        try { fs.unlinkSync(backupPath); } catch {}
+      }
+    };
+    // Snapshot the existing ledger too so a failed receipt publish can restore it without
+    // allocating new file data.
+    const hadLedger = fs.existsSync(ledgerPath);
+    let ledgerBackupPath = null;
+    if (hadLedger) {
+      ledgerBackupPath = path.join(receiptDir, `.ledger.jsonl.backup.${process.pid}.${randomUUID()}`);
+      try {
+        try {
+          fs.linkSync(ledgerPath, ledgerBackupPath);
+        } catch {
+          fs.copyFileSync(ledgerPath, ledgerBackupPath);
+          fs.chmodSync(ledgerBackupPath, 0o600);
+        }
+      } catch (error) {
+        cleanupBackup();
+        throw new Error(`LEDGER_BACKUP_FAILED: ${error?.message || error}`);
+      }
+    }
+    const cleanupLedgerBackup = () => {
+      if (ledgerBackupPath) {
+        try { fs.unlinkSync(ledgerBackupPath); } catch {}
+      }
+    };
+    // Prepare the complete next ledger BEFORE replacing the receipt, so most failures (including
+    // ENOSPC while writing the temp ledger) leave both the receipt and the ledger untouched.
+    const ledgerTmp = path.join(receiptDir, `.ledger.jsonl.tmp.${process.pid}.${randomUUID()}`);
+    try {
+      const existing = fs.existsSync(ledgerPath) ? fs.readFileSync(ledgerPath) : Buffer.alloc(0);
+      fs.writeFileSync(
+        ledgerTmp,
+        Buffer.concat([existing, Buffer.from(JSON.stringify(signed) + '\n')]),
+        { mode: 0o600, flag: 'wx' }
+      );
+    } catch (error) {
+      try { fs.unlinkSync(ledgerTmp); } catch {}
+      cleanupLedgerBackup();
+      cleanupBackup();
+      throw error;
+    }
+    // Publish the ledger entry first and the receipt last: reconcileAuditReceipts only credits
+    // receipt files, so a concurrent reconciler can never credit a receipt whose ledger write
+    // later rolls back. If the receipt write fails, restore the ledger from its backup.
+    try {
+      fs.renameSync(ledgerTmp, ledgerPath);
+    } catch (error) {
+      try { fs.unlinkSync(ledgerTmp); } catch {}
+      cleanupLedgerBackup();
+      cleanupBackup();
+      throw error;
+    }
+    try {
+      writeJsonAtomic(receiptPath, signed);
+    } catch (error) {
+      let restored = !hadLedger;
+      if (hadLedger) {
+        // Restore by rename only (no new data allocation). If that fails, leave the backup in place.
+        try { fs.renameSync(ledgerBackupPath, ledgerPath); restored = true; } catch {}
+      } else {
+        try { fs.unlinkSync(ledgerPath); restored = true; } catch {}
+      }
+      if (restored) cleanupLedgerBackup();
+      cleanupBackup();
+      throw error;
+    }
+    cleanupLedgerBackup();
+    cleanupBackup();
+    return { receiptPath, receipt: signed };
+  } finally {
+    releaseReceiptLock();
+  }
 }
 
 /**
@@ -1666,15 +2505,211 @@ export function writeAtomicAuditReceipt(receipt, { receiptDir = RECEIPTS_DIR } =
  * - Any 1-byte workspace change after snapshot invalidates the receipt (`toctou-digest-mismatch`).
  * - Workspace mismatch, corrupt JSON, or non-positive verdicts fail closed.
  */
-export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir = RECEIPTS_DIR } = {}) {
+export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir = RECEIPTS_DIR, home = '' } = {}) {
   const credited = [];
   const rejected = [];
   const stillPending = [];
-  if (!state || typeof state !== 'object' || !Array.isArray(state.pendingAuditRequests) || state.pendingAuditRequests.length === 0) {
+  if (!state || typeof state !== 'object') {
     return { credited, rejected, pending: stillPending };
   }
   if (!Array.isArray(state.auditReceipts)) state.auditReceipts = [];
+  if (!Array.isArray(state.auditVetoes)) state.auditVetoes = [];
+  if (!Array.isArray(state.pendingAuditRequests)) state.pendingAuditRequests = [];
+  {
+    const expiredIds = new Set(
+      state.auditVetoes.filter((v) => !isVetoActive(v)).map((v) => String(v.audit_id || '')).filter(Boolean)
+    );
+    state.auditVetoes = state.auditVetoes.filter((v) => isVetoActive(v));
+    if (expiredIds.size > 0 && Array.isArray(state.recentAuditIds)) {
+      state.recentAuditIds = state.recentAuditIds.filter((id) => !expiredIds.has(id));
+    }
+  }
+  // Persisted vetoes survive across reconciliation calls: prune any vote for a vetoed revision
+  // even when there are no pending requests left, and before early-returning.
+  state.auditReceipts = state.auditReceipts.filter(
+    (r) => !state.auditVetoes.some((v) => matchesVetoReceipt(r, v, v.evidence_digest, state))
+  );
   const writerFamily = resolveWriterFamily(policy);
+  const vetoScopes = [];
+  const applyVeto = (receipt, vetoDigest) => {
+    const vetoEntry = {
+      workspace_id: String(receipt.workspace_id || ''),
+      evidence_digest: String(vetoDigest || ''),
+      audit_id: String(receipt.audit_id || ''),
+      adapter: String(receipt.adapter || ''),
+      family: String(receipt.family || '').toLowerCase(),
+      verdict: String(receipt.verdict || '').toUpperCase(),
+      created_at: new Date().toISOString(),
+      finished_at: String(receipt.finished_at || ''),
+      expires_at: new Date(Date.now() + AUDIT_VETO_TTL_MS).toISOString(),
+    };
+    const matchingExistingVetoes = state.auditVetoes.filter(
+      (v) => sameAuditedRoot(v.workspace_id, vetoEntry.workspace_id) && String(v.evidence_digest || '') === vetoEntry.evidence_digest
+    );
+    const maxExistingStep = matchingExistingVetoes.reduce(
+      (max, v) => (Number.isFinite(Number(v.step_idx)) ? Math.max(max, Number(v.step_idx)) : max),
+      -1
+    );
+    if (maxExistingStep >= 0) vetoEntry.step_idx = maxExistingStep;
+    if (matchingExistingVetoes.length > 0 && Array.isArray(state.recentAuditIds)) {
+      const replacedIds = new Set(matchingExistingVetoes.map((v) => String(v.audit_id || '')).filter(Boolean));
+      state.recentAuditIds = state.recentAuditIds.filter((id) => !replacedIds.has(id));
+    }
+    // Keep the newest veto timestamp for the same workspace/revision: an older receipt arriving
+    // later must not weaken the supersession threshold established by a newer rejection.
+    const newestExisting = matchingExistingVetoes.reduce((best, v) => {
+      const ts = Date.parse(String(v.finished_at || ''));
+      if (!best) return v;
+      const bestTs = Date.parse(String(best.finished_at || ''));
+      if (!Number.isFinite(bestTs)) return Number.isFinite(ts) ? v : best;
+      return Number.isFinite(ts) && ts > bestTs ? v : best;
+    }, null);
+    const existingFinishedMs = newestExisting
+      ? Date.parse(String(newestExisting.finished_at || ''))
+      : Number.NEGATIVE_INFINITY;
+    const incomingFinishedMs = Date.parse(String(vetoEntry.finished_at || ''));
+    if (
+      newestExisting &&
+      Number.isFinite(existingFinishedMs) &&
+      (!Number.isFinite(incomingFinishedMs) || existingFinishedMs >= incomingFinishedMs)
+    ) {
+      vetoEntry.finished_at = new Date(existingFinishedMs).toISOString();
+      if (newestExisting.expires_at) vetoEntry.expires_at = String(newestExisting.expires_at);
+      if (newestExisting.created_at) vetoEntry.created_at = String(newestExisting.created_at);
+    }
+    const vetoFinishedMs = Date.parse(String(vetoEntry.finished_at || ''));
+    const newerPasses = state.auditReceipts.filter(
+      (r) =>
+        r &&
+        matchesVetoReceipt(r, receipt, vetoDigest, state, { ignoreExpiry: true }) &&
+        /^(?:PASS|APPROVE|APPROVED|OK)$/.test(String(r.verdict || '').trim().toUpperCase()) &&
+        isStoredReceiptActive(r) &&
+        receiptStartedAfter(r, vetoFinishedMs, vetoEntry.step_idx)
+    );
+    if (newerPasses.length > 0) {
+      vetoEntry.superseded = true;
+      if (Number.isFinite(Number(vetoEntry.step_idx))) {
+        vetoEntry.barrier_step = Number(vetoEntry.step_idx);
+      }
+      vetoEntry.barrier_finished_at = String(vetoEntry.finished_at || '');
+    }
+    state.auditVetoes = [
+      ...state.auditVetoes.filter(
+        (v) => !(sameAuditedRoot(v.workspace_id, vetoEntry.workspace_id) && String(v.evidence_digest || '') === vetoEntry.evidence_digest)
+      ),
+      vetoEntry,
+    ];
+    state.auditReceipts = state.auditReceipts.filter((r) => {
+      const matched = matchesVetoReceipt(r, receipt, vetoDigest, state, { ignoreExpiry: true });
+      // F02 (I11): Also invalidate prompt-obligation receipts bound to this workspace_revision on async veto.
+      const samePromptOb =
+        state.auditObligation?.source === 'prompt' &&
+        (!state.auditObligation.workspace_root || sameAuditedRoot(state.auditObligation.workspace_root, receipt.workspace_id)) &&
+        (!state.auditObligation.workspace_revision || state.auditObligation.workspace_revision === vetoDigest) &&
+        r &&
+        r.obligation_id &&
+        r.obligation_id === state.auditObligation.obligation_id;
+      if (!matched && !samePromptOb) return true;
+      return receiptStartedAfter(r, vetoFinishedMs, vetoEntry.step_idx);
+    });
+    if (Array.isArray(state.revisionContinuity)) {
+      state.revisionContinuity = state.revisionContinuity.filter((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        if (!sameAuditedRoot(entry.workspace_id, vetoEntry.workspace_id)) return true;
+        const from = String(entry.from_revision || '');
+        const to = String(entry.to_revision || '');
+        if (to === String(vetoDigest || '')) return false;
+        if (!vetoEntry.superseded && from === String(vetoDigest || '')) return false;
+        return true;
+      });
+    }
+    // A reconciled veto must also revoke the transcript-channel votes bound to that revision,
+    // otherwise their byProvider steps keep counting in getEffectiveAuditView.
+    for (const ps of Object.values(state.byProvider || {})) {
+      if (!ps || typeof ps !== 'object') continue;
+      if (sameAuditedRoot(ps.lastProAuditRoot, receipt.workspace_id) && ps.lastProAuditRevision === vetoDigest) {
+        ps.lastProStep = 0;
+      }
+      if (sameAuditedRoot(ps.lastRoot, receipt.workspace_id) && (!ps.lastRevision || ps.lastRevision === vetoDigest)) {
+        ps.lastStep = 0;
+      }
+    }
+    if (
+      sameAuditedRoot(state.byProvider?.dsh?.lastProAuditRoot, receipt.workspace_id) &&
+      state.byProvider?.dsh?.lastProAuditRevision === vetoDigest
+    ) {
+      state.lastDshProStep = 0;
+    }
+    if (
+      sameAuditedRoot(state.byProvider?.dsh?.lastRoot, receipt.workspace_id) &&
+      (!state.byProvider?.dsh?.lastRevision || state.byProvider.dsh.lastRevision === vetoDigest)
+    ) {
+      state.lastDshStep = 0;
+    }
+    if (sameAuditedRoot(state.lastProAuditRoot, receipt.workspace_id) && state.lastProAuditRevision === vetoDigest) {
+      state.lastProAuditRevision = '';
+    }
+    // F04 (I10/I18): Avoid double-counting rejectedRounds when the transcript channel already recorded this veto.
+    // Only a veto of the current candidate revision advances its round cap; other revisions' vetos stay scoped.
+    const vetoMatchesCurrentCandidate =
+      (!currentSnap?.root || sameAuditedRoot(vetoEntry.workspace_id, currentSnap.root)) &&
+      (!currentSnap?.rev || String(currentSnap.rev) === String(vetoDigest));
+    if (vetoMatchesCurrentCandidate && (!state.roundCap || state.roundCap.lastRevision !== vetoDigest || state.roundCap.lastVerdict !== 'REJECT')) {
+      recordAuditRound(state, { verdict: 'veto', revision: vetoDigest });
+    }
+  };
+
+  // A veto may replace a receipt whose request was already consumed and credited: scan the
+  // current receipt files of credited votes on every reconciliation, even with an empty queue.
+  if (!Array.isArray(state.recentAuditIds)) state.recentAuditIds = [];
+  const creditedAuditIds = [...new Set([
+    ...state.auditReceipts.map((r) => r && typeof r.audit_id === 'string' ? r.audit_id : '').filter(Boolean),
+    ...state.recentAuditIds.filter((id) => typeof id === 'string' && id),
+    ...(Array.isArray(state.auditVetoes) ? state.auditVetoes : [])
+      .map((v) => v && typeof v.audit_id === 'string' ? v.audit_id : '')
+      .filter(Boolean),
+  ])];
+  for (const auditId of creditedAuditIds) {
+    let safeId;
+    try { safeId = sanitizeAuditId(auditId); } catch { continue; }
+    const rp = path.join(receiptDir, `${safeId}.receipt.json`);
+    let receiptStat;
+    try {
+      receiptStat = fs.lstatSync(rp);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw new Error(`RECEIPT_RECONCILE_READ_FAILED: ${error?.message || error}`);
+    }
+    if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) continue;
+    let currentReceipt = null;
+    try {
+      currentReceipt = JSON.parse(fs.readFileSync(rp, 'utf8'));
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw new Error(`RECEIPT_RECONCILE_READ_FAILED: ${error?.message || error}`);
+    }
+    if (!currentReceipt || typeof currentReceipt !== 'object' || currentReceipt.audit_id !== safeId) continue;
+    const currentVerdict = String(currentReceipt.verdict || '').trim().toUpperCase();
+    if (!/^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES)$/.test(currentVerdict)) continue;
+    const currentTier = String(currentReceipt.tier || '').trim().toLowerCase().replace(/^auto:/, '');
+    if (!currentTier || TIER_RANK[currentTier] === undefined) continue;
+    const currentFam = String(currentReceipt.family || policy?.families?.[currentReceipt.adapter] || '')
+      .trim()
+      .toLowerCase();
+    if (
+      !currentFam ||
+      !isAuthorizedVerifierReceipt(policy, String(currentReceipt.adapter || '').trim(), currentFam)
+    ) continue;
+    const sig = verifyReceiptSignature(currentReceipt, { home: home || GOVERNOR_HOME });
+    if (!sig.ok) continue;
+    const creditedEntry = state.auditReceipts.find((r) => r && r.audit_id === safeId);
+    if (creditedEntry && !sameAuditedRoot(currentReceipt.workspace_id, creditedEntry.workspace_id)) continue;
+    applyVeto(currentReceipt, String(currentReceipt.evidence_digest || creditedEntry?.evidence_digest || ''));
+  }
+  if (state.pendingAuditRequests.length === 0) {
+    pruneAuditReceipts(state, currentSnap);
+    return { credited, rejected, pending: stillPending };
+  }
 
   for (const req of state.pendingAuditRequests) {
     if (!req || typeof req.audit_id !== 'string') continue;
@@ -1691,14 +2726,21 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
       stillPending.push(req);
       continue;
     }
-    let receipt = null;
+    let receiptRaw = '';
     try {
       const st = fs.lstatSync(receiptPath);
       if (!st.isFile() || st.isSymbolicLink()) {
         rejected.push({ audit_id: safeId, reason: 'invalid-receipt-file' });
         continue;
       }
-      receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+      receiptRaw = fs.readFileSync(receiptPath, 'utf8');
+    } catch {
+      stillPending.push(req);
+      continue;
+    }
+    let receipt = null;
+    try {
+      receipt = JSON.parse(receiptRaw);
     } catch {
       rejected.push({ audit_id: safeId, reason: 'corrupt-receipt' });
       continue;
@@ -1708,64 +2750,121 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
       rejected.push({ audit_id: safeId, reason: 'audit-id-mismatch' });
       continue;
     }
-    if (
-      !sameAuditedRoot(receipt.workspace_id, req.workspace_id) ||
-      (currentSnap?.root && !sameAuditedRoot(receipt.workspace_id, currentSnap.root))
-    ) {
+    const requestCreatedMs = Date.parse(String(req.requested_at || ''));
+    const receiptFinishedMs = Date.parse(String(receipt.finished_at ?? ''));
+    if (Number.isFinite(requestCreatedMs) && Number.isFinite(receiptFinishedMs) && receiptFinishedMs < requestCreatedMs) {
+      // A receipt from an earlier invocation cannot satisfy a new retry request (regardless of its
+      // verdict or expiry); keep the request pending for the new audit's receipt.
+      stillPending.push(req);
+      continue;
+    }
+    const signatureCheck = verifyReceiptSignature(receipt, { home: home || GOVERNOR_HOME });
+    if (!signatureCheck.ok) {
+      rejected.push({ audit_id: safeId, reason: `invalid-receipt-signature:${signatureCheck.reason}` });
+      continue;
+    }
+    if (!sameAuditedRoot(receipt.workspace_id, req.workspace_id)) {
       rejected.push({ audit_id: safeId, reason: 'workspace-mismatch' });
+      continue;
+    }
+    if (currentSnap?.root && !sameAuditedRoot(receipt.workspace_id, currentSnap.root)) {
+      // Request belongs to another repository: keep it pending for that repository's reconciliation.
+      stillPending.push(req);
       continue;
     }
     // TOCTOU protection: receipt digest MUST match both request snapshot AND current workspace digest.
     const currentDigest = String(currentSnap?.rev || '').trim();
-    if (
-      !receipt.evidence_digest ||
-      receipt.evidence_digest !== req.evidence_digest ||
-      (currentDigest && receipt.evidence_digest !== currentDigest)
-    ) {
+    if (!receipt.evidence_digest || receipt.evidence_digest !== req.evidence_digest) {
       rejected.push({ audit_id: safeId, reason: 'toctou-digest-mismatch' });
       continue;
     }
-
     const fam = String(receipt.family || policy?.families?.[receipt.adapter] || '').trim().toLowerCase();
     if (!fam || fam === writerFamily) {
       rejected.push({ audit_id: safeId, reason: 'self-or-missing-family' });
       continue;
     }
-
-    const verdict = String(receipt.verdict || '').trim().toUpperCase();
-    if (/^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES)$/.test(verdict)) {
-      rejected.push({ audit_id: safeId, reason: 'blocking-verdict' });
-      const vetoDigest = currentDigest || receipt.evidence_digest;
-      state.auditReceipts = state.auditReceipts.filter((r) => {
-        if (!r || typeof r !== 'object') return false;
-        const sameCandidate = sameAuditedRoot(r.workspace_id, receipt.workspace_id) && r.evidence_digest === vetoDigest;
-        // F02 (I11): Also invalidate prompt-obligation receipts bound to this workspace_revision on async veto.
-        const samePromptOb =
-          state.auditObligation?.source === 'prompt' &&
-          (!state.auditObligation.workspace_root || sameAuditedRoot(state.auditObligation.workspace_root, receipt.workspace_id)) &&
-          (!state.auditObligation.workspace_revision || state.auditObligation.workspace_revision === vetoDigest) &&
-          r.obligation_id &&
-          r.obligation_id === state.auditObligation.obligation_id;
-        return !sameCandidate && !samePromptOb;
-      });
-      // F04 (I10/I18): Avoid double-counting rejectedRounds when the transcript channel already recorded this veto.
-      if (!state.roundCap || state.roundCap.lastRevision !== vetoDigest || state.roundCap.lastVerdict !== 'REJECT') {
-        recordAuditRound(state, { verdict: 'veto', revision: vetoDigest });
-      }
-      continue;
-    }
-    if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) {
-      rejected.push({ audit_id: safeId, reason: 'non-positive-verdict' });
+    const receiptAdapter = String(receipt.adapter || req.adapter || '').trim();
+    if (!isAuthorizedVerifierReceipt(policy, receiptAdapter, fam)) {
+      rejected.push({ audit_id: safeId, reason: 'ineligible-auditor' });
       continue;
     }
 
     // F03 (I16): A receipt (especially after failover) MUST declare its own valid tier; never inherit req.tier.
+    // Validate provenance before the blocking branch so an uncreditable veto cannot revoke votes.
     const declaredReceiptTier = String(receipt.tier || '').trim().toLowerCase().replace(/^auto:/, '');
     if (!declaredReceiptTier || TIER_RANK[declaredReceiptTier] === undefined) {
       rejected.push({ audit_id: safeId, reason: 'failover-provenance-unknown' });
       continue;
     }
     const normTier = declaredReceiptTier;
+    const verdict = String(receipt.verdict || '').trim().toUpperCase();
+    if (/^(?:REJECT|REJECTED|BLOCK|BLOCKED|FAIL|FAILED|REQUEST_CHANGES)$/.test(verdict)) {
+      rejected.push({ audit_id: safeId, reason: 'blocking-verdict' });
+      const vetoDigest = receipt.evidence_digest;
+      vetoScopes.push({ receipt, vetoDigest });
+      if (!Array.isArray(state.recentAuditIds)) state.recentAuditIds = [];
+      state.recentAuditIds = [...new Set([...state.recentAuditIds, safeId])].slice(-200);
+      continue;
+    }
+    if (currentDigest && receipt.evidence_digest !== currentDigest) {
+      // A non-blocking receipt for another revision stays pending until that revision is reconciled.
+      stillPending.push(req);
+      continue;
+    }
+    const receiptExpiresMs = Date.parse(String(receipt.expires_at || ''));
+    if (!Number.isFinite(receiptExpiresMs) || receiptExpiresMs <= Date.now()) {
+      rejected.push({ audit_id: safeId, reason: 'receipt-expired' });
+      continue;
+    }
+    if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) {
+      rejected.push({ audit_id: safeId, reason: 'non-positive-verdict' });
+      continue;
+    }
+    const matchingReceiptVetoes = state.auditVetoes.filter((v) =>
+      matchesVetoReceipt({ workspace_id: receipt.workspace_id, evidence_digest: receipt.evidence_digest }, v, v.evidence_digest, state, { includeSuperseded: true })
+    );
+    if (matchingReceiptVetoes.length > 0) {
+      const receiptFinished = Date.parse(String(receipt.finished_at || ''));
+      const requestStartedMs = Number.isFinite(requestCreatedMs) ? requestCreatedMs : receiptFinished;
+      const superseded = matchingReceiptVetoes.filter((v) => {
+        if (v.superseded) {
+          const barrierTs = Date.parse(String(v.barrier_finished_at || v.finished_at || ''));
+          return (
+            Number.isFinite(receiptFinished) &&
+            Number.isFinite(barrierTs) &&
+            Number.isFinite(requestStartedMs) &&
+            requestStartedMs > barrierTs &&
+            receiptFinished > barrierTs
+          );
+        }
+        const vetoFinished = Date.parse(String(v.finished_at || ''));
+        return (
+          Number.isFinite(receiptFinished) &&
+          Number.isFinite(vetoFinished) &&
+          Number.isFinite(requestStartedMs) &&
+          requestStartedMs > vetoFinished &&
+          receiptFinished > vetoFinished
+        );
+      });
+      if (superseded.length > 0) {
+        for (const v of superseded) {
+          v.superseded = true;
+          if (v.step_idx !== undefined && v.step_idx !== null && Number.isFinite(Number(v.step_idx))) {
+            if (!Number.isFinite(Number(v.barrier_step))) v.barrier_step = Number(v.step_idx);
+          }
+          if (!v.barrier_finished_at) v.barrier_finished_at = String(v.finished_at || '');
+        }
+        if (Array.isArray(state.recentAuditIds)) {
+          const supersededIds = new Set(superseded.map((v) => String(v.audit_id || '')).filter(Boolean));
+          state.recentAuditIds = state.recentAuditIds.filter((id) => !supersededIds.has(id));
+        }
+      }
+      if (matchingReceiptVetoes.some((v) => !superseded.includes(v))) {
+        rejected.push({ audit_id: safeId, reason: 'vetoed-revision' });
+        continue;
+      }
+    }
+
     const accepted = {
       audit_id: safeId,
       workspace_id: receipt.workspace_id,
@@ -1774,18 +2873,76 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
       adapter: String(receipt.adapter || req.adapter || ''),
       family: fam,
       verdict,
+      requested_at: String(req.requested_at || ''),
       finished_at: String(receipt.finished_at || new Date().toISOString()),
+      expires_at: String(receipt.expires_at || ''),
     };
 
     const existingIdx = state.auditReceipts.findIndex((r) => r && r.audit_id === safeId);
     if (existingIdx >= 0) {
       state.auditReceipts[existingIdx] = accepted;
     } else {
-      state.auditReceipts = [...state.auditReceipts, accepted].slice(-40);
+      state.auditReceipts = [...state.auditReceipts, accepted];
     }
     credited.push(accepted);
+    if (!Array.isArray(state.recentAuditIds)) state.recentAuditIds = [];
+    state.recentAuditIds = [...new Set([...state.recentAuditIds, safeId])].slice(-200);
   }
 
+  // Process vetoes chronologically so later PASS receipts supersede an earlier veto even when
+  // both arrive in the same reconciliation batch. Older PASS receipts are still invalidated.
+  vetoScopes.sort((a, b) => {
+    const at = Date.parse(String(a.receipt.finished_at || ''));
+    const bt = Date.parse(String(b.receipt.finished_at || ''));
+    return (Number.isFinite(at) ? at : Number.POSITIVE_INFINITY) -
+      (Number.isFinite(bt) ? bt : Number.POSITIVE_INFINITY);
+  });
+  for (const scope of vetoScopes) {
+    const vetoFinishedMs = Date.parse(String(scope.receipt.finished_at || ''));
+    const matchesScope = (r) =>
+      matchesVetoReceipt(r, scope.receipt, scope.vetoDigest, state, { ignoreExpiry: true });
+    const isNewerPass = (r) => {
+      return receiptStartedAfter(r, vetoFinishedMs);
+    };
+    const newerPasses = [...state.auditReceipts, ...credited]
+      .filter((r) => r && matchesScope(r) && isNewerPass(r))
+      .filter((r, index, list) => list.findIndex((x) => x.audit_id === r.audit_id) === index);
+    applyVeto(scope.receipt, scope.vetoDigest);
+    if (newerPasses.length > 0) {
+      const vetoEntry = [...state.auditVetoes].reverse().find((v) =>
+        sameAuditedRoot(v.workspace_id, scope.receipt.workspace_id) &&
+        String(v.evidence_digest || '') === String(scope.vetoDigest || '') &&
+        String(v.audit_id || '') === String(scope.receipt.audit_id || '')
+      );
+      if (vetoEntry) {
+        vetoEntry.superseded = true;
+        if (vetoEntry.step_idx !== undefined && vetoEntry.step_idx !== null && Number.isFinite(Number(vetoEntry.step_idx))) {
+          if (!Number.isFinite(Number(vetoEntry.barrier_step))) vetoEntry.barrier_step = Number(vetoEntry.step_idx);
+        }
+        vetoEntry.barrier_finished_at = String(vetoEntry.finished_at || '');
+      }
+      if (Array.isArray(state.recentAuditIds)) {
+        state.recentAuditIds = state.recentAuditIds.filter(
+          (id) => id !== String(scope.receipt.audit_id || '')
+        );
+      }
+      const newerIds = new Set(newerPasses.map((r) => r.audit_id));
+      for (const pass of newerPasses) {
+        if (!state.auditReceipts.some((r) => r && r.audit_id === pass.audit_id)) {
+          state.auditReceipts.push(pass);
+        }
+      }
+      for (let i = credited.length - 1; i >= 0; i -= 1) {
+        if (matchesScope(credited[i]) && !newerIds.has(credited[i].audit_id)) credited.splice(i, 1);
+      }
+      continue;
+    }
+    for (let i = credited.length - 1; i >= 0; i -= 1) {
+      if (matchesScope(credited[i])) credited.splice(i, 1);
+    }
+  }
+
+  pruneAuditReceipts(state, currentSnap);
   state.pendingAuditRequests = stillPending;
   return { credited, rejected, pending: stillPending };
 }
@@ -1848,15 +3005,43 @@ export function evaluateAuditObligationSatisfaction(state, policy, currentSnap) 
   const expectedDigest = hasMutations ? String(currentSnap.rev) : String(ob.evidence_digest || '');
 
   const verifiedFamilies = new Set();
+  const activeVetoes = Array.isArray(state.auditVetoes) ? state.auditVetoes : [];
+  const targetRoot = requiredRoot || currentSnap?.root || '';
   for (const r of Array.isArray(state.auditReceipts) ? state.auditReceipts : []) {
     if (!r || typeof r !== 'object') continue;
+    if (
+      activeVetoes.some(
+        (v) =>
+          isVetoActive(v) &&
+          !v.superseded &&
+          (matchesVetoReceipt(r, v, v.evidence_digest, state) ||
+            Boolean(targetRoot || r.workspace_id) &&
+              sameAuditedRoot(v.workspace_id, targetRoot || r.workspace_id) &&
+              revisionContinuityCovers(
+                state,
+                targetRoot || r.workspace_id,
+                r.evidence_digest,
+                v.evidence_digest
+              ))
+      )
+    ) continue;
     const verdict = String(r.verdict || '').trim().toUpperCase();
     if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) continue;
+    if (!isStoredReceiptActive(r)) continue;
     const fam = String(r.family || policy?.families?.[r.adapter] || '').trim().toLowerCase();
     if (!fam || fam === writerFamily) continue;
+    if (!isAuthorizedVerifierReceipt(policy, String(r.adapter || '').trim(), fam)) continue;
     const rRank = TIER_RANK[String(r.tier || '').trim().toLowerCase()];
     if (rRank === undefined || rRank < reqRank) continue;
-    if (expectedDigest && String(r.evidence_digest || '') !== expectedDigest) continue;
+    if (
+      expectedDigest &&
+      !revisionContinuityCovers(
+        state,
+        targetRoot,
+        r.evidence_digest,
+        expectedDigest
+      )
+    ) continue;
     if (requiredRoot && (!r.workspace_id || !sameAuditedRoot(r.workspace_id, requiredRoot))) continue;
     verifiedFamilies.add(fam);
   }

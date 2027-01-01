@@ -5,8 +5,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import {
   reconcileAndReadState,
+  consumeHumanOverride,
+  reconcileAuditReceipts,
+  updateStateLocked,
   readActivePairConfig,
   getEffectiveAuditView,
   shouldYieldForAuditor,
@@ -27,6 +31,8 @@ const SWARM_READONLY_ACTIONS = new Set(['models', 'status']);
 const SWARM_MANAGEMENT_ACTIONS = new Set(['kill', 'title', 'model']);
 
 const FILE_WRITE_TOOLS = new Set([
+  'write',
+  'edit',
   'write_file',
   'edit_file',
   'write_to_file',
@@ -50,7 +56,7 @@ function runsGovernanceModule(cmd) {
 }
 
 const STATE_PATH_RE =
-  /(?:^|[\s"'=/~])(?:\.dsh(?![/\w.-]*dialogue\.md)(?:\/|["'\s]|$)|\.agent-governor\/state\b|(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/(?:policy\.json|antigravity-hook\.mjs)\b|\.gemini\/config\/hooks\.json\b)/i;
+  /(?:^|[\s"'=/~])(?:\.dsh(?![/\w.-]*dialogue\.md)(?:\/|["'\s]|$)|\.agent-governor\/state\b|(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/(?:trust|dsh-governance|overrides|overrides-consumed)(?:\/|["'\s]|$)|(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/(?:policy\.json|overrides-log\.jsonl|antigravity-hook\.mjs)\b|\.gemini\/config\/hooks\.json\b)/i;
 const SHELL_STATE_MUTATION_OP_RE =
   /(?:(?<![0-9&=])>{1,2}(?!\s*&)(?!\s*\/dev\/null\b)|\b(?:rm|mv|cp|truncate|tee|sed\s+-i|perl\s+-i|chmod|chown|unlink|rmdir)\b)/i;
 const CODE_STATE_MUTATION_OP_RE =
@@ -127,6 +133,8 @@ function isProtectedGovernancePath(targetPath) {
   if (norm === normStateDir || norm.startsWith(`${normStateDir}/`)) return true;
 
   if (/\/\.dsh\/pair\.json$/i.test(norm)) return true;
+  if (/\/(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/(?:trust|dsh-governance|overrides|overrides-consumed)(?:\/|$)/i.test(norm)) return true;
+  if (/\/(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/overrides-log\.jsonl$/i.test(norm)) return true;
   if (/\/(?:\.agent-governor|\.brain-coordinator|\.trasunto-brain)\/(?:policy\.json|antigravity-hook\.mjs)$/i.test(norm)) return true;
   if (/\/\.gemini\/config\/hooks\.json$/i.test(norm)) return true;
   return false;
@@ -265,7 +273,7 @@ function inspectGitCommands(cmd) {
     if (bin === 'gh' && tokens[idx + 1] === 'pr' && tokens[idx + 2] === 'merge') {
       hasMutatingGit = true;
       hasCommitOrPush = true;
-      operations.push({ isCommitOrPush: true, cDirs: [], hasCustomGitDir: false, afterDirChange: sawDirChange });
+      operations.push({ isCommitOrPush: true, action: 'push', destination: tokens.slice(idx + 3).join(' '), cDirs: [], hasCustomGitDir: false, afterDirChange: sawDirChange });
       continue;
     }
     if (bin !== 'git') continue;
@@ -333,7 +341,11 @@ function inspectGitCommands(cmd) {
       const isCommitOrPush = sub === 'commit' || sub === 'push';
       hasMutatingGit = true;
       if (isCommitOrPush) hasCommitOrPush = true;
-      operations.push({ isCommitOrPush, cDirs, hasCustomGitDir, afterDirChange: sawDirChange });
+      const action = sub === 'commit' || sub === 'push' ? sub : '';
+      const destination = sub === 'push'
+        ? subArgs.join(' ')
+        : '';
+      operations.push({ isCommitOrPush, action, destination, cDirs, hasCustomGitDir, afterDirChange: sawDirChange });
     }
   }
 
@@ -580,13 +592,52 @@ try {
     const target = auditSnapshot(targetRepoCwd);
     const resolvedRepoRoot = target?.root;
     const config = readActivePairConfig(targetRepoCwd);
-    const view = getEffectiveAuditView(state, config, target, state.lastMutationStep || 0);
-    if (!target?.rev || !view.satisfied) {
-      process.stdout.write(JSON.stringify({
-        decision: 'force_ask',
-        reason: `[AGENT GOVERNOR STRATUM-0 GATE] Verified ${view.count}/${config.minIndependentVerifiers} independent families for ${resolvedRepoRoot || 'unresolved repository'}. Run fresh standard or frontier audits against this revision.`,
-      }));
+    const tryConsumeQuorumOverride = () =>
+      op.isCommitOrPush && op.action
+        ? consumeHumanOverride({
+        repoRoot: resolvedRepoRoot || '',
+        revision: target?.rev || '',
+        actions: [op.action],
+        destination: op.destination || '',
+          })
+        : null;
+    let effectiveState = state;
+    try {
+      const rec = updateStateLocked(convId, (s) => {
+        reconcileAuditReceipts(s, config, target);
+        return true;
+      });
+      if (rec.lockTimedOut) {
+        process.stdout.write(
+          JSON.stringify({
+            decision: 'force_ask',
+            reason: '[DUAL-BRAIN COMMIT/PUSH GATE] State lock timed out while reconciling signed audit receipts (fail-closed).',
+          }),
+        );
+        process.exit(0);
+      }
+      effectiveState = rec.state || state;
+    } catch (error) {
+      process.stdout.write(
+        JSON.stringify({
+          decision: 'force_ask',
+          reason: '[DUAL-BRAIN COMMIT/PUSH GATE] Receipt reconciliation failed (fail-closed): ' + String(error?.message || error),
+        }),
+      );
       process.exit(0);
+    }
+    const view = getEffectiveAuditView(effectiveState, config, target, effectiveState.lastMutationStep || 0);
+    if (!target?.rev || !view.satisfied) {
+      const quorumOverridden = Boolean(
+        target?.rev && view && !view.satisfied && tryConsumeQuorumOverride()
+      );
+      if (!quorumOverridden) {
+        process.stdout.write(JSON.stringify({
+          decision: 'force_ask',
+          reason: `[AGENT GOVERNOR STRATUM-0 GATE] Verified ${view.count}/${config.minIndependentVerifiers} independent families for ${resolvedRepoRoot || 'unresolved repository'}. Run fresh standard or frontier audits against this revision.`,
+        }));
+        process.exit(0);
+      }
     }
 
     if (op.isCommitOrPush) {
@@ -638,6 +689,28 @@ try {
           }),
         );
         process.exit(0);
+      }
+      if (op.action === 'commit') {
+        try {
+          const expectedTree = execFileSync('git', ['-C', resolvedRepoRoot, 'write-tree'], {
+            encoding: 'utf8',
+            timeout: 5000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          if (expectedTree) {
+            updateStateLocked(convId, (s) => {
+              if (!s.pendingCommitTrees || typeof s.pendingCommitTrees !== 'object') {
+                s.pendingCommitTrees = {};
+              }
+              s.pendingCommitTrees[resolvedRepoRoot] = {
+                tree: expectedTree,
+                revision: target?.rev || '',
+                at: new Date().toISOString(),
+              };
+              return true;
+            });
+          }
+        } catch {}
       }
     }
   }

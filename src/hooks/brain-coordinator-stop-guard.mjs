@@ -12,6 +12,7 @@ import {
   updateStateLocked,
   readActivePairConfig,
   getEffectiveAuditView,
+  consumeHumanOverride,
   reconcileAuditReceipts,
   evaluateAuditObligationSatisfaction,
   shouldYieldForAuditor,
@@ -154,12 +155,49 @@ try {
 
   // Pillar D: reconcile persisted async audit requests strictly against atomic digest-bound receipts.
   let effectiveState = state;
-  if (Array.isArray(state.pendingAuditRequests) && state.pendingAuditRequests.length > 0) {
-    const rec = updateStateLocked(convId, (s) => {
-      reconcileAuditReceipts(s, pairConfig, effectiveSnap);
-      return true;
-    });
-    effectiveState = rec.state || state;
+  const hasPendingAuditRequests = Array.isArray(state?.pendingAuditRequests) && state.pendingAuditRequests.length > 0;
+  const hasActiveAuditObligation = Boolean(
+    state?.auditObligation &&
+    typeof state.auditObligation === 'object' &&
+    state.auditObligation.tier &&
+    state.auditObligation.tier !== 'none'
+  );
+  const mustEnforceReconciliation = hasPendingAuditRequests || hasActiveAuditObligation;
+  if (state && typeof state === 'object') {
+    try {
+      const rec = updateStateLocked(convId, (s) => {
+        reconcileAuditReceipts(s, pairConfig, effectiveSnap);
+        return true;
+      });
+      if (rec.lockTimedOut) {
+        if (mustEnforceReconciliation) {
+          process.stdout.write(
+            JSON.stringify({
+              decision: 'continue',
+              reason:
+                '[BRAIN COORDINATOR STOP GATE] State lock timed out during reconciliation (fail-closed); cannot verify audit quorum.' +
+                UI_ANTI_COLLAPSE_NOTE,
+            }),
+          );
+          process.exit(0);
+        }
+      } else {
+        effectiveState = rec.state || state;
+      }
+    } catch (error) {
+      if (mustEnforceReconciliation) {
+        process.stdout.write(
+          JSON.stringify({
+            decision: 'continue',
+            reason:
+              '[BRAIN COORDINATOR STOP GATE] State reconciliation failed (fail-closed); cannot verify audit quorum: ' +
+              String(error?.message || error) +
+              UI_ANTI_COLLAPSE_NOTE,
+          }),
+        );
+        process.exit(0);
+      }
+    }
   }
 
   // Pillar A + B: evaluate persisted risk-derived audit obligation using the same frozen snapshot.
@@ -182,6 +220,15 @@ try {
         process.exit(0);
       }
     } else {
+      const consumedOverride = consumeHumanOverride({
+        repoRoot: effectiveSnap?.root || '',
+        revision: effectiveSnap?.rev || '',
+        actions: ['mutation'],
+      });
+      if (consumedOverride) {
+        process.stdout.write('{}');
+        process.exit(0);
+      }
       let snapshotNote = '';
       try {
         const fullPolicy = loadPolicy(effectiveSnap?.root || '');

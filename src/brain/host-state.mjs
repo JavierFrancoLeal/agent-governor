@@ -405,14 +405,24 @@ function buildQuotaAwareRouting(policy, health, adaptersMap, nowMs) {
       const governorExhausted = Number.isFinite(governorExhaustedMs) && governorExhaustedMs > nowMs;
       const governorBudgetExhausted = Boolean(adp?.quotaGovernor?.budgetExhausted);
       const low = pct !== null && pct > 0 && pct <= 15;
-      // Preserve circuit-open / exhausted / expired at rank 99 ahead of any quota-tier adjustment.
-      const priority = item.circuitOpen || exhausted || expired || governorExhausted || governorBudgetExhausted
+      // Preserve circuit-open / quarantined / exhausted / expired at rank 99 ahead of
+      // any quota-tier adjustment (rank 99 must never be numerically improved to 98).
+      const priority =
+        item.circuitOpen ||
+        item.quarantined ||
+        item.priority >= 99 ||
+        exhausted ||
+        expired ||
+        governorExhausted ||
+        governorBudgetExhausted
         ? 99
         : low
           ? Math.min(98, item.priority + 10)
           : item.priority;
       const note = item.circuitOpen
         ? item.note
+        : item.quarantined
+          ? item.note
         : exhausted
           ? 'quota-exhausted'
           : expired
@@ -434,7 +444,11 @@ function buildQuotaAwareRouting(policy, health, adaptersMap, nowMs) {
         quotaGovernorBudgetExhausted: governorBudgetExhausted,
       };
     })
-    .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    .sort((a, b) =>
+      a.priority - b.priority ||
+      (a.costWeight ?? 99) - (b.costWeight ?? 99) ||
+      a.id.localeCompare(b.id),
+    );
 
   return {
     ...base,

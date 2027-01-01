@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { isAdapterEligible, loadPolicy, resolveRoles } from './policy.mjs';
-import { detectMinimaxPtcConflict, getAdapterContract, isAdapterAvailable } from './adapters.mjs';
+import { detectMinimaxPtcConflict, getAdapterContract, isAdapterAvailable, probeAdapterQuota } from './adapters.mjs';
 import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth } from './health.mjs';
 import { lockStatus } from './coordinator.mjs';
@@ -181,6 +181,7 @@ export function runBrainDoctor({ cwd = process.cwd(), repoRoot = '' } = {}) {
       family: effectiveFamily || spec?.family || 'unknown',
       costTier: spec?.costTier || 'unknown',
       contract,
+      quota: probeAdapterQuota(id, spec),
     };
     if (eligibleVerifier && !circuitOpen && effectiveFamily && effectiveFamily !== execFamily && id !== execId) {
       availableVerifierFamilies.add(effectiveFamily);

@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import {
   updateStateLocked,
   readActivePairConfig,
@@ -1432,8 +1433,24 @@ function auditTarget(cmd, base) {
     offset = separator.index + separator[0].length;
   }
   const tokens = parseArgTokens(cmd.slice(offset)).tokens.map(t => t.value);
-  const explicit = option(tokens, ['--repo', '--cd', '-C', '--workdir', '--cwd']);
-  if (explicit !== undefined) dir = resolveDir(explicit);
+  const pathFlags = new Set(['--repo', '--cd', '-C', '--workdir', '--cwd']);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (pathFlags.has(token) && tokens[i + 1] !== undefined) {
+      const resolved = resolveDir(tokens[i + 1]);
+      if (!resolved) return null;
+      dir = resolved;
+      i += 1;
+      continue;
+    }
+    for (const prefix of ['--repo=', '--cd=', '--workdir=', '--cwd=']) {
+      if (token.startsWith(prefix)) {
+        const resolved = resolveDir(token.slice(prefix.length));
+        if (!resolved) return null;
+        dir = resolved;
+      }
+    }
+  }
   return auditSnapshot(dir);
 }
 
@@ -1659,27 +1676,138 @@ function auditTarget(cmd, base) {
         }
         const isPureCommitOrUpload =
           !/\s(?:-[a-zA-Z]*a[a-zA-Z]*|--all)\b/.test(maskedCmd) &&
-          /^\s*(?:gdrive\s+mutate\s+upload\b[^;&|\n><]*|(?:cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*)?git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))?\s+(?:commit|push)\b[^;&|\n><]*(?:\s*&&\s*git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))?\s+push\b[^;&|\n><]*)?)$/i.test(cmd);
+          /^\s*(?:gdrive\s+mutate\s+upload\b[^;&|\n><]*|(?:cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*)?git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))*\s+(?:commit|push)\b[^;&|\n><]*(?:\s*&&\s*git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+))*\s+push\b[^;&|\n><]*)?)$/i.test(maskedCmd);
+        const commitBase = args.Cwd || args.cwd || state.lastMutationRoot || cwd;
+        const commitTarget =
+          target ||
+          auditTarget(cmd.trim(), commitBase) ||
+          auditSnapshot(commitBase);
+        const pendingCommitTree =
+          isPureCommitOrUpload && commitTarget?.root
+            ? state.pendingCommitTrees?.[commitTarget.root]
+            : null;
+        const expectedCommitTree = String(pendingCommitTree?.tree || '');
+        let actualCommitTree = '';
+        if (expectedCommitTree && commitTarget?.root) {
+          try {
+            actualCommitTree = execFileSync(
+              'git',
+              ['-C', commitTarget.root, 'rev-parse', '--verify', 'HEAD^{tree}'],
+              { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
+            ).trim();
+          } catch {}
+        }
+        let worktreeClean = false;
+        if (expectedCommitTree && actualCommitTree && commitTarget?.root) {
+          try {
+            const statusOut = execFileSync(
+              'git',
+              ['-C', commitTarget.root, 'status', '--porcelain', '--untracked-files=all'],
+              { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }
+            );
+            worktreeClean = String(statusOut || '').trim() === '';
+          } catch {}
+        }
+        const treeBound = Boolean(
+          expectedCommitTree && actualCommitTree && expectedCommitTree === actualCommitTree && worktreeClean
+        );
+        if (pendingCommitTree && commitTarget?.root) {
+          delete state.pendingCommitTrees[commitTarget.root];
+          changed = true;
+        }
         if (
           isPureCommitOrUpload &&
           /\bgit\b.*\bcommit\b/i.test(maskedCmd) &&
-          !/\bgit\b.*\badd\b/i.test(maskedCmd) &&
-          target?.root &&
-          target?.rev
+          commitTarget?.root &&
+          commitTarget?.rev &&
+          treeBound
         ) {
           // Carry forward already-verified pro quorum across a pure git commit (no new files staged
           // in the same command; HEAD advances without changing audited content).
           const lastProMutNow = Number(state.lastProMutationStep || 0);
-          if (state.lastProAuditRoot === target.root && Number(state.lastSecondBrainProStep || 0) > lastProMutNow) {
-            state.lastProAuditRevision = target.rev;
-            changed = true;
+          const carriedRevisions = new Set();
+          const guardRevision = String(pendingCommitTree?.revision || '');
+          if (guardRevision) {
+            carriedRevisions.add(guardRevision);
+          } else {
+            if (state.lastProAuditRoot === commitTarget.root && Number(state.lastSecondBrainProStep || 0) > lastProMutNow) {
+              if (state.lastProAuditRevision) carriedRevisions.add(String(state.lastProAuditRevision));
+            }
+            if (state.byProvider && typeof state.byProvider === 'object') {
+              for (const ps of Object.values(state.byProvider)) {
+                if (ps && ps.lastProAuditRoot === commitTarget.root && Number(ps.lastProStep || 0) > lastProMutNow) {
+                  if (ps.lastProAuditRevision) carriedRevisions.add(String(ps.lastProAuditRevision));
+                }
+              }
+            }
           }
-          if (state.byProvider && typeof state.byProvider === 'object') {
-            for (const ps of Object.values(state.byProvider)) {
-              if (ps && ps.lastProAuditRoot === target.root && Number(ps.lastProStep || 0) > lastProMutNow) {
-                ps.lastProAuditRevision = target.rev;
+          if (Array.isArray(state.auditReceipts) && carriedRevisions.size === 0) {
+            const hasTrackedMutation =
+              Number(state.lastMutationStep || 0) > 0 || Number(state.lastProMutationStep || 0) > 0;
+            const lastMutationAt = Math.max(
+              Date.parse(String(state.lastMutationAt || '')) || 0,
+              Date.parse(String(state.lastProMutationAt || '')) || 0
+            );
+            if (!hasTrackedMutation || lastMutationAt > 0) {
+              let latestDigest = '';
+              let latestFinished = Number.NEGATIVE_INFINITY;
+              for (const receipt of state.auditReceipts) {
+                if (!receipt || receipt.workspace_id !== commitTarget.root) continue;
+                const verdict = String(receipt.verdict || '').trim().toUpperCase();
+                if (!/^(?:PASS|APPROVE|APPROVED|OK)$/.test(verdict)) continue;
+                const expires = Date.parse(String(receipt.expires_at || ''));
+                if (Number.isFinite(expires) && expires <= Date.now()) continue;
+                const digest = String(receipt.evidence_digest || '');
+                if (!digest || digest === commitTarget.rev) continue;
+                const finished = Date.parse(String(receipt.finished_at || ''));
+                if (
+                  hasTrackedMutation &&
+                  (!Number.isFinite(finished) || finished <= lastMutationAt)
+                ) continue;
+                if (Number.isFinite(finished) && finished > latestFinished) {
+                  latestFinished = finished;
+                  latestDigest = digest;
+                }
+              }
+              if (latestDigest) carriedRevisions.add(latestDigest);
+            }
+          }
+          if (carriedRevisions.size > 0) {
+            if (!Array.isArray(state.revisionContinuity)) state.revisionContinuity = [];
+            for (const fromRevision of carriedRevisions) {
+              if (!fromRevision || fromRevision === commitTarget.rev) continue;
+              const exists = state.revisionContinuity.some(
+                (entry) =>
+                  entry &&
+                  entry.workspace_id === commitTarget.root &&
+                  String(entry.from_revision || '') === fromRevision &&
+                  String(entry.to_revision || '') === commitTarget.rev
+              );
+              if (!exists) {
+                state.revisionContinuity.push({
+                  workspace_id: commitTarget.root,
+                  from_revision: fromRevision,
+                  to_revision: commitTarget.rev,
+                  created_at: new Date().toISOString(),
+                });
                 changed = true;
               }
+            }
+            state.revisionContinuity = state.revisionContinuity.slice(-200);
+          }
+          if (state.auditObligation && typeof state.auditObligation === 'object') {
+            const obligation = state.auditObligation;
+            const oldRevision = String(obligation.workspace_revision || '');
+            if (
+              oldRevision &&
+              carriedRevisions.has(oldRevision) &&
+              (!obligation.workspace_root || obligation.workspace_root === commitTarget.root)
+            ) {
+              obligation.workspace_revision = commitTarget.rev;
+              if (String(obligation.evidence_digest || '') === oldRevision) {
+                obligation.evidence_digest = commitTarget.rev;
+              }
+              changed = true;
             }
           }
         }
@@ -1724,6 +1852,9 @@ function auditTarget(cmd, base) {
           noteProMutation();
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
           state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          const mutationAt = new Date().toISOString();
+          state.lastMutationAt = mutationAt;
+          state.lastProMutationAt = mutationAt;
           state.lastMutationEvidence = (codexRes.isMutation || vibeAudit.isMutation || minimaxAudit.isMutation)
             ? 'confirmed'
             : shellEvidence.state;
@@ -1759,6 +1890,9 @@ function auditTarget(cmd, base) {
           noteProMutation();
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
           state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          const mutationAt = new Date().toISOString();
+          state.lastMutationAt = mutationAt;
+          state.lastProMutationAt = mutationAt;
           state.lastMutationEvidence = errEvidence.state;
           state.lastMutationReasons = [...errEvidence.reasons, 'exit:nonzero-partial-write'];
           state.lastMutationSummary = `run_command(nonzero): ${cmd.slice(0, 80)}`;
@@ -1777,11 +1911,14 @@ function auditTarget(cmd, base) {
           state.lastCasebookTouchStep = Math.max(Number(state.lastCasebookTouchStep || 0), stepIdx);
         } else {
           state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+          const mutationAt = new Date().toISOString();
+          state.lastMutationAt = mutationAt;
           if (isLowRiskDocPath(targetPath)) {
             state.metrics.docMutations += 1;
           } else {
             noteProMutation();
             state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+            state.lastProMutationAt = mutationAt;
           }
           state.lastMutationSummary = `${toolName}: ${path.basename(targetPath) || targetPath}`;
           let resolvedMutSnap = null;
@@ -1894,9 +2031,11 @@ function auditTarget(cmd, base) {
           recordFanOutAttempt({ targetIsAuditor: false, count: spawnCount, label: toolName });
         }
         state.lastMutationStep = Math.max(Number(state.lastMutationStep || 0), stepIdx);
+        state.lastMutationAt = new Date().toISOString();
         if (toolName === 'swarm' || toolName === 'run_workflow') {
           noteProMutation();
           state.lastProMutationStep = Math.max(Number(state.lastProMutationStep || 0), stepIdx);
+          state.lastProMutationAt = state.lastMutationAt;
         } else {
           state.metrics.docMutations += 1;
         }

@@ -23,14 +23,14 @@ const DISPATCH_PATH = path.join(
   'antigravity-dispatch.mjs',
 );
 
-test('Stop Guard includes UI_ANTI_COLLAPSE_NOTE on all 5 decision: continue branches', () => {
+test('Stop Guard includes UI_ANTI_COLLAPSE_NOTE on all 7 decision: continue branches', () => {
   const src = fs.readFileSync(STOP_GUARD_PATH, 'utf8');
   assert.match(src, /const UI_ANTI_COLLAPSE_NOTE\s*=/);
   const continueMatches = src.match(/decision:\s*'continue'/g) || [];
   const noteUses = src.match(/UI_ANTI_COLLAPSE_NOTE/g) || [];
-  assert.equal(continueMatches.length, 5, 'Expected 5 decision: continue branches');
-  // 1 declaration + 5 usages = 6 occurrences
-  assert.equal(noteUses.length, 6, 'Every decision: continue branch must append UI_ANTI_COLLAPSE_NOTE');
+  assert.equal(continueMatches.length, 7, 'Expected 7 decision: continue branches');
+  // 1 declaration + 7 usages = 8 occurrences
+  assert.equal(noteUses.length, 8, 'Every decision: continue branch must append UI_ANTI_COLLAPSE_NOTE');
 });
 
 test('Stop Guard derives writerFamily from fullPolicy.roles.executor before pairConfig.primaryBrain', () => {

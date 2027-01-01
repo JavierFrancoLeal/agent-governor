@@ -85,6 +85,7 @@ const ENGINES = [
       "src/brain/host-state.mjs",
       "src/brain/conversation-index.mjs",
       "src/brain/cli.mjs",
+      "src/brain/receipt-integrity.mjs",
     ],
     upstreamRepo: "https://github.com/JavierFrancoLeal/agent-governor",
     mode: "native-unified-v3",

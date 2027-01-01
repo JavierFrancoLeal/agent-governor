@@ -9,7 +9,7 @@ import {
   buildAuditHeadCommitFallback,
   diagnosePreSkippedAdapter,
 } from '../src/brain/cli.mjs';
-import { buildVibeAuditPrompt } from '../src/brain/adapters.mjs';
+import { buildAgyAuditPrompt, buildVibeAuditPrompt, parseAgyUsageOutput } from '../src/brain/adapters.mjs';
 
 function git(cwd, ...args) {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trimEnd();
@@ -89,4 +89,35 @@ test('AF3: buildVibeAuditPrompt uses embedded-diff fast-path when head_commit_di
 
   const builtEmpty = buildVibeAuditPrompt({ prompt: '{"isolation":"silo","changes":""}', vibeStatus: '', vibeDiff: '' });
   assert.match(builtEmpty, /read_file only/);
+});
+
+test('AF4: parseAgyUsageOutput parses real quota windows and exhaustion', () => {
+  const parsed = parseAgyUsageOutput([
+    'Gemini Models\tWeekly Limit Remaining\t100%\t2027-01-03T15:24:01Z',
+    'Gemini Models\tFive Hour Limit Remaining\t98%\t2027-01-02T04:32:46Z',
+    'Claude and GPT models\tWeekly Limit Remaining\t84%\t2027-01-05T03:33:27Z',
+    'Claude and GPT models\tFive Hour Limit Remaining\t100%\t',
+    '',
+  ].join('\n'));
+  assert.equal(parsed.windows.length, 4);
+  assert.equal(parsed.windows[1].scope, 'Gemini Models');
+  assert.equal(parsed.windows[1].window, 'Five Hour Limit Remaining');
+  assert.equal(parsed.windows[1].remainingPct, 98);
+  assert.equal(parsed.windows[1].resetAt, '2027-01-02T04:32:46Z');
+  assert.equal(parsed.exhausted, false);
+  assert.equal(parseAgyUsageOutput('Gemini Models\tWeekly\t0%\t2027-01-02T00:00:00Z').exhausted, true);
+});
+
+test('AF5: buildAgyAuditPrompt embeds the complete diff so agy needs no command tool', () => {
+  const built = buildAgyAuditPrompt({
+    prompt: 'Audit this change',
+    agyStatus: 'M src/a.mjs',
+    agyDiff: 'diff --git a/src/a.mjs b/src/a.mjs\n+const x = 1;',
+  });
+  assert.match(built, /Do NOT call shell, bash, or any tools/);
+  assert.match(built, /Audit this change/);
+  assert.match(built, /Git status:\nM src\/a\.mjs/);
+  assert.match(built, /```diff/);
+  assert.match(built, /\+const x = 1;/);
+  assert.match(built, /VERDICT: PASS or VERDICT: REJECT/);
 });

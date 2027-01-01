@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -20,7 +20,7 @@ import {
 } from '../src/brain/lock-backend.mjs';
 import { resolveVibeFromCatalog } from '../src/brain/models.mjs';
 import { invokeAdapter } from '../src/brain/adapters.mjs';
-import { runBrainCli } from '../src/brain/cli.mjs';
+import { runBrainCli, saveEmpiricalLeaderboardSnapshot } from '../src/brain/cli.mjs';
 
 function makeTempGitRepo(prefix = 'ag-vn-lb-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -160,6 +160,62 @@ test('VN4: CLI brain leaderboard --repo <tmp> --json runs at 0 tokens with live 
   } finally {
     console.log = origLog;
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('VN5: empirical leaderboard snapshot is written atomically with owner-only permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ag-vn-snapshot-'));
+  try {
+    const out = join(dir, 'nested', 'leaderboard.json');
+    const board = {
+      schemaVersion: 'via-negativa-leaderboard.v1',
+      generatedAt: '2026-12-30T16:00:00.000Z',
+      overall: [{ adapter: 'codex', qualityScore: 85, efficiencyScore: 60.7, lifecycleState: 'QUALIFIED' }],
+    };
+    const written = saveEmpiricalLeaderboardSnapshot(board, { outputPath: out });
+    assert.equal(written, out);
+    assert.equal(existsSync(out), true);
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+    const parsed = JSON.parse(readFileSync(out, 'utf8'));
+    assert.equal(parsed.overall[0].adapter, 'codex');
+    assert.throws(
+      () => saveEmpiricalLeaderboardSnapshot({}, { outputPath: out }),
+      /INVALID_LEADERBOARD_SNAPSHOT/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('VN6: single-repo leaderboard --save refuses to overwrite the global snapshot', async () => {
+  const repo = makeTempGitRepo('ag-vn-save-cli-');
+  const governorHome = mkdtempSync(join(tmpdir(), 'ag-vn-save-home-'));
+  const priorHome = process.env.AGENT_GOVERNOR_HOME;
+  const priorLog = console.log;
+  process.env.AGENT_GOVERNOR_HOME = governorHome;
+  const captured = [];
+  console.log = (...args) => captured.push(args.join(' '));
+  try {
+    const ledgerDir = join(repo, '.git', 'brain-coordinator');
+    mkdirSync(ledgerDir, { recursive: true });
+    writeFileSync(
+      join(ledgerDir, 'task-ledger.jsonl'),
+      JSON.stringify({
+        eventType: 'AUDIT_VERDICT', seq: 1, timestamp: '2026-12-30T20:00:00.000Z',
+        candidateHash: 'M1', actor: 'codex', family: 'openai', verdict: 'PASS',
+      }) + '\n',
+    );
+    await runBrainCli(['leaderboard', '--repo', repo, '--json', '--save']);
+    const snapshotPath = join(governorHome, 'leaderboard.json');
+    assert.equal(existsSync(snapshotPath), false, 'single-repo --save must not write the global snapshot');
+    const parsed = JSON.parse(captured.join('\n'));
+    assert.equal(parsed.snapshotSaveError, 'SNAPSHOT_SAVE_REQUIRES_ALL_REPOS');
+  } finally {
+    console.log = priorLog;
+    if (priorHome === undefined) delete process.env.AGENT_GOVERNOR_HOME;
+    else process.env.AGENT_GOVERNOR_HOME = priorHome;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(governorHome, { recursive: true, force: true });
   }
 });
 

@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
 
 import { runGovernorCheck } from "./governor.mjs";
 import { evaluateRedFirst } from "./engines/red-first-gate.mjs";
@@ -12,10 +13,12 @@ import { createInitialState, evaluateCommitGate } from "./engines/dual-brain-gua
 import { verifySourcePin } from "./engines/forensic-contracts.mjs";
 import { evaluateClickGate } from "./engines/governed-browser.mjs";
 import { auditColorPair } from "./engines/contrast-guard.mjs";
+import { isAdapterAvailable } from "./brain/adapters.mjs";
+import { isCircuitOpen, loadHealth } from "./brain/health.mjs";
+import { adapterQuarantineState, isAdapterEnabled, loadPolicy } from "./brain/policy.mjs";
 import {
   buildCapsule,
   listResolvedModels,
-  loadPolicy,
   project as resolveBrainProject,
   summarizeHealth,
 } from "./engines/brain-coordinator.mjs";
@@ -24,6 +27,187 @@ const MCP_WORKSPACE_ROOT = fs.realpathSync(
   path.resolve(process.env.AGENT_GOVERNOR_WORKSPACE || process.cwd())
 );
 const SAFE_REL_TEST_PATH_RE = /^[A-Za-z0-9._/-]+\.(?:mjs|cjs|js)$/;
+const CLI_PATH = fileURLToPath(new URL("./cli.mjs", import.meta.url));
+const AUDIT_ID_RE = /^[A-Za-z0-9._-]{3,128}$/;
+const ADAPTER_ID_RE = /^[a-z][a-z0-9._-]*$/;
+const TIERS = new Set(["reflex", "standard", "frontier"]);
+
+function parseJsonObject(stdout) {
+  const text = String(stdout || "").trim();
+  if (!text) return null;
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function runBrainCli(args, timeoutMs = 600000) {
+  const res = spawnSync(process.execPath, [CLI_PATH, ...args], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 32 * 1024 * 1024,
+    env: process.env,
+  });
+  const stdout = String(res.stdout || "");
+  const stderr = String(res.stderr || "");
+  if (res.error) {
+    throw new Error(`AGENT_GOVERNOR_CLI_FAILED: ${res.error.message}`);
+  }
+  if (res.signal) {
+    throw new Error(`AGENT_GOVERNOR_CLI_TERMINATED: signal ${res.signal}`);
+  }
+  const parsed = parseJsonObject(stdout);
+  if (!parsed) {
+    throw new Error(
+      `AGENT_GOVERNOR_CLI_UNPARSEABLE_OUTPUT: exit ${res.status ?? "?"}${stderr ? `; ${stderr.slice(0, 800)}` : ""}`
+    );
+  }
+  return { parsed, exitCode: res.status, stderr };
+}
+
+function runBrainCliAsync(args, timeoutMs = 600000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    let outBytes = 0;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish(reject, new Error(`AGENT_GOVERNOR_CLI_FAILED: timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      outBytes += chunk.length;
+      if (outBytes > 32 * 1024 * 1024) {
+        try { child.kill("SIGKILL"); } catch {}
+        finish(reject, new Error("AGENT_GOVERNOR_CLI_FAILED: output exceeded 32MB"));
+        return;
+      }
+      outChunks.push(chunk);
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 8000) stderr += String(chunk);
+    });
+    child.on("error", (error) => {
+      finish(reject, new Error(`AGENT_GOVERNOR_CLI_FAILED: ${error.message}`));
+    });
+    child.on("close", (code, signal) => {
+      if (signal) {
+        finish(reject, new Error(`AGENT_GOVERNOR_CLI_TERMINATED: signal ${signal}`));
+        return;
+      }
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const parsed = parseJsonObject(stdout);
+      if (!parsed) {
+        finish(
+          reject,
+          new Error(
+            `AGENT_GOVERNOR_CLI_UNPARSEABLE_OUTPUT: exit ${code ?? "?"}${stderr ? `; ${stderr.slice(0, 800)}` : ""}`
+          )
+        );
+        return;
+      }
+      finish(resolve, { parsed, exitCode: code, stderr });
+    });
+  });
+}
+
+function resolveLocalRepo(rawRepo) {
+  const raw = String(rawRepo || "").trim() || ".";
+  const root = resolveWorkspaceBoundedPath(raw);
+  if (!fs.statSync(root).isDirectory()) {
+    throw new Error(`REPO_NOT_FOUND: "${root}" is not a directory`);
+  }
+  return root;
+}
+
+function resolveAuditRepoRoot(rawRepo) {
+  const local = resolveLocalRepo(rawRepo);
+  let candidate = local;
+  const probe = spawnSync("git", ["-C", local, "rev-parse", "--show-toplevel", "--absolute-git-dir"], {
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+  });
+  if (probe.status === 0 && String(probe.stdout || "").trim()) {
+    const lines = String(probe.stdout).trim().split(/\r?\n/).filter(Boolean);
+    if (lines[0]) candidate = lines[0];
+    if (lines[1]) {
+      // Linked worktrees keep gitDir in the main repository, possibly outside the workspace:
+      // validate it before project() can create its brain-coordinator directory there.
+      resolveWorkspaceBoundedPath(lines[1]);
+    }
+  }
+  // Validate the Git project root BEFORE any project() call can create .git/brain-coordinator.
+  return resolveWorkspaceBoundedPath(candidate);
+}
+
+function readAuditReceipt(auditId) {
+  const receiptDir = path.resolve(
+    process.env.AGENT_GOVERNOR_RECEIPTS_DIR ||
+      path.join(process.env.AGENT_GOVERNOR_HOME || path.join(os.homedir(), ".agent-governor"), "receipts")
+  );
+  const receiptPath = path.join(receiptDir, `${auditId}.receipt.json`);
+  if (!fs.existsSync(receiptPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    return parsed && typeof parsed === "object" && parsed.audit_id === auditId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseMemberList(raw) {
+  const list = Array.isArray(raw) ? raw : (typeof raw === "string" ? raw.split(",") : []);
+  return [...new Set(list.map((member) => String(member || "").trim().toLowerCase()).filter(Boolean))];
+}
+
+function councilCoverage(parsed, requested, policy) {
+  const results = Array.isArray(parsed?.results) ? parsed.results : [];
+  const executor = String(policy?.roles?.executor || "dsh").toLowerCase();
+  const executorFamily = String(policy?.adapters?.[executor]?.family || "deepseek").toLowerCase();
+  const responded = results
+    .filter((result) => result?.status === "ok")
+    .map((result) => ({
+      adapter: result.adapter,
+      family: result.family || "",
+      tier: result.tier || "",
+      selfReview: String(result.adapter || "").toLowerCase() === executor || String(result.family || "").toLowerCase() === executorFamily,
+    }));
+  const missing = requested
+    .filter((member) => !responded.some((result) => result.adapter === member))
+    .map((member) => {
+      const result = results.find((candidate) => candidate?.adapter === member);
+      return { adapter: member, status: result?.status || "not-returned", reason: result?.error || result?.reason || "" };
+    });
+  const independentFamilies = [...new Set(
+    responded
+      .filter((result) => !result.selfReview && result.family)
+      .map((result) => result.family.toLowerCase())
+  )].sort();
+  return {
+    requested: requested.length,
+    responded: responded.length,
+    coverage: `${responded.length}/${requested.length}`,
+    complete: responded.length === requested.length,
+    independentFamilies,
+    selfReview: responded.filter((result) => result.selfReview),
+    missing,
+  };
+}
 
 /**
  * @forensic-contract
@@ -210,6 +394,53 @@ const TOOLS = [
       required: ["provider"],
     },
   },
+  {
+    name: "agent_governor_brain_audit",
+    description:
+      "Run one independent cross-family read-only audit through Agent Governor, write a digest-bound audit receipt when the audit is independent, and return the full audit envelope. Use the receipt-backed result before git commit or push.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoRoot: { type: "string", description: "Git repository or plain workspace to audit (absolute or relative; defaults to the server workspace)." },
+        prompt: { type: "string", description: "Optional objective or focus. Clean-room silo (default) intentionally omits operator prompts from the auditor payload with a warning to prevent prior-history leakage; use isolation=shared to forward it." },
+        isolation: { type: "string", enum: ["silo", "shared"], default: "silo", description: "silo (default, clean-room) omits operator prompt; shared forwards prompt with shared context." },
+        auditor: { type: "string", description: "Optional auditor adapter id. Omit to use Agent Governor policy and health routing." },
+        tier: { type: "string", enum: ["reflex", "standard", "frontier"], default: "frontier" },
+        executor: { type: "string", default: "dsh", description: "Executor adapter id whose family must not audit itself." },
+        auditId: { type: "string", description: "Optional stable audit id. A unique id is generated when omitted." },
+        timeoutMs: { type: "number", minimum: 1000, maximum: 1800000, default: 600000 },
+      },
+    },
+  },
+  {
+    name: "agent_governor_council_preflight",
+    description:
+      "Preflight a council before spending model calls: report each requested family's policy availability, CLI availability, circuit state, and whether symmetric mode can use its general council route.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        members: { type: "array", items: { type: "string" }, description: "Optional adapter ids to preflight. Omit for active policy adapters." },
+      },
+    },
+  },
+  {
+    name: "agent_governor_brain_council",
+    description:
+      "Run a blind or symmetric cross-family council through Agent Governor and return its structured envelope, coverage, member statuses, and verdicts. Council output is decision support; it does not by itself write the digest-bound audit receipt required by the DSH commit gate.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "The question or proposal the council must evaluate." },
+        mode: { type: "string", enum: ["symmetric", "blind"], default: "symmetric" },
+        members: { type: "array", items: { type: "string" }, description: "Optional adapter ids. Omit to use policy council defaults." },
+        tier: { type: "string", enum: ["reflex", "standard", "frontier"], default: "frontier" },
+        save: { type: "boolean", description: "Append the sealed symmetric envelope to the deviations ledger (symmetric mode only)." },
+        ledger: { type: "string", description: "Optional deviations-ledger path (symmetric mode only)." },
+        timeoutMs: { type: "number", minimum: 1000, maximum: 1800000, default: 900000 },
+      },
+      required: ["question"],
+    },
+  },
 ];
 
 function sendJsonRpc(msg) {
@@ -278,8 +509,8 @@ export function handleMcpToolCall(name, args = {}) {
       });
 
     case "agent_governor_brain_status": {
-      const safeRepo = resolveWorkspaceBoundedPath(args.repoRoot || ".");
-      const gitRoot = resolveWorkspaceBoundedPath(resolveBrainProject(safeRepo).root);
+      const gitRoot = resolveAuditRepoRoot(args.repoRoot);
+      resolveBrainProject(gitRoot);
       const cap = buildCapsule(gitRoot, { isolation: "silo" });
       return {
         root: cap.root,
@@ -292,8 +523,8 @@ export function handleMcpToolCall(name, args = {}) {
     }
 
     case "agent_governor_brain_capsule": {
-      const safeRepo = resolveWorkspaceBoundedPath(args.repoRoot || ".");
-      const gitRoot = resolveWorkspaceBoundedPath(resolveBrainProject(safeRepo).root);
+      const gitRoot = resolveAuditRepoRoot(args.repoRoot);
+      resolveBrainProject(gitRoot);
       return buildCapsule(gitRoot, {
         isolation: args.isolation === "silo" ? "silo" : "shared",
         executorOverride: String(args.executor || ""),
@@ -350,6 +581,188 @@ export function handleMcpToolCall(name, args = {}) {
         throw new Error(`CONFORMANCE_EXIT_MISMATCH: process exited ${res.status} vs reported ${parsed.exitCode}`);
       }
       return parsed;
+    }
+
+    case "agent_governor_brain_audit": {
+      return (async () => {
+      const repoRoot = resolveAuditRepoRoot(args.repoRoot);
+      const auditId = String(args.auditId || `dsh-${Date.now()}-${randomUUID().slice(0, 12)}`).trim();
+      if (!AUDIT_ID_RE.test(auditId)) {
+        throw new Error("INVALID_AUDIT_ID: use 3-128 characters from letters, digits, dot, underscore, or hyphen");
+      }
+      const tier = String(args.tier || "frontier").trim().toLowerCase();
+      if (!TIERS.has(tier)) throw new Error(`INVALID_TIER: expected one of ${[...TIERS].join(", ")}`);
+      const executor = String(args.executor || "dsh").trim().toLowerCase();
+      if (!ADAPTER_ID_RE.test(executor) || executor === "__proto__") {
+        throw new Error("INVALID_EXECUTOR: expected a lowercase adapter id");
+      }
+      const auditor = String(args.auditor || "").trim().toLowerCase();
+      if (auditor && (!ADAPTER_ID_RE.test(auditor) || auditor === "__proto__")) {
+        throw new Error("INVALID_AUDITOR: expected a lowercase adapter id");
+      }
+      const timeoutMs = Math.min(1_800_000, Math.max(1_000, Number(args.timeoutMs) || 600_000));
+      const isolation = String(args.isolation || "silo").trim().toLowerCase();
+      if (!["silo", "shared"].includes(isolation)) throw new Error("INVALID_ISOLATION: expected silo or shared");
+      const cliArgs = [
+        "brain",
+        "audit",
+        `--repo=${repoRoot}`,
+        `--executor=${executor}`,
+        `--tier=${tier}`,
+        `--audit-id=${auditId}`,
+        `--isolation=${isolation}`,
+      ];
+      if (auditor) cliArgs.push(`--auditor=${auditor}`);
+      if (String(args.prompt || "").trim()) cliArgs.push(`--prompt=${String(args.prompt).trim()}`);
+      const startedAt = Date.now();
+      const { parsed, exitCode } = await runBrainCliAsync(cliArgs, timeoutMs);
+      let receipt = null;
+      if (
+        exitCode === 0 &&
+        parsed?.status === "ok" &&
+        parsed?.selfAudit !== true &&
+        parsed?.receiptWritten === true &&
+        parsed?.receiptNonce
+      ) {
+        const candidate = readAuditReceipt(auditId);
+        const finishedAt = Date.parse(String(candidate?.finished_at || ""));
+        if (
+          candidate &&
+          candidate.nonce === parsed.receiptNonce &&
+          (!parsed.receiptSignature || candidate.signature === parsed.receiptSignature) &&
+          Number.isFinite(finishedAt) &&
+          finishedAt >= startedAt - 1000 &&
+          (!parsed.auditor || candidate.adapter === parsed.auditor) &&
+          (!parsed.family ||
+            String(candidate.family || "").toLowerCase() === String(parsed.family || "").toLowerCase()) &&
+          (!parsed.tier ||
+            String(candidate.tier || "").toLowerCase() === String(parsed.tier || "").toLowerCase()) &&
+          (!parsed.revision || candidate.evidence_digest === parsed.revision) &&
+          (!parsed.verdict || String(candidate.verdict || "").toUpperCase() === String(parsed.verdict || "").toUpperCase())
+        ) {
+          receipt = candidate;
+        }
+      }
+      return {
+        ...parsed,
+        dsh: {
+          auditId,
+          exitCode,
+          receiptWritten: Boolean(receipt),
+          receipt: receipt || null,
+          independent: Boolean(receipt) && parsed.selfAudit !== true,
+        },
+      };
+      })();
+    }
+
+    case "agent_governor_brain_council": {
+      return (async () => {
+      const question = String(args.question || "").trim();
+      if (!question) throw new Error("COUNCIL_QUESTION_REQUIRED");
+      const mode = String(args.mode || "symmetric").trim().toLowerCase();
+      if (!["symmetric", "blind"].includes(mode)) {
+        throw new Error("INVALID_COUNCIL_MODE: expected symmetric or blind");
+      }
+      const tier = String(args.tier || "frontier").trim().toLowerCase();
+      if (!TIERS.has(tier)) throw new Error(`INVALID_TIER: expected one of ${[...TIERS].join(", ")}`);
+      const rawMembers = Array.isArray(args.members)
+        ? args.members
+        : (typeof args.members === "string" ? args.members.split(",") : []);
+      const members = rawMembers
+        .map((member) => String(member || "").trim().toLowerCase())
+        .filter(Boolean);
+      for (const member of members) {
+        if (!ADAPTER_ID_RE.test(member) || member === "__proto__") {
+          throw new Error(`INVALID_COUNCIL_MEMBER: "${member}"`);
+        }
+      }
+      const timeoutMs = Math.min(1_800_000, Math.max(1_000, Number(args.timeoutMs) || 900_000));
+      const cliArgs = [
+        "brain",
+        "council",
+        mode === "symmetric" ? "--symmetric" : "--blind",
+        `--question=${question}`,
+        `--tier=${tier}`,
+      ];
+      if (members.length > 0) cliArgs.push(`--members=${members.join(",")}`);
+      if (mode === "symmetric" && args.save === true) cliArgs.push("--save");
+      if (mode === "symmetric" && String(args.ledger || "").trim()) {
+        cliArgs.push(`--ledger=${resolveWorkspaceBoundedPath(String(args.ledger).trim(), { mustExist: false })}`);
+      }
+      const { parsed, exitCode } = await runBrainCliAsync(cliArgs, timeoutMs);
+      const policy = loadPolicy(MCP_WORKSPACE_ROOT);
+      const requested = members.length > 0 ? members : (Array.isArray(parsed.requestedMembers) ? parsed.requestedMembers : policy.activeAdapters);
+      const dsh = { exitCode, coverage: councilCoverage(parsed, requested, policy) };
+      // A symmetric council result is a sealed envelope: adding any top-level field invalidates
+      // envelopeSha256. Sealed envelopes are returned byte-identical to the CLI output.
+      if (parsed && typeof parsed === "object" && typeof parsed.envelopeSha256 === "string") {
+        return parsed;
+      }
+      return { ...parsed, dsh };
+      })();
+    }
+
+    case "agent_governor_council_preflight": {
+      const policy = loadPolicy(MCP_WORKSPACE_ROOT);
+      const health = loadHealth();
+      const requested = parseMemberList(args.members);
+      const members = requested.length > 0
+        ? requested
+        : [...new Set([...(policy.council?.defaultMembers || []), ...(policy.activeAdapters || [])])];
+      const executor = String(policy.roles?.executor || "dsh").toLowerCase();
+      const executorFamily = String(policy.adapters?.[executor]?.family || "deepseek").toLowerCase();
+      const providers = members.map((id) => {
+        const spec = policy.adapters?.[id] || null;
+        const enabled = isAdapterEnabled(policy, id);
+        const available = spec ? isAdapterAvailable(id, spec) : false;
+        const circuitOpen = Boolean(isCircuitOpen(health, id));
+        const entry = health.adapters?.[id] || {};
+        const quarantine = adapterQuarantineState(health, id);
+        return {
+          id,
+          family: spec?.family || "",
+          app: spec?.app || "",
+          enabled,
+          available,
+          circuitOpen,
+          circuitOpenUntil: entry.circuitOpenUntil || null,
+          consecutiveFailures: entry.consecutiveFailures || 0,
+          quarantined: Boolean(quarantine.quarantined),
+          quarantineUntil: quarantine.until || null,
+          lastErrorClass: entry.lastErrorClass || null,
+          councilMode: String(spec?.app || "") === "mcode" ? "council-general" : "audit",
+          ready: Boolean(enabled && available && !circuitOpen && !quarantine.quarantined),
+        };
+      });
+      return {
+        generatedAt: new Date().toISOString(),
+        executor,
+        executorFamily,
+        quorum: policy.quorum?.minIndependentVerifiers ?? policy.minIndependentVerifiers ?? null,
+        requested: members,
+        providers,
+        ready: providers.filter((provider) => provider.ready).map((provider) => provider.id),
+        missing: providers.filter((provider) => !provider.ready).map((provider) => ({
+          id: provider.id,
+          family: provider.family,
+          reason: !provider.enabled
+            ? "disabled"
+            : !provider.available
+              ? "cli-unavailable"
+              : provider.circuitOpen
+                ? "circuit-open"
+                : provider.quarantined
+                  ? "quarantined"
+                  : "unknown",
+        })),
+        independentFamilies: [...new Set(
+          providers
+            .filter((provider) => provider.ready && provider.family && provider.family.toLowerCase() !== executorFamily)
+            .map((provider) => provider.family.toLowerCase())
+        )].sort(),
+        note: "DSH is the executor. Any DSH response is self-review and never counts as an independent family.",
+      };
     }
 
     default:
@@ -409,14 +822,24 @@ if (isDirectEntrypoint) {
       if (req.method === "tools/call") {
         const toolName = req.params?.name;
         const toolArgs = req.params?.arguments || {};
-        const out = handleMcpToolCall(toolName, toolArgs);
-        sendJsonRpc({
-          jsonrpc: "2.0",
-          id: req.id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
-          },
-        });
+        Promise.resolve()
+          .then(() => handleMcpToolCall(toolName, toolArgs))
+          .then((out) => {
+            sendJsonRpc({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+              },
+            });
+          })
+          .catch((err) => {
+            sendJsonRpc({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: -32603, message: String(err?.message || err) },
+            });
+          });
         return;
       }
 

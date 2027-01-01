@@ -437,6 +437,7 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
   assert.equal(typeof stMod.reconcileAuditReceipts, 'function', 'reconcileAuditReceipts must be exported');
 
   const tmpReceipts = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pd-receipts-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pd-home-'));
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pd-ws-'));
   const policy = {
     primaryBrain: 'antigravity',
@@ -466,7 +467,7 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
     assert.equal(req1.status, 'in_progress');
 
     // While in_progress (no atomic receipt file), reconcile MUST NOT credit
-    stMod.reconcileAuditReceipts(state, policy, snap1, { receiptDir: tmpReceipts });
+    stMod.reconcileAuditReceipts(state, policy, snap1, { receiptDir: tmpReceipts, home: tmpHome });
     assert.equal(state.auditReceipts.length, 0, 'in_progress audit must NOT be credited');
     assert.equal(state.lastSecondBrainProStep, 0);
 
@@ -480,9 +481,9 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
       family: 'openai',
       verdict: 'PASS',
       finished_at: new Date().toISOString(),
-    }, { receiptDir: tmpReceipts });
+    }, { receiptDir: tmpReceipts, home: tmpHome });
 
-    const rec1 = stMod.reconcileAuditReceipts(state, policy, snap1, { receiptDir: tmpReceipts });
+    const rec1 = stMod.reconcileAuditReceipts(state, policy, snap1, { receiptDir: tmpReceipts, home: tmpHome });
     assert.equal(rec1.credited.length, 1);
     assert.equal(state.auditReceipts.length, 1);
     assert.equal(state.auditReceipts[0].audit_id, 'async-aud-001');
@@ -507,16 +508,19 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
       family: 'deepseek',
       verdict: 'PASS',
       finished_at: new Date().toISOString(),
-    }, { receiptDir: tmpReceipts });
+    }, { receiptDir: tmpReceipts, home: tmpHome });
 
     // Mutate 1 byte!
     fs.writeFileSync(path.join(tmpWs, 'app.mjs'), 'export const v = 2;\n', 'utf8');
     const snap2 = auditSnapshot(tmpWs);
     assert.notEqual(snap2.rev, snap1.rev);
 
-    const rec2 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts });
+    const rec2 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts, home: tmpHome });
     assert.equal(rec2.credited.length, 0, 'Stale receipt after 1-byte mutation MUST NOT be credited');
-    assert.ok(rec2.rejected.some(r => r.audit_id === 'async-aud-002' && r.reason === 'toctou-digest-mismatch'));
+    assert.ok(
+      rec2.pending.some(r => r.audit_id === 'async-aud-002'),
+      'A request/receipt for another revision must remain pending, never be credited or discarded'
+    );
 
     // D3: Adversarial — fake exit 0 without atomic receipt for persisted request is rejected
     stMod.persistAuditRequest(state, {
@@ -528,11 +532,12 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
       family: 'deepseek',
       receiptDir: tmpReceipts,
     });
-    const rec3 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts });
+    const rec3 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts, home: tmpHome });
     assert.equal(rec3.credited.length, 0, 'Missing atomic receipt must NEVER credit even if task exited 0');
 
-    // D4: Adversarial — receipt with mismatched workspace_id or REJECT verdict fails closed
-    stMod.writeAtomicAuditReceipt({
+    // D4: Adversarial — a receipt for another workspace cannot claim an audit_id bound to a
+    // persisted request; the request stays pending rather than being silently consumed.
+    assert.throws(() => stMod.writeAtomicAuditReceipt({
       audit_id: 'async-aud-003',
       workspace_id: '/some/other/workspace',
       evidence_digest: snap2.rev,
@@ -541,12 +546,13 @@ test('Pillar D1-D4: persisted request + atomic digest-bound receipt accredits as
       family: 'deepseek',
       verdict: 'PASS',
       finished_at: new Date().toISOString(),
-    }, { receiptDir: tmpReceipts });
-    const rec4 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts });
+    }, { receiptDir: tmpReceipts, home: tmpHome }), /RECEIPT_REQUEST_CONFLICT/);
+    const rec4 = stMod.reconcileAuditReceipts(state, policy, snap2, { receiptDir: tmpReceipts, home: tmpHome });
     assert.equal(rec4.credited.length, 0);
-    assert.ok(rec4.rejected.some(r => r.audit_id === 'async-aud-003' && r.reason === 'workspace-mismatch'));
+    assert.ok(rec4.pending.some(r => r.audit_id === 'async-aud-003'));
   } finally {
     fs.rmSync(tmpReceipts, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
@@ -803,15 +809,17 @@ test('Codex-F01-F10: veto invalidates auditReceipts, collision refuses overwrite
 
   // F03: failover receipt without explicit tier is rejected (failover-provenance-unknown)
   const tmpRcpt = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cf03-'));
+  const tmpRcptHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cf03-home-'));
   try {
     const stF3 = stMod.defaultState();
     stMod.persistAuditRequest(stF3, { audit_id: 'f03-1', workspace_id: '/repo-a', evidence_digest: 'rev-a', tier: 'frontier', adapter: 'codex', family: 'openai', receiptDir: tmpRcpt });
-    stMod.writeAtomicAuditReceipt({ audit_id: 'f03-1', workspace_id: '/repo-a', evidence_digest: 'rev-a', tier: '', adapter: 'dsh', family: 'deepseek', verdict: 'PASS', finished_at: new Date().toISOString() }, { receiptDir: tmpRcpt });
-    const rec = stMod.reconcileAuditReceipts(stF3, policy, { root: '/repo-a', rev: 'rev-a' }, { receiptDir: tmpRcpt });
+    stMod.writeAtomicAuditReceipt({ audit_id: 'f03-1', workspace_id: '/repo-a', evidence_digest: 'rev-a', tier: '', adapter: 'dsh', family: 'deepseek', verdict: 'PASS', finished_at: new Date().toISOString() }, { receiptDir: tmpRcpt, home: tmpRcptHome });
+    const rec = stMod.reconcileAuditReceipts(stF3, policy, { root: '/repo-a', rev: 'rev-a' }, { receiptDir: tmpRcpt, home: tmpRcptHome });
     assert.equal(rec.credited.length, 0);
     assert.ok(rec.rejected.some((r) => r.reason === 'failover-provenance-unknown'));
   } finally {
     fs.rmSync(tmpRcpt, { recursive: true, force: true });
+    fs.rmSync(tmpRcptHome, { recursive: true, force: true });
   }
 
   // F04: unresolvable currentSnap (null) on mutating obligation MUST fail closed

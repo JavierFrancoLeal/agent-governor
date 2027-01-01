@@ -178,6 +178,14 @@ export function buildSymmetricEnvelope({
   const inputSha256 = sha256Hex(inputPayload);
   const deviationMatrix = classifyDeviations(results);
   const participatingFamilies = [...new Set(results.filter((r) => r?.status === 'ok').map((r) => r.family).filter(Boolean))].sort();
+  const okResults = results.filter((r) => r?.status === 'ok');
+  const answeredAdapters = new Set(okResults.map((r) => r?.adapter));
+  const coverage = {
+    requested: requestedMembers.length,
+    responded: okResults.length,
+    complete: requestedMembers.every((id) => answeredAdapters.has(id)),
+    missing: requestedMembers.filter((id) => !answeredAdapters.has(id)),
+  };
 
   const arbiterFamily =
     arbiterResolution && typeof arbiterResolution.family === 'string' && arbiterResolution.family.trim()
@@ -209,6 +217,7 @@ export function buildSymmetricEnvelope({
     parallel: true,
     createdAt,
     inputSha256,
+    coverage,
     question: String(question || ''),
     requestedMembers: [...requestedMembers],
     results,

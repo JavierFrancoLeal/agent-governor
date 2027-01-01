@@ -1,11 +1,12 @@
 // Multi-app role policy, family-independence enforcement, and fallback/arbiter resolution.
 // Stored at ~/.agent-governor/policy.json (global, with ~/.brain-coordinator fallback) and optional <repo>/.agent-governor/policy.json overrides.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, resolveGovernorHome } from './health.mjs';
+import { signPolicy, verifyPolicyBytes } from './receipt-integrity.mjs';
 
 export const HOME_DIR = resolveGovernorHome();
 export const GLOBAL_POLICY_PATH = join(
@@ -13,13 +14,32 @@ export const GLOBAL_POLICY_PATH = join(
   'policy.json',
 );
 
-export function readOperatorPolicy(policyPath = GLOBAL_POLICY_PATH) {
+export function resolveOperatorPolicyPath(policyPath = GLOBAL_POLICY_PATH) {
   if (policyPath === GLOBAL_POLICY_PATH && !existsSync(policyPath) &&
       !process.env.AGENT_GOVERNOR_HOME && !process.env.BRAIN_COORDINATOR_HOME) {
-    policyPath = join(homedir(), '.brain-coordinator', 'policy.json');
+    return join(homedir(), '.brain-coordinator', 'policy.json');
   }
+  return policyPath;
+}
+
+function policyTrustRootForPath(policyPath) {
+  if (policyPath === GLOBAL_POLICY_PATH) {
+    return process.env.AGENT_GOVERNOR_HOME || join(homedir(), '.agent-governor');
+  }
+  return dirname(policyPath);
+}
+
+export function readOperatorPolicy(policyPath = GLOBAL_POLICY_PATH) {
+  policyPath = resolveOperatorPolicyPath(policyPath);
   if (!existsSync(policyPath)) return {};
-  const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
+  const rawBytes = readFileSync(policyPath);
+  const trustRoot = policyTrustRootForPath(policyPath);
+  const hasPinnedPublicKey = existsSync(join(trustRoot, 'trust', 'receipt-signing-pub.pem'));
+  if (hasPinnedPublicKey) {
+    const verified = verifyPolicyBytes(rawBytes, { home: trustRoot, policyPath });
+    if (!verified.ok) throw new Error(`AGENT_GOVERNOR_POLICY_INTEGRITY: ${verified.reason}`);
+  }
+  const parsed = JSON.parse(rawBytes.toString('utf8'));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid policy');
   if (parsed.activeAdapters !== undefined && !Array.isArray(parsed.activeAdapters)) {
     throw new Error('Invalid policy: activeAdapters must be an array of adapter IDs');
@@ -55,6 +75,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'GEMINI',
         costTier: 'subscription',
+        costWeight: 3,
         privacy: 'local-cli',
         capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
       },
@@ -67,6 +88,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'CODEX',
         costTier: 'subscription',
+        costWeight: 2,
         privacy: 'local-cli',
         capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
       },
@@ -79,6 +101,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'DEEPSEEK',
         costTier: 'api-low',
+        costWeight: 1,
         privacy: 'local-cli',
         capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
       },
@@ -91,6 +114,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'CLAUDE',
         costTier: 'subscription',
+        costWeight: 2,
         privacy: 'local-cli',
         capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
       },
@@ -101,6 +125,7 @@ export function defaultPolicy() {
         route: 'openrouter',
         ledgerOwner: 'EMBER',
         costTier: 'api-payg',
+        costWeight: 1,
         privacy: 'external-api',
         capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
       },
@@ -112,6 +137,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'MISTRAL',
         costTier: 'free-cli',
+        costWeight: 0,
         privacy: 'local-cli',
         capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
       },
@@ -124,6 +150,7 @@ export function defaultPolicy() {
         route: 'native-cli',
         ledgerOwner: 'MINIMAX',
         costTier: 'subscription',
+        costWeight: 1,
         privacy: 'local-cli',
         capabilities: { read: true, write: true, test: true, resume: true, auditOnly: false },
       },
@@ -150,7 +177,8 @@ export function getEconomicRoutingAdvice(policy, { nowMs = Date.now(), health = 
   const deepseekWindow = isDeepSeekOffPeakUtc(nowMs);
   const rankFor = (id, spec) => {
     const open = Boolean(health && isCircuitOpen(health, id, nowMs));
-    if (open) return 99;
+    const quarantine = health ? adapterQuarantineState(health, id, nowMs) : { quarantined: false };
+    if (open || quarantine.quarantined) return 99;
     const tier = String(spec?.costTier || 'api-payg');
     if (tier === 'subscription') return 1;
     if (tier === 'free-cli') return 2;
@@ -162,15 +190,23 @@ export function getEconomicRoutingAdvice(policy, { nowMs = Date.now(), health = 
     .map(id => {
       const spec = policy.adapters[id];
       const circuitOpen = Boolean(health && isCircuitOpen(health, id, nowMs));
+      const quarantine = health ? adapterQuarantineState(health, id, nowMs) : { quarantined: false };
+      const quarantined = Boolean(quarantine.quarantined);
       const isDeepSeek = spec?.family === 'deepseek';
+      const costWeightRaw = typeof spec?.costWeight === 'number' ? spec.costWeight : NaN;
+      const costWeight = Number.isFinite(costWeightRaw) ? costWeightRaw : null;
       return {
         id,
         family: spec?.family || 'unknown',
         costTier: spec?.costTier || 'unknown',
+        costWeight,
         circuitOpen,
+        quarantined,
         priority: rankFor(id, spec),
         note: circuitOpen
           ? 'circuit-open'
+          : quarantined
+            ? 'quarantined (consecutive failures >= 5)'
           : isDeepSeek
             ? deepseekWindow.offPeak
               ? 'off-peak 50% discount active'
@@ -182,7 +218,11 @@ export function getEconomicRoutingAdvice(policy, { nowMs = Date.now(), health = 
                 : 'metered',
       };
     })
-    .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    .sort((a, b) =>
+      a.priority - b.priority ||
+      (a.costWeight ?? 99) - (b.costWeight ?? 99) ||
+      a.id.localeCompare(b.id),
+    );
   return {
     utcTime: deepseekWindow.utcTime,
     deepseekOffPeak: deepseekWindow.offPeak,
@@ -192,7 +232,7 @@ export function getEconomicRoutingAdvice(policy, { nowMs = Date.now(), health = 
   };
 }
 
-function deepMerge(base, override) {
+export function deepMerge(base, override) {
   if (!override || typeof override !== 'object' || Array.isArray(override)) return base;
   const out = { ...base };
   for (const [k, v] of Object.entries(override)) {
@@ -213,6 +253,29 @@ export function isAdapterEnabled(policy, adapterId) {
     return false;
   }
   return true;
+}
+
+export const ADAPTER_QUARANTINE_COOLDOWN_MS = Math.max(
+  60_000,
+  Number(process.env.AGENT_GOVERNOR_QUARANTINE_COOLDOWN_MS) || 15 * 60_000
+);
+
+/** Time-bounded quarantine: after the cooldown a quarantined adapter gets a half-open retry. */
+export function adapterQuarantineState(health, id, nowMs = Date.now()) {
+  const entry = health?.adapters?.[id];
+  const failures = Number(entry?.consecutiveFailures || 0);
+  if (!Number.isFinite(failures) || failures < 5) {
+    return { quarantined: false, failures, until: null };
+  }
+  const lastErrorAt = Date.parse(String(entry?.lastErrorAt || ""));
+  if (Number.isFinite(lastErrorAt)) {
+    const until = lastErrorAt + ADAPTER_QUARANTINE_COOLDOWN_MS;
+    if (nowMs >= until) return { quarantined: false, failures, until: new Date(until).toISOString(), halfOpen: true };
+    return { quarantined: true, failures, until: new Date(until).toISOString() };
+  }
+  // Missing/unparseable timestamp (older or externally written health entry): treat as
+  // half-open retry instead of permanent quarantine.
+  return { quarantined: false, failures, until: null, halfOpen: true };
 }
 
 export function loadPolicy(repoRoot = '', policyPath = GLOBAL_POLICY_PATH) {
@@ -246,6 +309,18 @@ export function savePolicy(policy, policyPath = GLOBAL_POLICY_PATH) {
   const tmp = `${policyPath}.${randomUUID()}`;
   writeFileSync(tmp, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
   renameSync(tmp, policyPath);
+  const trustRoot = policyTrustRootForPath(policyPath);
+  const signaturePath = `${policyPath}.sig`;
+  try {
+    if (existsSync(join(trustRoot, 'trust', 'receipt-signing-key.pem'))) {
+      signPolicy(policyPath, { home: trustRoot });
+    } else if (existsSync(signaturePath)) {
+      rmSync(signaturePath, { force: true });
+    }
+  } catch {
+    // Keep any existing sidecar: with a pinned verification key a stale or missing signature
+    // must fail closed when the policy is read, never silently downgrade verification.
+  }
   return policyPath;
 }
 
@@ -255,7 +330,7 @@ export function isAdapterEligible(policy, adapterId, { requireWrite = false, isA
   if (!isAdapterEnabled(policy, adapterId)) {
     return { ok: false, reason: `Adapter ${adapterId} is disabled in policy` };
   }
-  if (requireWrite && !spec.capabilities?.write) {
+  if (requireWrite && (spec.capabilities?.write !== true || spec.capabilities?.auditOnly === true)) {
     return { ok: false, reason: `Adapter ${adapterId} does not support write execution` };
   }
   if (spec.privacy === 'external-api' && !policy.privacy?.allowExternalApi) {
@@ -295,6 +370,16 @@ export function resolveRoles(policy, {
       if (health && isCircuitOpen(health, id, nowMs)) {
         skipped.push({ id, reason: `circuit-open until ${health.adapters[id].circuitOpenUntil}` });
         continue;
+      }
+      if (health) {
+        const quarantine = adapterQuarantineState(health, id, nowMs);
+        if (quarantine.quarantined) {
+          skipped.push({
+            id,
+            reason: `quarantined (${quarantine.failures} consecutive failures${quarantine.until ? ` until ${quarantine.until}` : ''})`,
+          });
+          continue;
+        }
       }
       const check = isAdapterEligible(policy, id, { requireWrite, isAvailable });
       if (!check.ok) {

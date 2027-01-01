@@ -918,7 +918,7 @@ test('P1: a verdict line quoted in the summary never overrides the structured ve
   assert.ok(state.byProvider.minimax.lastStep > 0, 'the structured PASS must be credited');
 });
 
-test('P2: an incompatible council request is not recorded as a provider failure', () => {
+test('P2: a symmetric council uses MiniMax general council route and records no provider failure', () => {
   const home = tempHome();
   const binDir = path.join(home, '.local', 'bin');
   fs.mkdirSync(binDir, { recursive: true });
@@ -938,11 +938,14 @@ test('P2: an incompatible council request is not recorded as a provider failure'
     },
   });
   assert.equal(res.status, 0, res.stderr);
-  assert.match(res.stdout, /MINIMAX_PROMPT_UNSUPPORTED/);
+  assert.match(res.stdout, /"mode": "symmetric-council"/);
+  assert.match(res.stdout, /"adapter": "minimax"/);
+  assert.match(res.stdout, /"status": "ok"/);
+  assert.doesNotMatch(res.stdout, /MINIMAX_PROMPT_UNSUPPORTED/);
   const healthPath = path.join(home, '.agent-governor', 'health.json');
   const health = fs.existsSync(healthPath) ? JSON.parse(fs.readFileSync(healthPath, 'utf8')) : { adapters: {} };
   const entry = (health.adapters || {}).minimax || {};
-  assert.equal(entry.failures || 0, 0, 'an incompatible request must not count as a provider failure');
+  assert.equal(entry.failures || 0, 0, 'a general council route must not count as a provider failure');
   assert.equal(entry.consecutiveFailures || 0, 0);
   assert.equal(entry.circuitOpenUntil || '', '', 'and must never open the circuit');
 });

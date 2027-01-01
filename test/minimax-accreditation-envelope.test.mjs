@@ -906,6 +906,30 @@ test('R5-2: an envelope that declares a reflex tier never earns a pro vote', () 
   assert.equal(state.metrics.flashAudits, 1);
 });
 
+test('F05: a flash model declared standard is demoted to reflex and never earns a pro vote', () => {
+  const state = coreState.defaultState();
+  state.lastProMutationStep = 3;
+  const text = JSON.stringify({
+    auditor: 'dsh',
+    family: 'deepseek',
+    tier: 'standard',
+    model: 'deepseek-flash',
+    status: 'ok',
+    revision: 'rev-1',
+    verdict: 'PASS',
+    audit: 'VERDICT: PASS',
+  });
+  coreState.applyAuditOutcome(
+    state,
+    POLICY,
+    { provider: 'dsh', tier: 'pro', detail: 'd', isBrainAudit: true },
+    { provided: true, text },
+    { hasError: false, stepIdx: 5, snap: SNAP, origin: 'direct' },
+  );
+  assert.equal(state.byProvider.dsh.lastProStep, 0, 'a flash model never earns a pro vote even at standard tier');
+  assert.equal(state.metrics.flashAudits, 1);
+});
+
 test('R5-3: an envelope with a field of the wrong type is telemetry, never a vote', () => {
   for (const bad of [{ root: 42 }, { status: 42 }, { family: 7 }, { tier: [] }]) {
     const state = coreState.defaultState();

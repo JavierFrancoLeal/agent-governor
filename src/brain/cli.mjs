@@ -15,14 +15,14 @@ import {
   saveCheckpoint,
   verifyPlainWorkspaceBaseline,
 } from './coordinator.mjs';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { GLOBAL_POLICY_PATH, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
+import { dirname, join } from 'node:path';
+import { GLOBAL_POLICY_PATH, adapterQuarantineState, defaultPolicy, getEconomicRoutingAdvice, isAdapterEligible, isAdapterEnabled, loadPolicy, readOperatorPolicy, resolveRoles, savePolicy } from './policy.mjs';
 import { addCommitment, closeCommitment, getCommitmentsSummary } from './commitments.mjs';
-import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable, terminateActiveSubprocesses } from './adapters.mjs';
+import { detectMinimaxPtcConflict, getAdapterContract, invokeAdapter, isAdapterAvailable, probeAdapterQuota, terminateActiveSubprocesses } from './adapters.mjs';
 import { runBrainDoctor } from './doctor.mjs';
 import { inferFamilyFromModel, listResolvedModels, resolveModelForAdapter } from './models.mjs';
 import { classifyTaskTier, deriveAuditObligation, isCouncilEligibleAdapter, evaluateGovernanceCouncilGate } from './task-router.mjs';
@@ -30,7 +30,7 @@ import { writeAtomicAuditReceipt } from '../hooks/brain-coordinator-state.mjs';
 import { extractCouncilClaims, evaluateSynthesisCoverage } from './council-coverage.mjs';
 import { evaluateShadowRuleGraduation, isShadowDecisionHistoryWithinBudget } from '../hooks/shadow-router.mjs';
 import { buildScorecard, formatScorecardText } from '../hooks/shadow-scorecard.mjs';
-import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, summarizeHealth } from './health.mjs';
+import { isCircuitOpen, loadHealth, recordFailure, recordSuccess, resetAdapterHealth, resolveGovernorHome, summarizeHealth } from './health.mjs';
 import { buildCapsule } from './capsule.mjs';
 import { checkBackpackBudget } from './budget.mjs';
 import { runCapabilityRadar } from './radar.mjs';
@@ -104,6 +104,23 @@ export function isOwnAuditWriterLock(activeWriter, env = process.env) {
   const callerFam = rawCaller === 'mcode' ? 'minimax' : rawCaller;
   const expectedOwner = ownerByFamily[callerFam] || '';
   return Boolean(expectedOwner && String(activeWriter.owner || '').toUpperCase() === expectedOwner);
+}
+
+export function saveEmpiricalLeaderboardSnapshot(board, { outputPath = '' } = {}) {
+  if (!board || typeof board !== 'object' || !Array.isArray(board.overall)) {
+    throw new Error('INVALID_LEADERBOARD_SNAPSHOT');
+  }
+  const outPath = outputPath || join(resolveGovernorHome(), 'leaderboard.json');
+  mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
+  const tmp = `${outPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(board, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, outPath);
+    return outPath;
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
 }
 
 function isSelfProcessOrAncestor(pid) {
@@ -493,7 +510,24 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       ...(halfLifeDays ? { halfLifeDays } : {}),
     });
     const fallbackOrder = buildFallbackOrder(board, domainFilter || 'security_governance', { optimizeFor });
-    console.log(JSON.stringify({ ...board, fallbackOrder }, null, 2));
+    const output = { ...board, fallbackOrder };
+    if (flags.save) {
+      if (!flags['all-repos']) {
+        // A cwd-scoped or single-repo board must never silently replace the global
+        // all-repos empirical snapshot consumed by the pool.
+        output.snapshotSaveError = 'SNAPSHOT_SAVE_REQUIRES_ALL_REPOS';
+        process.stderr.write('[agent-governor] WARN leaderboard snapshot not saved: --save requires --all-repos\n');
+      } else {
+        try {
+          saveEmpiricalLeaderboardSnapshot(output);
+        } catch (err) {
+          // --save is a convenience side effect: a write failure must not break the read path.
+          process.stderr.write(`[agent-governor] WARN leaderboard snapshot not saved: ${err?.message || String(err)}\n`);
+          output.snapshotSaveError = String(err?.message || err);
+        }
+      }
+    }
+    console.log(JSON.stringify(output, null, 2));
     return;
   }
 
@@ -668,6 +702,9 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     }
     const board = buildEmpiricalLeaderboard({ repoRoots: [process.cwd()], driverProbes });
     const empiricalFallback = buildFallbackOrder(board, 'security_governance', { optimizeFor: 'efficiency' });
+    // `route` is a read-only view. The all-repos `leaderboard --save` command is the
+    // single authoritative writer of the empirical snapshot; saving a cwd-scoped board
+    // here would silently overwrite the global empirical evidence.
     console.log(
       JSON.stringify(
         {
@@ -1177,7 +1214,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         'Usage: brain-coordinator council [--blind | --symmetric] "<question>" [--members antigravity,codex,dsh] [--ledger <path>]',
       );
     }
-    const policy = loadPolicy();
+    const policy = loadPolicy(process.env.AGENT_GOVERNOR_WORKSPACE || process.cwd());
     const health = loadHealth();
     const defaultMembers = isSymmetric
       ? (policy.council?.defaultMembers || policy.activeAdapters)
@@ -1216,6 +1253,11 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           ordered[idx] = { adapter: id, status: 'circuit-open', until: health.adapters[id].circuitOpenUntil };
           continue;
         }
+        const quarantine = adapterQuarantineState(health, id, Date.now());
+        if (quarantine.quarantined) {
+          ordered[idx] = { adapter: id, status: 'quarantined', until: quarantine.until };
+          continue;
+        }
         const spec = elig.spec;
         const derivedSymmetricTier =
           councilObligation.tier === 'frontier'
@@ -1242,7 +1284,15 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             'Answer independently from first principles. Be concise, concrete, and structured.\n\n' +
             question;
         pending.push(
-          invokeAdapter(id, spec, { mode: isSymmetric ? 'audit' : 'council', root: memberRoom, prompt, tier: memberTier })
+          invokeAdapter(id, spec, {
+            // `mcode exec review` only accepts a diff audit. For a general
+            // symmetric council question, MiniMax uses its read-only general
+            // council mode and still receives the required JSON schema.
+            mode: isSymmetric && String(spec.app || '') !== 'mcode' ? 'audit' : 'council',
+            root: memberRoom,
+            prompt,
+            tier: memberTier,
+          })
             .then(output => {
               recordSuccess(id);
               ordered[idx] = {
@@ -1309,7 +1359,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
           process.exitCode = 2;
         }
       } else {
-        console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom: cleanRoomRoot, results: ordered, health: summarizeHealth() }, null, 2));
+        console.log(JSON.stringify({ mode: 'blind-council', isolation: 'silo', parallel: true, cleanRoom: cleanRoomRoot, requestedMembers: requested, results: ordered, health: summarizeHealth() }, null, 2));
       }
     } finally {
       try { rmSync(cleanRoomRoot, { recursive: true, force: true }); } catch {}
@@ -1353,6 +1403,13 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       health: loadHealth(),
       isAvailable: isAdapterAvailable,
     });
+    const adapterQuota = {};
+    const quotaAdapterIds = Array.isArray(policy.activeAdapters)
+      ? policy.activeAdapters
+      : Object.keys(policy.adapters || {});
+    for (const id of quotaAdapterIds) {
+      if (policy.adapters?.[id]) adapterQuota[id] = probeAdapterQuota(id, policy.adapters[id]);
+    }
     console.log(
       JSON.stringify(
         {
@@ -1369,6 +1426,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             arbiter: roles.arbiter.id || 'vacant',
           },
           health: summarizeHealth(),
+          quota: adapterQuota,
         },
         null,
         2,
@@ -1602,13 +1660,19 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
     const priorExecutorFamily = inheritPriorExecFamily ? (priorCp?.executorFamily || '') : '';
     const cleanGitTree = isGit && !String(capsule.changes || '').trim();
     const headCommitFallback = cleanGitTree ? buildAuditHeadCommitFallback(root) : null;
+    const requestedPrompt = typeof flags.prompt === 'string' ? flags.prompt.trim() : '';
+    if (isolation === 'silo' && requestedPrompt) {
+      process.stderr.write(
+        '[agent-governor] clean-room silo: operator prompt omitted from the auditor payload to prevent leaking prior audit history; use --isolation=shared to forward it.\n'
+      );
+    }
     const promptPayload =
       isolation === 'silo'
         ? {
             isolation: 'silo',
             workspace_type: workspaceType,
             revision: auditedRevision,
-            objective: capsule.objective,
+            objective: 'Independent read-only audit of the current staged revision.',
             changes: capsule.changes,
             ...(headCommitFallback || {}),
             ...(plainCheck ? { plain_diff: plainCheck.diff } : {}),
@@ -1617,7 +1681,8 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             isolation: 'shared',
             workspace_type: workspaceType,
             revision: auditedRevision,
-            objective: capsule.objective,
+            objective: capsule.objective || requestedPrompt,
+            ...(requestedPrompt ? { request: requestedPrompt } : {}),
             changes: capsule.changes,
             ...(headCommitFallback || {}),
             ...(plainCheck ? { plain_diff: plainCheck.diff } : {}),
@@ -1640,9 +1705,36 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       `Independent cross-family read-only audit (${isolation === 'silo' ? 'CLEAN-ROOM SILO: judge ONLY from real files/diff/tests' : 'SHARED CONTEXT'}). ` +
       scopeInstruction +
       contractHint +
-      JSON.stringify(promptPayload);
+      JSON.stringify(promptPayload) +
+      '\n\nMandatory final answer format: end with one standalone line containing exactly ' +
+      '`VERDICT: PASS` when there are no blocking findings, or `VERDICT: REJECT` when there are blocking findings. ' +
+      'Do not omit the verdict line and do not invent an approval: findings must cite concrete file:line evidence.';
     // P4: `mcode exec review` builds its own reviewer prompt and never receives this one, so every
     // family gets the same prompt and the minimax verdict comes from the structured review.result.
+
+    const explicitAuditorCheck =
+      typeof flags.auditor === 'string' ? flags.auditor.trim().toLowerCase() : '';
+    if (explicitAuditorCheck) {
+      const requestedSpec = policy.adapters?.[explicitAuditorCheck];
+      if (!requestedSpec || !isAdapterAvailable(explicitAuditorCheck, requestedSpec)) {
+        throw new Error(
+          `AUDITOR_UNAVAILABLE: requested auditor "${explicitAuditorCheck}" is not available; refusing silent failover.`
+        );
+      }
+      const currentHealth = loadHealth();
+      if (isCircuitOpen(currentHealth, explicitAuditorCheck)) {
+        throw new Error(
+          `AUDITOR_QUOTA_EXHAUSTED: requested auditor "${explicitAuditorCheck}" has an open circuit until ` +
+            `${currentHealth.adapters?.[explicitAuditorCheck]?.circuitOpenUntil || 'unknown'}; refusing silent failover.`
+        );
+      }
+      const quotaProbe = probeAdapterQuota(explicitAuditorCheck, requestedSpec);
+      if (quotaProbe.ok && quotaProbe.exhausted) {
+        throw new Error(
+          `AUDITOR_QUOTA_EXHAUSTED: requested auditor "${explicitAuditorCheck}" reports exhausted quota via ${quotaProbe.source}; refusing silent failover.`
+        );
+      }
+    }
 
     try {
       const res = await runWithFallback(
@@ -1657,6 +1749,14 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         },
         (id, spec) => invokeAdapter(id, spec, { mode: 'audit', root, prompt: basePrompt, tier }),
       );
+      if (
+        explicitAuditorCheck &&
+        String(res.id || '').toLowerCase() !== explicitAuditorCheck
+      ) {
+        throw new Error(
+          `AUDITOR_FAILOVER_BLOCKED: requested auditor "${explicitAuditorCheck}" but "${res.id}" answered; failover is not credited for quorum.`
+        );
+      }
       if (revision(root, { allowNonGit: !isGit }) !== auditedRevision) {
         recordQuotaInvalidation(res.id, {
           reason: 'WORKTREE_CHANGED_DURING_AUDIT',
@@ -1701,9 +1801,15 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       });
       const effectiveModel = resolveModelForAdapter(res.spec, tier);
       const reportedModel = Object.hasOwn(res.spec, 'actualModel') ? res.spec.actualModel : (effectiveModel.model || '');
+      const rawAuditTier = Object.hasOwn(res.spec, 'actualTier') ? res.spec.actualTier : (effectiveModel.tier || tier);
+      const auditTier =
+        /reflex|flash/i.test(String(reportedModel || '')) &&
+        /^(?:auto:)?(?:standard|frontier)$/i.test(String(rawAuditTier || ''))
+          ? 'reflex'
+          : rawAuditTier;
       const auditMeta = {
         model: reportedModel,
-        tier: Object.hasOwn(res.spec, 'actualTier') ? res.spec.actualTier : (effectiveModel.tier || tier),
+        tier: auditTier,
         effort: Object.hasOwn(res.spec, 'actualEffort') ? res.spec.actualEffort : (effectiveModel.effort || ''),
       };
       let ledgerRecorded = false;
@@ -1786,9 +1892,10 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       }
       const explicitAuditId = (typeof flags['audit-id'] === 'string' && flags['audit-id'].trim())
         || String(process.env.AGENT_GOVERNOR_AUDIT_ID || '').trim();
+      let writtenReceipt = null;
       if (explicitAuditId && !selfAudit) {
         try {
-          writeAtomicAuditReceipt({
+          const written = writeAtomicAuditReceipt({
             audit_id: explicitAuditId,
             workspace_id: root,
             evidence_digest: auditedRevision,
@@ -1798,6 +1905,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             verdict: auditVerdict,
             finished_at: new Date().toISOString(),
           });
+          writtenReceipt = written?.receipt || null;
         } catch (err) {
           process.stderr.write(`[agent-governor] atomic receipt write warning: ${err?.message || String(err)}\n`);
         }
@@ -1812,6 +1920,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
         JSON.stringify(
           {
             workspace_type: workspaceType,
+            ...(isolation === 'silo' && requestedPrompt ? { promptOmitted: true } : {}),
             ...(plainCheck ? { manifest_digest: plainCheck.manifest.digest, baseline_path: plainCheck.baselinePath, plain_diff: plainCheck.diff } : {}),
             auditor: res.id,
             ...(selfAudit ? { selfAudit: true } : {}),
@@ -1821,9 +1930,17 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
             model: reportedModel,
             status: 'ok',
             verdict: auditVerdict,
+            finished_at: new Date().toISOString(),
             isolation,
             root,
             revision: auditedRevision,
+            receiptWritten: Boolean(writtenReceipt),
+            ...(writtenReceipt
+              ? {
+                  receiptNonce: writtenReceipt.nonce,
+                  receiptSignature: writtenReceipt.signature,
+                }
+              : {}),
             audit: res.output,
           },
           null,

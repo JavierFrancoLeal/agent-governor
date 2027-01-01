@@ -188,7 +188,7 @@ export function project(cwd, { allowNonGit = false } = {}) {
     if (!allowNonGit) throw err;
     const root = realpathSync(cwd);
     const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
-    const dir = join(homedir(), '.agent-governor', 'nongit', key);
+    const dir = join(process.env.AGENT_GOVERNOR_HOME || join(homedir(), '.agent-governor'), 'nongit', key);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return { root, dir, gitDir: null, isGit: false };
   }
@@ -1084,7 +1084,11 @@ function realpathDeepest(targetPath) {
 export function plainBaselinePathFor(root, { storeDir = '' } = {}) {
   const realRoot = realpathSync(root);
   const workspaceId = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
-  const baseDir = resolve(storeDir || process.env.AGENT_GOVERNOR_NONGIT_DIR || join(homedir(), '.agent-governor', 'nongit'));
+  const baseDir = resolve(
+    storeDir ||
+      process.env.AGENT_GOVERNOR_NONGIT_DIR ||
+      join(process.env.AGENT_GOVERNOR_HOME || join(homedir(), '.agent-governor'), 'nongit')
+  );
   // F07: Canonicalize the full target path (including <workspaceId> subdir) so symlinked subdirs cannot escape back into root.
   const baselinePath = realpathDeepest(join(baseDir, workspaceId, 'baseline.json'));
   if (baselinePath === realRoot || baselinePath.startsWith(realRoot + sep)) {

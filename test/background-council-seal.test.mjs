@@ -42,3 +42,43 @@ test('BGS1: background council evaluator rejects unsealed/tampered envelopes wit
   assert.equal(rejected.ok, false, 'an unsealed/tampered envelope must be unusable');
   assert.equal(rejected.audits.length, 0, 'an unsealed/tampered envelope must never credit votes');
 });
+
+test('BGS2: a minimax member returning the structured council schema is credited', async () => {
+  const { buildSymmetricEnvelope } = await import(path.join(REPO_ROOT, 'src/brain/symmetric.mjs'));
+  const { evaluateCouncilOutput } = await import(path.join(REPO_ROOT, 'src/hooks/brain-coordinator-state.mjs'));
+  const envelope = buildSymmetricEnvelope({
+    question: 'MiniMax council structured parity',
+    requestedMembers: ['codex', 'minimax'],
+    results: [
+      {
+        adapter: 'codex',
+        family: 'openai',
+        status: 'ok',
+        tier: 'standard',
+        model: 'gpt-5-sol',
+        output: JSON.stringify({ verdict: 'APPROVE', horizon_risks: [], claims: [], assumptions: [] }),
+      },
+      {
+        adapter: 'minimax',
+        family: 'minimax',
+        status: 'ok',
+        tier: 'standard',
+        model: 'MiniMax-M4',
+        output: JSON.stringify({
+          output: { verdict: 'APPROVE', horizon_risks: [], claims: [], assumptions: [] },
+        }),
+      },
+    ],
+  });
+  const policy = {
+    verifiers: ['codex', 'minimax'],
+    families: { codex: 'openai', minimax: 'minimax' },
+    council: { defaultMembers: ['codex', 'minimax'], memberTiers: {} },
+  };
+  const meta = { requestedMembers: ['codex', 'minimax'] };
+  const evaluated = evaluateCouncilOutput(meta, JSON.stringify(envelope), policy);
+  assert.equal(evaluated.ok, true);
+  const minimaxAudit = evaluated.audits.find((entry) => entry.provider === 'minimax');
+  assert.ok(minimaxAudit, 'a structured minimax council member must produce a vote');
+  assert.equal(minimaxAudit.uncreditableReason, undefined);
+});

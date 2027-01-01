@@ -2,7 +2,7 @@
 // Resolves models dynamically via models.mjs (auto:reflex | auto:standard | auto:frontier)
 // and reads DSH overlays from ~/.brain-coordinator/overlays/ (decoupled from ~/.gemini/config/).
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, readlinkSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -119,18 +119,37 @@ function isUnperformedReviewSummary(summary) {
 }
 
 function collectRepoDiffForMinimax(root, maxBytes = 120_000) {
+  const probe = spawnSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024,
+  });
+  if (probe.error) {
+    return { status: '', diff: '', truncated: true, untrackedCount: 0 };
+  }
+  if (probe.status !== 0 || String(probe.stdout || '').trim() !== 'true') {
+    // Plain (non-git) workspace: there is no git diff to collect; the audit prompt already
+    // carries the plain_diff payload, so this is not a truncated git diff.
+    return { status: '', diff: '', truncated: false, untrackedCount: 0 };
+  }
+  let gitError = null;
   const runGit = (gitArgs) => {
-    const res = spawnSync('git', ['-C', root, ...gitArgs], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
+    const res = spawnSync('git', ['-C', root, ...gitArgs], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (res.error || res.status !== 0) {
+      gitError = gitError || res.error?.message || `git ${gitArgs[0]} exited ${res.status}`;
+      return '';
+    }
     return res.status === 0 ? String(res.stdout || '') : '';
   };
   const status = runGit(['status', '--short']).trim();
-  let diff = runGit(['diff', 'HEAD']);
-  if (!diff.trim()) diff = runGit(['diff']);
-  if (!diff.trim()) diff = runGit(['diff', '--cached']);
+  // Include both staged (HEAD→index) and unstaged (index→worktree) changes: `git diff HEAD`
+  // alone omits a staged change whose worktree copy was reverted and would audit a partial diff.
+  const stagedDiff = runGit(['diff', '--cached']);
+  const unstagedDiff = runGit(['diff']);
+  const diff = [stagedDiff, unstagedDiff].filter((part) => part.trim()).join('\n');
 
   // Include untracked files so brand-new modules are never blind spots in diff-file fallback (P1-3).
-  const untrackedRaw = runGit(['ls-files', '--others', '--exclude-standard']);
-  const untrackedFiles = untrackedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const untrackedRaw = runGit(['ls-files', '--others', '--exclude-standard', '-z']);
+  const untrackedFiles = untrackedRaw.split('\0').filter((s) => s.length > 0);
   const chunks = diff ? [diff] : [];
   let used = diff.length;
   let truncatedBySkip = false;
@@ -139,14 +158,24 @@ function collectRepoDiffForMinimax(root, maxBytes = 120_000) {
       truncatedBySkip = true;
       break;
     }
-    const abs = join(root, rel);
-    try {
-      const st = lstatSync(abs);
-      // Never follow untracked symlinks (P1-2 exfiltration guard) or read huge files into memory.
-      if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes * 2) {
-        truncatedBySkip = true;
-        continue;
-      }
+      const abs = join(root, rel);
+      try {
+        const st = lstatSync(abs);
+        // Never follow untracked symlinks (P1-2 exfiltration guard) or read huge files into memory.
+        if (st.isSymbolicLink() || !st.isFile()) {
+          let linkTarget = '';
+          if (st.isSymbolicLink()) {
+            try { linkTarget = ` -> ${readlinkSync(abs)}`; } catch { linkTarget = ' -> <unreadable>'; }
+          }
+          const note = `\n# untracked ${st.isSymbolicLink() ? 'symlink' : 'non-regular file'} (not followed): ${rel}${linkTarget}\n`;
+          if (used + note.length > maxBytes) truncatedBySkip = true;
+          else { chunks.push(note); used += note.length; }
+          continue;
+        }
+        if (st.size > maxBytes * 2) {
+          truncatedBySkip = true;
+          continue;
+        }
       const content = readFileSync(abs, 'utf8');
       const header = `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n`;
       const room = Math.max(0, maxBytes - used - header.length);
@@ -161,7 +190,7 @@ function collectRepoDiffForMinimax(root, maxBytes = 120_000) {
     }
   }
   const combined = chunks.join('');
-  const truncated = truncatedBySkip || combined.length > maxBytes;
+  const truncated = Boolean(gitError) || truncatedBySkip || combined.length > maxBytes;
   const body = combined.length > maxBytes ? combined.slice(0, maxBytes) + '\n... [diff truncated]\n' : combined;
   return { status, diff: body, truncated, untrackedCount: untrackedFiles.length };
 }
@@ -190,6 +219,29 @@ const MINIMAX_REVIEW_OUTPUT_SCHEMA = JSON.stringify({
   },
 });
 
+const MINIMAX_COUNCIL_OUTPUT_SCHEMA = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'horizon_risks', 'claims', 'assumptions'],
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVE', 'CONCERN', 'BLOCK'] },
+    horizon_risks: { type: 'array', items: { type: 'string' } },
+    claims: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          file: { type: 'string' },
+          line: { type: 'number' },
+          severity: { type: 'string' },
+          falsifiable_check: { type: 'string' },
+        },
+      },
+    },
+    assumptions: { type: 'array', items: { type: 'string' } },
+  },
+});
+
 export function buildMinimaxDiffReviewPrompt({ root, status = '', diff = '', prompt = '' } = {}) {
   return [
     String(prompt || 'Independent cross-family read-only audit (CLEAN-ROOM SILO). Inspect the diff.').trim(),
@@ -215,6 +267,58 @@ function localBin(name) {
   if (resolved) return resolved;
   const res = spawnSync('which', [name], { encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : '';
+}
+
+export function parseAgyUsageOutput(text) {
+  const windows = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const parts = line.split('\t').map((part) => part.trim());
+    if (parts.length < 3 || !parts[0] || !parts[1]) continue;
+    const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(parts[2]);
+    windows.push({
+      scope: parts[0],
+      window: parts[1],
+      remainingPct: pctMatch ? Number(pctMatch[1]) : null,
+      resetAt: parts[3] || null,
+    });
+  }
+  return {
+    windows,
+    exhausted: windows.some((entry) => entry.remainingPct !== null && entry.remainingPct <= 0),
+  };
+}
+
+export function probeAdapterQuota(adapterId, spec) {
+  const app = String(spec?.app || '').toLowerCase();
+  if (app !== 'antigravity') {
+    return {
+      source: 'unavailable',
+      ok: true,
+      windows: [],
+      exhausted: false,
+      note: `${String(adapterId || app || 'adapter')} CLI does not expose a real quota probe`,
+    };
+  }
+  const bin = localBin('agy');
+  if (!bin) {
+    return { source: 'agy-usage', ok: false, windows: [], exhausted: false, error: 'agy binary not found' };
+  }
+  const res = spawnSync(bin, ['usage'], {
+    encoding: 'utf8',
+    timeout: 8000,
+    maxBuffer: 1024 * 1024,
+  });
+  if (res.error || res.status !== 0) {
+    return {
+      source: 'agy-usage',
+      ok: false,
+      windows: [],
+      exhausted: false,
+      error: res.error?.message || `agy usage exited ${res.status}`,
+    };
+  }
+  const parsed = parseAgyUsageOutput(res.stdout);
+  return { source: 'agy-usage', ok: true, windows: parsed.windows, exhausted: parsed.exhausted };
 }
 
 // P4: `mcode exec review` builds its own reviewer prompt and ignores an appended instruction
@@ -543,6 +647,21 @@ export function buildVibeAuditPrompt({ prompt = '', vibeStatus = '', vibeDiff = 
   return vibePromptParts.join('\n');
 }
 
+export function buildAgyAuditPrompt({ prompt = '', agyStatus = '', agyDiff = '' } = {}) {
+  const promptStr = String(prompt || '');
+  const hasEmbeddedDiff = Boolean(String(agyDiff || '').trim()) || promptStr.includes('"head_commit_diff"');
+  const agyPromptParts = [
+    hasEmbeddedDiff
+      ? '[CLEAN-ROOM SILO: Do NOT call shell, bash, or any tools — the complete git status and unified diff are embedded verbatim below. Answer directly with concrete file:line findings and end with VERDICT: PASS or VERDICT: REJECT.]'
+      : '[READ-ONLY TOOL NOTE: do NOT call shell or bash tools; answer from the provided context.]',
+    '',
+    promptStr,
+    ...(agyStatus ? ['', `Git status:\n${agyStatus}`] : []),
+    ...(String(agyDiff || '').trim() ? ['', 'Unified diff:', '```diff', agyDiff, '```'] : []),
+  ];
+  return agyPromptParts.join('\n');
+}
+
 async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
   if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
   const callerReadOnly = String(process.env.BRAIN_AUDITOR_READONLY ?? '').trim();
@@ -690,7 +809,12 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
     const bin = localBin('agy');
     if (!bin) throw new Error('agy binary not found');
     const agyMode = mode === 'execute' ? 'accept-edits' : 'plan';
-    const args = ['-p', prompt, '--mode', agyMode];
+    let agyPrompt = prompt;
+    if (mode !== 'execute') {
+      const { status: agyStatus, diff: agyDiff } = collectRepoDiffForMinimax(root, 900_000);
+      agyPrompt = buildAgyAuditPrompt({ prompt, agyStatus, agyDiff });
+    }
+    const args = ['-p', agyPrompt, '--mode', agyMode];
     if (resolved.model) args.push('--model', resolved.model);
     return runSubprocess(bin, args, {
       cwd: root,
@@ -725,7 +849,7 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
       throw new Error('Mistral Vibe adapter is read-only in Brain Coordinator');
     }
     const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
-    const { status: vibeStatus, diff: vibeDiff } = collectRepoDiffForMinimax(root);
+    const { status: vibeStatus, diff: vibeDiff } = collectRepoDiffForMinimax(root, 900_000);
     writeFileSync(
       tmpPrompt,
       buildVibeAuditPrompt({ prompt, vibeStatus, vibeDiff }),
@@ -837,7 +961,8 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
         const councilArgs = [
           'exec', '--no-ptc', '--cwd', siloDir,
           '--mode', 'lightweight',
-          '--output-format', 'text',
+          '--output-format', 'json',
+          '--output-schema', MINIMAX_COUNCIL_OUTPUT_SCHEMA,
           '--permission', 'smart',
           '--max-steps', '2',
           '--model', model,
@@ -847,7 +972,7 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
         return await runSubprocess(bin, councilArgs, {
           cwd: siloDir,
           input: String(prompt || ''),
-          timeoutMs: 240_000,
+          timeoutMs: Math.max(60_000, Number(process.env.MINIMAX_COUNCIL_TIMEOUT_MS) || 360_000),
           env: {
             DUAL_BRAIN_ORIGIN: 'minimax',
             BRAIN_AUDITOR_READONLY: '1',
@@ -858,7 +983,14 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
       }
     }
     const runDiffFileFallback = async (auditPrompt) => {
-      const { status, diff } = collectRepoDiffForMinimax(root);
+      const { status, diff, truncated } = collectRepoDiffForMinimax(root, 500_000);
+      if (truncated) {
+        const err = new Error('MINIMAX_DIFF_TRUNCATED: unified diff was incomplete or exceeded limit; refusing incomplete audit');
+        err.errorClass = 'UNSUPPORTED_REQUEST';
+        err.failoverEligible = true;
+        err.notProviderFailure = true;
+        throw err;
+      }
       // Run the fallback auditor in an isolated empty clean-room directory so direct tools
       // enabled by `--no-ptc` cannot mutate the audited repository (P1-1).
       // Enforce clause I2: request structured `review.result` JSON and ALWAYS pass through
@@ -1070,9 +1202,9 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
     try {
       let kimiInput = String(prompt || '');
       if (mode === 'audit') {
-        const { status, diff, truncated } = collectRepoDiffForMinimax(root);
+        const { status, diff, truncated } = collectRepoDiffForMinimax(root, 500_000);
         if (truncated) {
-          const err = new Error('KIMI_DIFF_TRUNCATED: unified diff was incomplete or exceeded silo limit (120KB); refusing incomplete audit');
+          const err = new Error('KIMI_DIFF_TRUNCATED: unified diff was incomplete or exceeded silo limit (500KB); refusing incomplete audit');
           err.errorClass = 'UNSUPPORTED_REQUEST';
           err.failoverEligible = true;
           err.notProviderFailure = true;
@@ -1090,7 +1222,7 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
       return await runSubprocess(bin, args, {
         cwd: siloDir,
         input: kimiInput,
-        timeoutMs: 240_000,
+        timeoutMs: Math.max(60_000, Number(process.env.KIMI_AUDIT_TIMEOUT_MS) || 600_000),
         env: {
           DUAL_BRAIN_ORIGIN: 'kimi',
           BRAIN_AUDITOR_READONLY: '1',
