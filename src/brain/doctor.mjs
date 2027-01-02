@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { isAdapterEligible, loadPolicy, resolveRoles } from './policy.mjs';
+import { adapterQuarantineState, isAdapterEligible, loadPolicy, resolveRoles } from './policy.mjs';
 import { detectMinimaxPtcConflict, getAdapterContract, isAdapterAvailable, probeAdapterQuota } from './adapters.mjs';
+import { councilProviderReadiness } from './council-preflight.mjs';
 import { inferFamilyFromModel, resolveModelForAdapter } from './models.mjs';
 import { isCircuitOpen, loadHealth } from './health.mjs';
 import { lockStatus } from './coordinator.mjs';
@@ -174,6 +175,17 @@ export function runBrainDoctor({ cwd = process.cwd(), repoRoot = '' } = {}) {
     const resolvedModel = resolveModelForAdapter(spec, 'frontier');
     const effectiveFamily = String(inferFamilyFromModel(resolvedModel.model, spec?.family) || '').trim().toLowerCase();
     const eligibleVerifier = isAdapterEligible(policy, id, { requireWrite: false, isAvailable: isAdapterAvailable }).ok;
+    const entry = health?.adapters?.[id] || {};
+    const quarantine = adapterQuarantineState(health, id);
+    const quota = probeAdapterQuota(id, spec);
+    const readiness = councilProviderReadiness({
+      enabled,
+      available,
+      circuitOpen,
+      quarantined: Boolean(quarantine.quarantined),
+      entry,
+      quota,
+    });
     adapters[id] = {
       enabled,
       available,
@@ -181,9 +193,12 @@ export function runBrainDoctor({ cwd = process.cwd(), repoRoot = '' } = {}) {
       family: effectiveFamily || spec?.family || 'unknown',
       costTier: spec?.costTier || 'unknown',
       contract,
-      quota: probeAdapterQuota(id, spec),
+      quota,
+      lastErrorClass: entry.lastErrorClass || null,
+      ready: readiness.ready,
+      readinessReason: readiness.reason,
     };
-    if (eligibleVerifier && !circuitOpen && effectiveFamily && effectiveFamily !== execFamily && id !== execId) {
+    if (eligibleVerifier && !circuitOpen && readiness.ready && effectiveFamily && effectiveFamily !== execFamily && id !== execId) {
       availableVerifierFamilies.add(effectiveFamily);
     }
   }

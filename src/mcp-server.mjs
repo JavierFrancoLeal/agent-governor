@@ -13,7 +13,8 @@ import { createInitialState, evaluateCommitGate } from "./engines/dual-brain-gua
 import { verifySourcePin } from "./engines/forensic-contracts.mjs";
 import { evaluateClickGate } from "./engines/governed-browser.mjs";
 import { auditColorPair } from "./engines/contrast-guard.mjs";
-import { isAdapterAvailable } from "./brain/adapters.mjs";
+import { isAdapterAvailable, probeAdapterQuota } from "./brain/adapters.mjs";
+import { councilProviderReadiness } from "./brain/council-preflight.mjs";
 import { isCircuitOpen, loadHealth } from "./brain/health.mjs";
 import { adapterQuarantineState, isAdapterEnabled, loadPolicy } from "./brain/policy.mjs";
 import {
@@ -719,6 +720,15 @@ export function handleMcpToolCall(name, args = {}) {
         const circuitOpen = Boolean(isCircuitOpen(health, id));
         const entry = health.adapters?.[id] || {};
         const quarantine = adapterQuarantineState(health, id);
+        const quota = probeAdapterQuota(id, spec);
+        const readiness = councilProviderReadiness({
+          enabled,
+          available,
+          circuitOpen,
+          quarantined: Boolean(quarantine.quarantined),
+          entry,
+          quota,
+        });
         return {
           id,
           family: spec?.family || "",
@@ -731,8 +741,12 @@ export function handleMcpToolCall(name, args = {}) {
           quarantined: Boolean(quarantine.quarantined),
           quarantineUntil: quarantine.until || null,
           lastErrorClass: entry.lastErrorClass || null,
+          lastErrorAt: entry.lastErrorAt || null,
+          lastSuccessAt: entry.lastSuccessAt || null,
+          quota,
+          readinessReason: readiness.reason,
           councilMode: String(spec?.app || "") === "mcode" ? "council-general" : "audit",
-          ready: Boolean(enabled && available && !circuitOpen && !quarantine.quarantined),
+          ready: readiness.ready,
         };
       });
       return {
@@ -746,15 +760,8 @@ export function handleMcpToolCall(name, args = {}) {
         missing: providers.filter((provider) => !provider.ready).map((provider) => ({
           id: provider.id,
           family: provider.family,
-          reason: !provider.enabled
-            ? "disabled"
-            : !provider.available
-              ? "cli-unavailable"
-              : provider.circuitOpen
-                ? "circuit-open"
-                : provider.quarantined
-                  ? "quarantined"
-                  : "unknown",
+          reason: provider.readinessReason || "unknown",
+          quotaSource: provider.quota?.source || "unavailable",
         })),
         independentFamilies: [...new Set(
           providers

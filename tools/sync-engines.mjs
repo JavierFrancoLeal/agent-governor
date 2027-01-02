@@ -68,6 +68,7 @@ const ENGINES = [
       "src/brain/lock-backend.mjs",
       "src/brain/policy.mjs",
       "src/brain/capsule.mjs",
+      "src/brain/council-preflight.mjs",
       "src/brain/adapters.mjs",
       "src/brain/doctor.mjs",
       "src/brain/drivers/index.mjs",

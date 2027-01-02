@@ -71,6 +71,7 @@
         "src/brain/lock-backend.mjs",
         "src/brain/policy.mjs",
         "src/brain/capsule.mjs",
+        "src/brain/council-preflight.mjs",
         "src/brain/adapters.mjs",
         "src/brain/doctor.mjs",
         "src/brain/drivers/index.mjs",
@@ -93,8 +94,8 @@
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "92e7a8e1961bed90d1e9bcb9ca8a368f46cb9e95c8091e9e45bcd2eb73494529",
-      "bytes": 495693
+      "sha256": "a77c903aecaf39cf81dd1b2b9b45cf32fdee04c9c861b00614a65507e07747c3",
+      "bytes": 498080
     }
   ]
 }
