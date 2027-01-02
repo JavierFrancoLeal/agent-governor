@@ -12,10 +12,10 @@ import {
   resolveDriverBinary,
 } from '../src/brain/drivers/index.mjs';
 
-test('DR1: all 6 isolated 3RI harness drivers are registered with distinct families and checkInvariants()', () => {
+test('DR1: all 7 isolated 3RI harness drivers are registered with distinct families and checkInvariants()', () => {
   const drivers = listDrivers();
-  assert.equal(drivers.length, 6);
-  for (const id of ['antigravity', 'codex', 'dsh', 'mistral-vibe', 'minimax', 'kimi']) {
+  assert.equal(drivers.length, 7);
+  for (const id of ['antigravity', 'codex', 'dsh', 'mistral-vibe', 'glm-vibe', 'minimax', 'kimi']) {
     const d = getDriver(id);
     assert.ok(d, `driver ${id} must be registered`);
     assert.equal(d.id, id);
@@ -25,6 +25,8 @@ test('DR1: all 6 isolated 3RI harness drivers are registered with distinct famil
   }
   assert.ok(DRIVER_REGISTRY['mistral-vibe'].disabledAuditTools.includes('file_system.bash'));
   assert.ok(DRIVER_REGISTRY['mistral-vibe'].disabledAuditTools.includes('agents.spawn'));
+  assert.equal(DRIVER_REGISTRY['glm-vibe'].family, 'zai');
+  assert.ok(DRIVER_REGISTRY['glm-vibe'].disabledAuditTools.includes('file_system.bash'));
   assert.ok(DRIVER_REGISTRY.dsh.requiredOverlays.includes('audit-pure-diff.yml'));
 });
 

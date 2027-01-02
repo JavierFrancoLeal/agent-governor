@@ -54,6 +54,7 @@ function makeFixtureHome({ codexVerdict = 'PASS', dshVerdict = 'PASS', agyVerdic
   makeFakeBin(binDir, 'codex', makeAuditOrCouncilBin('codex', codexVerdict, 'APPROVE'));
   makeFakeBin(binDir, 'dsh', makeAuditOrCouncilBin('dsh', dshVerdict, 'APPROVE'));
   makeFakeBin(binDir, 'agy', makeAuditOrCouncilBin('antigravity', agyVerdict, 'APPROVE'));
+  makeFakeBin(binDir, 'vibe', makeAuditOrCouncilBin('glm-vibe', 'PASS', 'APPROVE'));
 
   const env = {
     ...process.env,
@@ -296,7 +297,8 @@ test('Pillar A4: brain council --symmetric derives frontier tier for structural 
       { env, encoding: 'utf8' },
     );
     const res = JSON.parse(raw);
-    assert.equal(res.results.length, 3);
+    assert.equal(res.results.length, 4);
+    assert.ok(res.results.some((r) => r.adapter === 'glm-vibe' && r.tier === 'frontier'));
     for (const r of res.results) {
       assert.equal(r.tier, 'frontier', `Council member ${r.adapter} must run at frontier for structural decision, got ${r.tier}`);
     }

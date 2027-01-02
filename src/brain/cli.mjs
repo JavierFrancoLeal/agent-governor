@@ -97,6 +97,9 @@ export function isOwnAuditWriterLock(activeWriter, env = process.env) {
     gemini: 'GEMINI',
     'mistral-vibe': 'MISTRAL',
     mistral: 'MISTRAL',
+    'glm-vibe': 'ZAI',
+    zai: 'ZAI',
+    glm: 'ZAI',
     kimi: 'KIMI',
     moonshot: 'KIMI',
   };
@@ -542,6 +545,7 @@ export async function runBrainCli(argv = process.argv.slice(2)) {
       dsh: { app: 'dsh', family: 'deepseek', ledgerOwner: 'DEEPSEEK', costTier: 'api-low', write: true },
       minimax: { app: 'mcode', family: 'minimax', ledgerOwner: 'MINIMAX', costTier: 'subscription', write: true },
       'mistral-vibe': { app: 'vibe', family: 'mistral', ledgerOwner: 'MISTRAL', costTier: 'free-cli', write: false },
+      'glm-vibe': { app: 'vibe', family: 'zai', ledgerOwner: 'ZAI', costTier: 'free-cli', write: false },
       claude: { app: 'claude', family: 'anthropic', ledgerOwner: 'CLAUDE', costTier: 'subscription', write: true },
       kimi: { app: 'kimi', family: 'moonshot', ledgerOwner: 'KIMI', costTier: 'subscription', write: true },
       ollama: { app: 'ollama', family: 'local-ollama', ledgerOwner: 'OLLAMA', costTier: 'free', write: false },

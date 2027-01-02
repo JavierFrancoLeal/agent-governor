@@ -54,6 +54,9 @@ test("Brain Coordinator v3 inside Agent Governor: silo redaction, antifragile ci
   assert.equal(policy.adapters["mistral-vibe"]?.family, "mistral");
   assert.equal(policy.roles.fallbacks.auditor.includes("mistral-vibe"), true);
   assert.equal(policy.roles.fallbacks.arbiter.includes("mistral-vibe"), true);
+  assert.equal(policy.adapters["glm-vibe"]?.family, "zai");
+  assert.equal(policy.roles.fallbacks.auditor.includes("glm-vibe"), true);
+  assert.equal(policy.roles.fallbacks.arbiter.includes("glm-vibe"), true);
   const fourBrainPolicy = { ...policy, activeAdapters: [...policy.activeAdapters, "mistral-vibe"] };
   const failoverRoles = resolveRoles(fourBrainPolicy, {
     exclude: ["codex", "dsh"],
@@ -324,7 +327,7 @@ test("Perennial quorum defaults to two, preserves active adapters and merges ope
   try {
     const file = path.join(dir, "policy.json");
     const defaults = defaultPolicy();
-    assert.deepEqual(defaults.activeAdapters, ["antigravity", "codex", "dsh"]);
+    assert.deepEqual(defaults.activeAdapters, ["antigravity", "codex", "dsh", "glm-vibe"]);
     assert.deepEqual(defaults.quorum, { mode: "perennial-3brain", minIndependentVerifiers: 2 });
     const activeAdapters = ["antigravity", "dsh"];
     fs.writeFileSync(file, JSON.stringify({ activeAdapters, quorum: { minIndependentVerifiers: 1 } }));

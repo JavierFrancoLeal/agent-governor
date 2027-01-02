@@ -255,6 +255,11 @@ test("expired byProvider votes do not satisfy quorum", () => {
 
 test("a request for another revision stays pending and its veto is preserved", () => {
   const f = fixture();
+  f.policy = {
+    ...f.policy,
+    verifiers: ["codex", "dsh", "mistral-vibe"],
+    families: { ...f.policy.families, "mistral-vibe": "mistral" },
+  };
   f.state = stateModule.defaultState();
   f.state.lastMutationStep = 10;
   f.state.lastProMutationStep = 10;
@@ -266,7 +271,7 @@ test("a request for another revision stays pending and its veto is preserved", (
     const entries = [
       { id: "other-pass-openai", adapter: "codex", family: "openai", verdict: "PASS", at: now + 1_000 },
       { id: "other-pass-deepseek", adapter: "dsh", family: "deepseek", verdict: "PASS", at: now + 2_000 },
-      { id: "other-reject", adapter: "minimax", family: "minimax", verdict: "REJECT", at: now + 3_000 },
+      { id: "other-reject", adapter: "mistral-vibe", family: "mistral", verdict: "REJECT", at: now + 3_000 },
     ];
     for (const entry of entries) {
       stateModule.persistAuditRequest(f.state, {
@@ -306,6 +311,87 @@ test("a request for another revision stays pending and its veto is preserved", (
     });
     assert.equal(f.state.auditVetoes.length, 1);
     assert.equal(f.state.auditVetoes[0].audit_id, "other-reject");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("reconciling a superseded receipt veto preserves the newer synchronous PASS receipt", () => {
+  const f = fixture();
+  f.state = stateModule.defaultState();
+  f.state.lastMutationStep = 5;
+  f.state.lastProMutationStep = 5;
+  const snap = f.snap;
+  const vetoAt = new Date(Date.now() - 30_000);
+  const passAt = new Date(Date.now() - 10_000);
+  try {
+    stateModule.persistAuditRequest(f.state, {
+      audit_id: "veto-v1",
+      workspace_id: snap.root,
+      evidence_digest: snap.rev,
+      tier: "standard",
+      adapter: "codex",
+      family: "openai",
+      receiptDir: f.receipts,
+    });
+    f.state.pendingAuditRequests[0].requested_at = new Date(Date.now() - 60_000).toISOString();
+    stateModule.writeAtomicAuditReceipt(
+      {
+        audit_id: "veto-v1",
+        workspace_id: snap.root,
+        evidence_digest: snap.rev,
+        tier: "standard",
+        adapter: "codex",
+        family: "openai",
+        verdict: "REJECT",
+        finished_at: vetoAt.toISOString(),
+      },
+      { receiptDir: f.receipts, home: f.home }
+    );
+    stateModule.reconcileAuditReceipts(f.state, f.policy, snap, {
+      receiptDir: f.receipts,
+      home: f.home,
+    });
+    assert.equal(f.state.auditVetoes.length, 1);
+    assert.equal(f.state.auditVetoes[0].step_idx, undefined);
+
+    // Synchronous brain audit PASS: no requested_at/started_at in the envelope, finished after veto.
+    stateModule.applyAuditOutcome(
+      f.state,
+      f.policy,
+      { provider: "codex", tier: "pro", isBrainAudit: true },
+      {
+        provided: true,
+        text: JSON.stringify({
+          auditor: "codex",
+          family: "openai",
+          tier: "frontier",
+          status: "ok",
+          verdict: "PASS",
+          root: snap.root,
+          revision: snap.rev,
+          audit: "ok",
+        }),
+      },
+      { hasError: false, stepIdx: 6, snap, finishedAt: passAt.toISOString() }
+    );
+    assert.equal(f.state.auditVetoes[0].superseded, true);
+    const synthetic = f.state.auditReceipts.find((r) => r.audit_id.startsWith("vote-codex-"));
+    assert.ok(synthetic, "synthetic PASS receipt must exist");
+    assert.ok(synthetic.requested_at, "synthetic receipt must carry an effective request timestamp");
+
+    // commit-guard/stop-guard reconciliation re-reads the veto receipt from disk.
+    stateModule.reconcileAuditReceipts(f.state, f.policy, snap, {
+      receiptDir: f.receipts,
+      home: f.home,
+    });
+    assert.equal(f.state.auditVetoes.length, 1);
+    assert.equal(f.state.auditVetoes[0].superseded, true, "veto must stay superseded");
+    assert.ok(
+      f.state.auditReceipts.some((r) => r.audit_id === synthetic.audit_id),
+      "newer PASS receipt must survive reconciliation"
+    );
+    assert.equal(f.state.byProvider.codex.lastProStep, 6, "newer transcript vote step must survive");
   } finally {
     cleanup(f);
   }

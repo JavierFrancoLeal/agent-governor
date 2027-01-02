@@ -9,6 +9,7 @@ import { antigravityDriver } from './antigravity.mjs';
 import { codexDriver } from './codex.mjs';
 import { dshDriver } from './dsh.mjs';
 import { mistralVibeDriver } from './mistral-vibe.mjs';
+import { glmDriver } from './glm-vibe.mjs';
 import { minimaxDriver } from './minimax.mjs';
 import { kimiDriver } from './kimi.mjs';
 import { resolveGovernorHome } from '../health.mjs';
@@ -18,6 +19,7 @@ export const DRIVER_REGISTRY = Object.freeze({
   codex: codexDriver,
   dsh: dshDriver,
   'mistral-vibe': mistralVibeDriver,
+  'glm-vibe': glmDriver,
   minimax: minimaxDriver,
   kimi: kimiDriver,
 });

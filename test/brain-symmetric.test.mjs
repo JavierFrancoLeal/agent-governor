@@ -51,6 +51,7 @@ function setupIsolatedEnv({ dshVerdict = "APPROVE", codexVerdict = "APPROVE", ag
   makeFakeBin(binDir, "agy", makeWorker("antigravity", agyVerdict, "antigravity horizon check"));
   makeFakeBin(binDir, "codex", makeWorker("codex", codexVerdict, "codex horizon check"));
   makeFakeBin(binDir, "dsh", makeWorker("dsh", dshVerdict, "dsh long-horizon coupling risk"));
+  makeFakeBin(binDir, "vibe", makeWorker("glm-vibe", "APPROVE", "glm horizon check"));
 
   const env = {
     ...process.env,
@@ -60,7 +61,7 @@ function setupIsolatedEnv({ dshVerdict = "APPROVE", codexVerdict = "APPROVE", ag
   return { tmpHome, traceDir, env };
 }
 
-test("T1: council --symmetric runs 3 blind parallel clean-rooms with DSH Flash default & verifiable SHA-256 seal", async () => {
+test("T1: council --symmetric runs 4 blind parallel clean-rooms with DSH Flash default & verifiable SHA-256 seal", async () => {
   const { tmpHome, traceDir, env } = setupIsolatedEnv();
   try {
     const t0 = Date.now();
@@ -79,23 +80,23 @@ test("T1: council --symmetric runs 3 blind parallel clean-rooms with DSH Flash d
     assert.match(res.envelopeSha256 || "", /^[a-f0-9]{64}$/);
     assert.match(res.inputSha256 || "", /^[a-f0-9]{64}$/);
 
-    // Must include all 3 distinct families by default
-    assert.equal(res.results.length, 3);
+    // Must include all 4 distinct families by default (including GLM via the Vibe driver)
+    assert.equal(res.results.length, 4);
     assert.deepEqual(
       res.results.map((r) => r.adapter),
-      ["antigravity", "codex", "dsh"],
+      ["antigravity", "codex", "dsh", "glm-vibe"],
     );
     assert.deepEqual(
       res.results.map((r) => r.family).sort(),
-      ["deepseek", "google", "openai"],
+      ["deepseek", "google", "openai", "zai"],
     );
 
     // Verify true per-member cleanRoom isolation, overlap (parallel), and DSH Flash default
-    const traces = ["antigravity", "codex", "dsh"].map((id) =>
+    const traces = ["antigravity", "codex", "dsh", "glm-vibe"].map((id) =>
       JSON.parse(fs.readFileSync(path.join(traceDir, `${id}.json`), "utf8")),
     );
     const uniqueCwds = new Set(traces.map((t) => t.cwd));
-    assert.equal(uniqueCwds.size, 3, "Each brain MUST run in its own isolated cleanRoom cwd");
+    assert.equal(uniqueCwds.size, 4, "Each brain MUST run in its own isolated cleanRoom cwd");
     const maxStart = Math.max(...traces.map((t) => t.startMs));
     const minEnd = Math.min(...traces.map((t) => t.endMs));
     assert.ok(maxStart < minEnd, `Expected parallel overlap (maxStart=${maxStart} < minEnd=${minEnd}, elapsed=${elapsedMs}ms)`);
@@ -107,7 +108,7 @@ test("T1: council --symmetric runs 3 blind parallel clean-rooms with DSH Flash d
     );
     assert.ok(dshTrace.argv.includes("read-only"), "DSH must run read-only");
 
-    // No arbiter conflict-of-interest when all 3 local families participated
+    // No arbiter conflict-of-interest when all 4 local families participated
     assert.equal(res.arbiterPolicy?.status, "vacant");
     assert.equal(res.arbiterPolicy?.escalateToHuman, true);
 
@@ -146,7 +147,7 @@ test("T2: Stratum-0 deviation classifier preserves Minority Report & hash-chaine
     );
     const r1 = JSON.parse(raw1);
     assert.equal(r1.deviationMatrix?.classification, "MAJOR_DEVIATION");
-    assert.equal(r1.deviationMatrix?.deviationBp, 3333);
+    assert.equal(r1.deviationMatrix?.deviationBp, 2500);
     assert.equal(r1.deviationMatrix?.escalateToHuman, true);
     assert.ok(
       Array.isArray(r1.deviationMatrix?.minorityReport) &&

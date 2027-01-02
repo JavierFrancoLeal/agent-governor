@@ -80,7 +80,7 @@ test('G-MINIMAX-03: anti-parity check ensures native family surfaces stay distin
 
 test('G-MINIMAX-04: unclassified 7th+ frontier model enters read-only quarantine with zero write and zero quorum credit', async () => {
   const { classifyUnclassifiedModelQuarantine } = await import(path.join(REPO_ROOT, 'src/brain/task-router.mjs'));
-  const known = ['codex', 'dsh', 'mistral-vibe', 'minimax', 'kimi', 'antigravity'];
+  const known = ['codex', 'dsh', 'mistral-vibe', 'glm-vibe', 'minimax', 'kimi', 'antigravity'];
 
   const qNew = classifyUnclassifiedModelQuarantine('future-frontier-7', { knownDrivers: known, hasVerifiedEvidence: true });
   assert.equal(qNew.quarantined, true);

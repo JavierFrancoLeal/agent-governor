@@ -4,7 +4,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-success.svg)](./package.json)
 [![Local-First](https://img.shields.io/badge/Telemetry-0%20%28127.0.0.1%20Only%29-0f172a.svg)](./GOVERNANCE_AND_GUARDRAILS.md)
 
-**Watt's Deterministic Governor & Multi-Brain Coordinator for AI Coding Agents — field-verified daily on Google Antigravity (Gemini), OpenAI Codex CLI, DeepSeek Harness (DSH), and Mistral Vibe (`$0` CLI), with experimental adapter scaffolds for other MCP/hook hosts.**
+**Watt's Deterministic Governor & Multi-Brain Coordinator for AI Coding Agents — field-verified daily on Google Antigravity (Gemini), OpenAI Codex CLI, DeepSeek Harness (DSH), Mistral Vibe (`$0` CLI), and Z.ai GLM 5.3 hosted through Vibe, with experimental adapter scaffolds for other MCP/hook hosts.**
 *By [Javier Franco Leal](https://github.com/JavierFrancoLeal) (**Trasunto**) · `v1.1.1` · Zero External Dependencies (`Node.js >= 18`) · Permanent `Apache-2.0`*
 
 ---
@@ -82,6 +82,7 @@ We separate platforms we run in daily production from adapter scaffolds that onl
 | **OpenAI Codex CLI** | **Battle-Tested in Daily Production** | Headless read-only `codex exec` cross-family audits, `MCP stdio`, and dynamic capability tiers. |
 | **DeepSeek Harness (DSH)** | **Battle-Tested in Daily Production** | `dsh --profile headless --permission-mode read-only`, `MCP stdio`, failover & arbiter workflows. |
 | **Mistral Vibe (`vibe` CLI)** | **Battle-Tested in Daily Production** | Zero-cost (`$0`) read-only sovereign verifier (`--approval-policy ask --enabled-tools read_file`) for 2-family quorum alongside Codex/DSH. |
+| **Z.ai GLM 5.3 (`glm-vibe`, Vibe CLI)** | **Added / Verified Live** | Same Vibe driver, pinned `zai-glm-5-3` (reflex `zai-glm-5-3-flash`), read-only auditor, family `zai` independent from Mistral for quorum. Shares the Mistral-hosted Vibe quota. |
 | **Node.js `>= 18` CLI & POSIX Git Hooks** | **Battle-Tested in Daily Production** | Zero external dependencies; verified on macOS and GitHub Actions CI. |
 | **Claude Code / Cowork, Gemini CLI, Cursor, Windsurf, VS Code Copilot, Cline / Roo, Ember (OpenRouter)** | **Experimental / Untested in Live Production** | Adapter scaffolds and schemas are generated and unit-tested, but the maintainer does not run these hosts daily. Community field reports and PRs are welcome. |
 

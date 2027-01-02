@@ -78,6 +78,7 @@
         "src/brain/drivers/codex.mjs",
         "src/brain/drivers/dsh.mjs",
         "src/brain/drivers/mistral-vibe.mjs",
+        "src/brain/drivers/glm-vibe.mjs",
         "src/brain/drivers/minimax.mjs",
         "src/brain/drivers/kimi.mjs",
         "src/brain/budget.mjs",
@@ -92,8 +93,8 @@
       ],
       "upstreamRepo": "https://github.com/JavierFrancoLeal/agent-governor",
       "mode": "native-unified-v3",
-      "sha256": "54ab6de20e65fbbe454cab532ab17f966bc94e9202ba2c250ea39b7d3a59e00d",
-      "bytes": 492731
+      "sha256": "92e7a8e1961bed90d1e9bcb9ca8a368f46cb9e95c8091e9e45bcd2eb73494529",
+      "bytes": 495693
     }
   ]
 }

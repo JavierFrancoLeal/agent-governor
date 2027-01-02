@@ -321,8 +321,8 @@ function pruneAuditReceipts(state, currentSnap) {
   state.auditReceipts = keptGroups.flatMap((g) => g.entries);
 }
 
-export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax']);
-export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'minimax', 'swarm-worker', 'brain-coordinator']);
+export const VALID_PROVIDERS = new Set(['dsh', 'codex', 'mistral-vibe', 'glm-vibe', 'minimax']);
+export const YIELD_ORIGINS = new Set(['dsh', 'codex', 'mistral-vibe', 'glm-vibe', 'minimax', 'swarm-worker', 'brain-coordinator']);
 
 export function shouldYieldForAuditor(env = process.env) {
   // Explicit role markers win: executors spawned by invokeAdapter carry READONLY=0 and
@@ -638,6 +638,7 @@ export function readActivePairConfig() {
     dsh: 'deepseek',
     claude: 'anthropic',
     'mistral-vibe': 'mistral',
+    'glm-vibe': 'zai',
     minimax: 'minimax',
   };
   cfg.families = Object.fromEntries(['antigravity', primaryBrain, ...verifiers].map(id =>
@@ -1805,7 +1806,11 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
       family: effectiveFamily,
       verdict: 'PASS',
       step_idx: stepIdx,
-      requested_at: auditRequestedAt,
+      // A synchronous brain audit may not expose started_at; applyAuditOutcome just used its
+      // finished_at (after the veto) as the supersession boundary, so record that effective
+      // request timestamp here as well. Reconcile's receiptStartedAfter requires a finite
+      // requested_at for step-indexed receipts and would otherwise drop this valid PASS.
+      requested_at: auditRequestedAt || auditFinishedAt,
       finished_at: auditFinishedAt,
       expires_at: auditExpiresAt,
     };
@@ -1841,6 +1846,8 @@ export function applyAuditOutcome(state, policy, audit, outputInfo, ctx) {
     state.metrics.codexAudits = (state.metrics.codexAudits || 0) + 1;
   } else if (audit.provider === 'mistral-vibe') {
     state.metrics.mistralVibeAudits = (state.metrics.mistralVibeAudits || 0) + 1;
+  } else if (audit.provider === 'glm-vibe') {
+    state.metrics.glmVibeAudits = (state.metrics.glmVibeAudits || 0) + 1;
   } else if (audit.provider === 'minimax') {
     state.metrics.minimaxAudits = (state.metrics.minimaxAudits || 0) + 1;
   }
@@ -2593,6 +2600,12 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
       }
       vetoEntry.barrier_finished_at = String(vetoEntry.finished_at || '');
     }
+    const newerPassSteps = new Set(
+      newerPasses
+        .map((r) => Number(r?.step_idx))
+        .filter((n) => Number.isFinite(n))
+    );
+    const keepNewerStep = (step) => vetoEntry.superseded && newerPassSteps.has(Number(step));
     state.auditVetoes = [
       ...state.auditVetoes.filter(
         (v) => !(sameAuditedRoot(v.workspace_id, vetoEntry.workspace_id) && String(v.evidence_digest || '') === vetoEntry.evidence_digest)
@@ -2628,26 +2641,28 @@ export function reconcileAuditReceipts(state, policy, currentSnap, { receiptDir 
     for (const ps of Object.values(state.byProvider || {})) {
       if (!ps || typeof ps !== 'object') continue;
       if (sameAuditedRoot(ps.lastProAuditRoot, receipt.workspace_id) && ps.lastProAuditRevision === vetoDigest) {
-        ps.lastProStep = 0;
+        if (!keepNewerStep(ps.lastProStep)) ps.lastProStep = 0;
       }
       if (sameAuditedRoot(ps.lastRoot, receipt.workspace_id) && (!ps.lastRevision || ps.lastRevision === vetoDigest)) {
-        ps.lastStep = 0;
+        if (!keepNewerStep(ps.lastStep)) ps.lastStep = 0;
       }
     }
-    if (
-      sameAuditedRoot(state.byProvider?.dsh?.lastProAuditRoot, receipt.workspace_id) &&
-      state.byProvider?.dsh?.lastProAuditRevision === vetoDigest
-    ) {
-      state.lastDshProStep = 0;
-    }
-    if (
-      sameAuditedRoot(state.byProvider?.dsh?.lastRoot, receipt.workspace_id) &&
-      (!state.byProvider?.dsh?.lastRevision || state.byProvider.dsh.lastRevision === vetoDigest)
-    ) {
-      state.lastDshStep = 0;
-    }
-    if (sameAuditedRoot(state.lastProAuditRoot, receipt.workspace_id) && state.lastProAuditRevision === vetoDigest) {
-      state.lastProAuditRevision = '';
+    if (!vetoEntry.superseded) {
+      if (
+        sameAuditedRoot(state.byProvider?.dsh?.lastProAuditRoot, receipt.workspace_id) &&
+        state.byProvider?.dsh?.lastProAuditRevision === vetoDigest
+      ) {
+        state.lastDshProStep = 0;
+      }
+      if (
+        sameAuditedRoot(state.byProvider?.dsh?.lastRoot, receipt.workspace_id) &&
+        (!state.byProvider?.dsh?.lastRevision || state.byProvider.dsh.lastRevision === vetoDigest)
+      ) {
+        state.lastDshStep = 0;
+      }
+      if (sameAuditedRoot(state.lastProAuditRoot, receipt.workspace_id) && state.lastProAuditRevision === vetoDigest) {
+        state.lastProAuditRevision = '';
+      }
     }
     // F04 (I10/I18): Avoid double-counting rejectedRounds when the transcript channel already recorded this veto.
     // Only a veto of the current candidate revision advances its round cap; other revisions' vetos stay scoped.
@@ -3043,6 +3058,41 @@ export function evaluateAuditObligationSatisfaction(state, policy, currentSnap) 
       )
     ) continue;
     if (requiredRoot && (!r.workspace_id || !sameAuditedRoot(r.workspace_id, requiredRoot))) continue;
+    verifiedFamilies.add(fam);
+  }
+
+  // Transcript-channel audits (tracker run_command) are persisted in byProvider rather than as
+  // atomic receipt files; they satisfy the same obligation only when they match the signed-policy
+  // verifier list, current root/revision, tier floor, expiry, and post-mutation step.
+  const mutationStep = Math.max(Number(state.lastMutationStep || 0), Number(state.lastProMutationStep || 0));
+  for (const id of Array.isArray(policy?.verifiers) ? policy.verifiers : []) {
+    const vote = state.byProvider?.[id];
+    if (!vote || typeof vote !== 'object') continue;
+    const fam = String(vote.family || policy?.families?.[id] || '').trim().toLowerCase();
+    if (!fam || fam === writerFamily) continue;
+    if (!isAuthorizedVerifierReceipt(policy, String(id || '').trim(), fam)) continue;
+    const rawTier = String(vote.lastTier || '').trim().toLowerCase();
+    const voteTier = rawTier === 'pro' ? 'frontier' : rawTier;
+    const voteRank = TIER_RANK[voteTier];
+    if (voteRank === undefined || voteRank < reqRank) continue;
+    if (!sameAuditedRoot(vote.lastProAuditRoot, targetRoot)) continue;
+    if (!revisionContinuityCovers(state, targetRoot, vote.lastProAuditRevision, expectedDigest)) continue;
+    const voteRevision = String(vote.lastProAuditRevision || '');
+    if (
+      activeVetoes.some(
+        (v) =>
+          isVetoActive(v) &&
+          !v.superseded &&
+          sameAuditedRoot(v.workspace_id, targetRoot) &&
+          (String(v.evidence_digest || '') === voteRevision ||
+            revisionContinuityCovers(state, targetRoot, voteRevision, v.evidence_digest))
+      )
+    ) continue;
+    if (!(Number(vote.lastProStep || 0) > mutationStep)) continue;
+    const voteExpiresMs = Date.parse(String(vote.lastProExpiresAt || ''));
+    if (!Number.isFinite(voteExpiresMs) || voteExpiresMs <= Date.now()) continue;
+    const voteFamily = String(vote.lastFamily || vote.family || policy?.families?.[id] || '').trim().toLowerCase();
+    if (voteFamily !== fam) continue;
     verifiedFamilies.add(fam);
   }
 

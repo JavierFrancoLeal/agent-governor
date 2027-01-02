@@ -22,6 +22,7 @@ No model is permanently privileged. Switch anytime with `agent-governor brain us
 | **OpenAI Codex CLI** | `codex exec --ignore-user-config -s read-only --ephemeral` | Use `--effort` (not deprecated `-c model_reasoning_effort`). Watch usage-limit resets. |
 | **DSH (DeepSeek Harness)** | `dsh --profile headless --patch <overlay> --permission-mode read-only` | Prefer `16:30-00:30 UTC` off-peak window (50% discount); handle `ACCOUNT_QUOTA` via automatic failover. |
 | **Mistral Vibe** | `vibe --output text --approval-policy smart-approve --enabled-tools read_file --max-turns 10 --time-limit 90` | Shell/bash is disabled in read-only auditor mode; use `read_file` only. |
+| **Z.ai GLM 5.3 (Vibe)** | `vibe ... --model zai-glm-5-3` | Family `zai`; read-only audit; shares Vibe quota with Mistral (distinct model family, not an independent quota source). |
 | **Kimi / Future Harnesses** | Thin adapter via `AGENT_INSTALL.md` | Declare capabilities in `ADAPTER_CAPABILITIES` (`src/brain/adapters.mjs`) and consume `brain doctor` JSON before wiring into Core. |
 
 ## 3. Session Hygiene

@@ -662,6 +662,14 @@ export function buildAgyAuditPrompt({ prompt = '', agyStatus = '', agyDiff = '' 
   return agyPromptParts.join('\n');
 }
 
+export function vibeThinkingFor(spec, tier = 'standard') {
+  const family = String(spec?.family || '').toLowerCase();
+  if (family === 'zai') {
+    return String(tier || '').toLowerCase() === 'frontier' ? 'high' : 'low';
+  }
+  return String(tier || '').toLowerCase() === 'reflex' ? 'low' : '';
+}
+
 async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = 'frontier', writerToken = '' }) {
   if (!spec) throw new Error(`Unknown adapter spec: ${adapterId}`);
   const callerReadOnly = String(process.env.BRAIN_AUDITOR_READONLY ?? '').trim();
@@ -846,7 +854,7 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
     const bin = localBin('vibe');
     if (!bin) throw new Error('vibe binary not found');
     if (mode === 'execute') {
-      throw new Error('Mistral Vibe adapter is read-only in Brain Coordinator');
+      throw new Error(`${adapterId} adapter is read-only in Brain Coordinator`);
     }
     const tmpPrompt = join(tmpdir(), `ag-vibe-prompt-${process.pid}-${randomUUID()}.txt`);
     const { status: vibeStatus, diff: vibeDiff } = collectRepoDiffForMinimax(root, 900_000);
@@ -890,7 +898,8 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
         '--prompt-file',
         tmpPrompt,
       ];
-      if (resolved.tier === 'reflex') a.push('--thinking', 'low');
+      const thinking = vibeThinkingFor(spec, resolved.tier);
+      if (thinking) a.push('--thinking', thinking);
       if (model) a.push('--model', model);
       return a;
     };
@@ -898,7 +907,7 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
       cwd: root,
       timeoutMs: 110_000,
       env: {
-        DUAL_BRAIN_ORIGIN: 'mistral-vibe',
+        DUAL_BRAIN_ORIGIN: adapterId || 'mistral-vibe',
         BRAIN_AUDITOR_READONLY: '1',
       },
     };
@@ -907,7 +916,9 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
     } catch (err) {
       // Self-healing fallback in council mode only (never silently swap models in audit mode,
       // preserving I16 exact model/tier attribution on audit verdicts).
-      const sameFamily = !resolved.model || /^mistral-/i.test(String(resolved.model));
+      const zaiFamily = String(spec.family || '').toLowerCase() === 'zai';
+      const familyModelRe = zaiFamily ? /^(?:zai|glm)/i : /^mistral-/i;
+      const sameFamily = !resolved.model || familyModelRe.test(String(resolved.model));
       const msg = String(err?.message || '');
       if (mode === 'council' && sameFamily) {
         const availMatch = /Unknown model:[^\n]*?\.\s*Available:\s*([^\n]+)/i.exec(msg);
@@ -915,15 +926,15 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
           const liveMistral = availMatch[1]
             .split(',')
             .map((s) => s.trim())
-            .filter((id) => /^mistral-/i.test(id))
+            .filter((id) => familyModelRe.test(id))
             .map((id) => ({ id }));
-          const fallbackModel = resolveVibeFromCatalog(liveMistral, resolved.tier);
+          const fallbackModel = resolveVibeFromCatalog(liveMistral, resolved.tier, { family: zaiFamily ? 'zai' : 'mistral' });
           if (fallbackModel && fallbackModel !== resolved.model) {
             try {
               return await runSubprocess(bin, buildVibeArgs(fallbackModel), vibeExecOpts);
             } catch (retryErr) {
               const retryMsg = String(retryErr?.message || '');
-              const freeFallback = resolveVibeFromCatalog(liveMistral, 'reflex');
+              const freeFallback = resolveVibeFromCatalog(liveMistral, 'reflex', { family: zaiFamily ? 'zai' : 'mistral' });
               if (/requires a plan upgrade|\[forbidden\]/i.test(retryMsg) && freeFallback && freeFallback !== fallbackModel) {
                 return await runSubprocess(bin, buildVibeArgs(freeFallback), vibeExecOpts);
               }
@@ -931,8 +942,9 @@ async function invokeAdapterCore(adapterId, spec, { mode, root, prompt, tier = '
             }
           }
         }
-        if (/requires a plan upgrade|\[forbidden\]/i.test(msg) && resolved.model !== 'mistral-5-0-nano') {
-          return await runSubprocess(bin, buildVibeArgs('mistral-5-0-nano'), vibeExecOpts);
+        const freeDefault = zaiFamily ? 'zai-glm-5-3-flash' : 'mistral-5-0-nano';
+        if (/requires a plan upgrade|\[forbidden\]/i.test(msg) && resolved.model !== freeDefault) {
+          return await runSubprocess(bin, buildVibeArgs(freeDefault), vibeExecOpts);
         }
       }
       throw err;

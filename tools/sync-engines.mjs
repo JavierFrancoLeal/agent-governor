@@ -75,6 +75,7 @@ const ENGINES = [
       "src/brain/drivers/codex.mjs",
       "src/brain/drivers/dsh.mjs",
       "src/brain/drivers/mistral-vibe.mjs",
+      "src/brain/drivers/glm-vibe.mjs",
       "src/brain/drivers/minimax.mjs",
       "src/brain/drivers/kimi.mjs",
       "src/brain/budget.mjs",

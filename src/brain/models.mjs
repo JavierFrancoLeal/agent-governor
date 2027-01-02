@@ -157,9 +157,9 @@ export function resolveMinimaxFromCatalog(models, tier = 'frontier') {
   return (core[0] || flash[0] || list[0]).id;
 }
 
-// Parse Mistral Vibe's local model_catalog_cache.json, selecting the newest snapshot
-// and filtering strictly to publisher === 'mistral' (excluding hosted GLM/DeepSeek models).
-export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIBE_CATALOG_PATH, { includeHigherPlan = false } = {}) {
+// Parse Vibe's local model_catalog_cache.json, selecting the newest snapshot.
+// Publisher defaults to 'mistral'; the GLM adapter reads the same cache with publisher 'zai'.
+export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIBE_CATALOG_PATH, { includeHigherPlan = false, publisher = 'mistral' } = {}) {
   if (!existsSync(cachePath)) return [];
   try {
     const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
@@ -172,8 +172,11 @@ export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIB
       }
     }
     if (!bestEntry) return [];
+    const publishers = publisher === '*' || publisher === null || publisher === undefined
+      ? null
+      : (Array.isArray(publisher) ? publisher : [publisher]).map((p) => String(p).toLowerCase());
     return bestEntry.payload.models
-      .filter((m) => m && m.id && String(m.publisher || '').toLowerCase() === 'mistral')
+      .filter((m) => m && m.id && (!publishers || publishers.includes(String(m.publisher || '').toLowerCase())))
       .filter((m) => includeHigherPlan || !m.requires)
       .map((m) => ({
         id: String(m.id),
@@ -185,7 +188,7 @@ export function readVibeCatalog(cachePath = process.env.VIBE_CATALOG_PATH || VIB
   }
 }
 
-export function resolveVibeFromCatalog(models, tier = 'frontier') {
+export function resolveVibeFromCatalog(models, tier = 'frontier', { family = 'mistral' } = {}) {
   const list = (models || []).filter((m) => m && m.id);
   if (list.length === 0) return null;
   // Vibe CLI 3.2.7 rejects `-latest` aliases (e.g. `Unknown model: mistral-medium-latest`),
@@ -195,6 +198,17 @@ export function resolveVibeFromCatalog(models, tier = 'frontier') {
   const sortPreferConcrete = (arr) =>
     [...arr].sort((a, b) => compareVersionsDesc(a.id, b.id));
   const pick = (re) => sortPreferConcrete(pool.filter((m) => re.test(m.id)))[0]?.id || null;
+  const pickFrom = (arr, re) => sortPreferConcrete(arr.filter((m) => re.test(m.id)))[0]?.id || null;
+  if (String(family || '').toLowerCase() === 'zai') {
+    const glm = pool.filter((m) => /glm/i.test(m.id) || /^zai[-/]/i.test(m.id));
+    const candidates = glm.length > 0 ? glm : pool;
+    if (tier === 'reflex') {
+      return pickFrom(candidates, /flash/i) || pickFrom(candidates, /nano|mini|small/i) || sortPreferConcrete(candidates)[0].id;
+    }
+    const nonFlash = candidates.filter((m) => !/flash/i.test(m.id));
+    const stable = nonFlash.length > 0 ? nonFlash : candidates;
+    return pickFrom(stable, /^zai-glm-5-3$/i) || pickFrom(stable, /glm-5[.-]?3/i) || sortPreferConcrete(stable)[0].id;
+  }
   if (tier === 'reflex') return pick(/nano|mini|small/i) || pick(/flash/i) || sortPreferConcrete(pool)[0].id;
   if (tier === 'standard') return pick(/flash/i) || pick(/medium/i) || pick(/large/i) || sortPreferConcrete(pool)[0].id;
   return pick(/large/i) || pick(/flash/i) || pick(/medium/i) || sortPreferConcrete(pool)[0].id;
@@ -368,8 +382,9 @@ export function resolveModelForAdapter(
   }
 
   if (spec.app === 'vibe') {
-    const models = vibeCatalog ?? readVibeCatalog();
-    const resolved = resolveVibeFromCatalog(models, tier);
+    const publisher = String(spec.family || '').toLowerCase() === 'zai' ? 'zai' : 'mistral';
+    const models = vibeCatalog ?? readVibeCatalog(undefined, { publisher });
+    const resolved = resolveVibeFromCatalog(models, tier, { family: publisher });
     return {
       model: resolved,
       tier,
@@ -432,6 +447,7 @@ export function inferFamilyFromModel(modelSlug, fallbackFamily = 'unknown') {
   if (/^(?:gpt|o[134]|codex)|openai/.test(s)) return 'openai';
   if (/^deepseek/.test(s)) return 'deepseek';
   if (/^minimax|minimax\//.test(s)) return 'minimax';
+  if (/^(?:zai|glm)/.test(s)) return 'zai';
   if (/^mistral|devstral|codestral/.test(s)) return 'mistral';
   if (/^kimi|moonshot/.test(s)) return 'moonshot';
   if (/ember|llama|meta/.test(s)) return 'meta';

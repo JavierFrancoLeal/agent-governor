@@ -50,7 +50,7 @@ export function readOperatorPolicy(policyPath = GLOBAL_POLICY_PATH) {
 export function defaultPolicy() {
   return {
     version: 2,
-    activeAdapters: ['antigravity', 'codex', 'dsh'],
+    activeAdapters: ['antigravity', 'codex', 'dsh', 'glm-vibe'],
     quorum: { mode: 'perennial-3brain', minIndependentVerifiers: 2 },
     roles: {
       executor: 'antigravity',
@@ -58,8 +58,8 @@ export function defaultPolicy() {
       arbiter: 'dsh',
       fallbacks: {
         executor: ['dsh', 'codex', 'claude'],
-        auditor: ['dsh', 'mistral-vibe', 'antigravity', 'claude', 'ember-openrouter'],
-        arbiter: ['codex', 'mistral-vibe', 'antigravity', 'claude', 'ember-openrouter'],
+        auditor: ['dsh', 'mistral-vibe', 'glm-vibe', 'antigravity', 'claude', 'ember-openrouter'],
+        arbiter: ['codex', 'mistral-vibe', 'glm-vibe', 'antigravity', 'claude', 'ember-openrouter'],
       },
     },
     privacy: {
@@ -136,6 +136,19 @@ export function defaultPolicy() {
         family: 'mistral',
         route: 'native-cli',
         ledgerOwner: 'MISTRAL',
+        costTier: 'free-cli',
+        costWeight: 0,
+        privacy: 'local-cli',
+        capabilities: { read: true, write: false, test: false, resume: false, auditOnly: true },
+      },
+      'glm-vibe': {
+        app: 'vibe',
+        model: 'zai-glm-5-3',
+        standardModel: 'zai-glm-5-3',
+        reflexModel: 'zai-glm-5-3-flash',
+        family: 'zai',
+        route: 'native-cli',
+        ledgerOwner: 'ZAI',
         costTier: 'free-cli',
         costWeight: 0,
         privacy: 'local-cli',
